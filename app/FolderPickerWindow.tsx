@@ -5,6 +5,7 @@ import { PixWitCore } from "pixwit-native";
 
 import closeIcon from "./assets/icons/close.svg";
 import folderIcon from "./assets/icons/folder.svg";
+import { activeThemeId, getTheme } from "./theme";
 import { createFolderPickerWindowOptions } from "./windowOptions";
 
 interface QuickFolderItem {
@@ -37,29 +38,6 @@ interface BreadcrumbSegment {
   label: string;
   path: string;
 }
-
-const F = {
-  bgDialog: "#14121D",
-  bgBar: "#100E18",
-  bgSidebar: "#110F1A",
-  bgList: "#15131F",
-  bgWell: "#0B0A10",
-  bgSubtle: "rgba(255, 255, 255, 0.045)",
-  bgHover: "rgba(255, 255, 255, 0.075)",
-  accentSolid: "#7C3AED",
-  accentHover: "#8B5CF6",
-  accentActive: "#6D28D9",
-  accentSoft: "rgba(139, 92, 246, 0.16)",
-  borderHairline: "rgba(255, 255, 255, 0.08)",
-  borderCard: "rgba(255, 255, 255, 0.12)",
-  borderViolet: "rgba(139, 92, 246, 0.40)",
-  textPrimary: "#F4F4F5",
-  textSecondary: "#9CA3AF",
-  textMuted: "#6B7280",
-  textSubtle: "#52525B",
-  violetTint: "#C4B5FD",
-  dangerText: "#FDA4AF",
-} as const;
 
 const pickerTitle = signal<string>("选择图片存储文件夹");
 const quickFolders = signal<QuickFolderItem[]>([]);
@@ -183,10 +161,18 @@ export function openFolderPicker(options: {
   if (isAvailable) {
     const win = Window.open(FolderPickerWindow, createFolderPickerWindowOptions());
     win.focus();
+    setTimeout(() => {
+      try {
+        PixWitCore.applyThemeIcon(activeThemeId());
+      } catch {
+        // Ignore outside native runtime
+      }
+    }, 120);
   }
 }
 
 export function FolderPickerWindow() {
+  const F = getTheme();
   const segments = () => buildBreadcrumbs(currentPath());
   const visibleSegments = () => {
     const all = segments();

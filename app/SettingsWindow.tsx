@@ -4,10 +4,16 @@ import { Button } from "nsh/base";
 import { Application, isAvailable, Window } from "nsh/desktop";
 import { PixWitCore } from "pixwit-native";
 
-import areaIcon from "./assets/icons/area_screenshot.svg";
 import closeIcon from "./assets/icons/close.svg";
 import folderIcon from "./assets/icons/folder.svg";
 import { openFolderPicker } from "./FolderPickerWindow";
+import {
+  activeThemeId,
+  applyAppTheme,
+  getTheme,
+  normalizeThemeId,
+  THEME_LIST,
+} from "./theme";
 
 interface SettingsPayload {
   historyDir: string;
@@ -15,6 +21,7 @@ interface SettingsPayload {
   autoCopyOnCapture: boolean;
   recordFps: number;
   showFloatingCapsule: boolean;
+  themeId?: string;
 }
 
 interface SaveSettingsResult {
@@ -23,6 +30,7 @@ interface SaveSettingsResult {
   recordFps: number;
   autoCopyOnCapture: boolean;
   showFloatingCapsule: boolean;
+  themeId?: string;
   message: string;
 }
 
@@ -40,30 +48,8 @@ interface FileAssocStatus {
   message: string;
 }
 
-const S = {
-  bgCanvas: "#0E0D14",
-  bgSurface: "#16141F",
-  bgWell: "#0B0A10",
-  bgFooter: "#110F19",
-  bgRow: "rgba(255, 255, 255, 0.04)",
-  bgSubtle: "rgba(255, 255, 255, 0.055)",
-  borderHairline: "rgba(255, 255, 255, 0.08)",
-  borderCard: "rgba(255, 255, 255, 0.11)",
-  borderDivider: "rgba(255, 255, 255, 0.055)",
-  borderViolet: "rgba(139, 92, 246, 0.48)",
-  accentSolid: "#7C3AED",
-  accentHover: "#8B5CF6",
-  accentActive: "#6D28D9",
-  accentSegBg: "#29233D",
-  ghostHover: "rgba(255, 255, 255, 0.07)",
-  trackOff: "rgba(255, 255, 255, 0.12)",
-  textPrimary: "#F4F4F5",
-  textSecondary: "#8B8D98",
-  textSection: "#8E8B9E",
-  textMuted: "#6B7280",
-  violetTint: "#C4B5FD",
-  successDot: "#34D399",
-} as const;
+const assocDirty = signal<boolean>(false);
+const settingsStatus = signal<string>("所有更改已自动保存");
 
 const launchAtLogin = signal<boolean>(false);
 const historyDirInput = signal<string>("");
@@ -80,8 +66,6 @@ const assocEntries = signal<ExtAssocEntry[]>([
   { ext: ".gif", registered: false, activeProgId: "", isSystemDefault: false },
   { ext: ".ico", registered: false, activeProgId: "", isSystemDefault: false },
 ]);
-const assocDirty = signal<boolean>(false);
-const settingsStatus = signal<string>("所有更改已自动保存");
 
 function parseJson<T>(raw: string, fallback: T): T {
   try {
@@ -98,12 +82,14 @@ export function loadPreferences() {
     autoCopyOnCapture: true,
     recordFps: 30,
     showFloatingCapsule: true,
+    themeId: "violet",
   });
   historyDirInput.set(payload.historyDir);
   effectiveHistoryDir.set(payload.effectiveHistoryDir);
   autoCopyOnCapture.set(payload.autoCopyOnCapture);
   recordFps.set(payload.recordFps);
   showFloatingCapsule.set(payload.showFloatingCapsule);
+  applyAppTheme(normalizeThemeId(payload.themeId), { syncNative: true });
 
   const assoc = parseJson<FileAssocStatus>(PixWitCore.getFileAssociations(), {
     ok: false,
@@ -139,6 +125,7 @@ function persistSettingsNow(hintText?: string) {
         autoCopyOnCapture: autoCopyOnCapture(),
         recordFps: recordFps(),
         showFloatingCapsule: showFloatingCapsule(),
+        themeId: activeThemeId(),
       }),
     ),
     {
@@ -147,6 +134,7 @@ function persistSettingsNow(hintText?: string) {
       recordFps: recordFps(),
       autoCopyOnCapture: autoCopyOnCapture(),
       showFloatingCapsule: showFloatingCapsule(),
+      themeId: activeThemeId(),
       message: "保存失败",
     },
   );
@@ -172,6 +160,7 @@ async function handleToggleLaunchAtLogin() {
 }
 
 function PillSwitch(props: { checked: () => boolean; label: string; onToggle: () => void }) {
+  const S = getTheme();
   const on = () => props.checked();
   return (
     <Button
@@ -184,7 +173,7 @@ function PillSwitch(props: { checked: () => boolean; label: string; onToggle: ()
         padding: 2,
         backgroundColor: on() ? S.accentSolid : S.trackOff,
         borderWidth: 1,
-        borderColor: on() ? "rgba(167, 139, 250, 0.65)" : "rgba(255, 255, 255, 0.10)",
+        borderColor: on() ? S.borderActiveViolet : "rgba(255, 255, 255, 0.10)",
         flexDirection: "row",
         alignItems: "center",
         justifyContent: on() ? "flex-end" : "flex-start",
@@ -203,6 +192,7 @@ function PillSwitch(props: { checked: () => boolean; label: string; onToggle: ()
 }
 
 function SettingRow(props: { title: string; desc: string; right: JSX.Element }) {
+  const S = getTheme();
   return (
     <View
       style={{
@@ -224,6 +214,7 @@ function SettingRow(props: { title: string; desc: string; right: JSX.Element }) 
 }
 
 export function SettingsWindow() {
+  const S = getTheme();
   return (
     <View
       style={{
@@ -251,7 +242,7 @@ export function SettingsWindow() {
         }}
       >
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-          <Image src={areaIcon} style={{ width: 16, height: 16, tintColor: S.violetTint }} />
+          <Image src={S.brandIcon} style={{ width: 18, height: 18 }} />
           <Text style={{ color: S.textPrimary, fontSize: 13.5, fontWeight: "600" }}>偏好设置</Text>
           <Text style={{ color: S.textMuted, fontSize: 11 }}>PixWit</Text>
         </View>
@@ -277,6 +268,84 @@ export function SettingsWindow() {
         style={{ flex: 1 }}
         contentStyle={{ paddingTop: 18, paddingBottom: 18, paddingLeft: 20, paddingRight: 20, gap: 18 }}
       >
+        {/* 分组零：外观与主题 */}
+        <View style={{ gap: 7 }}>
+          <Text style={{ color: S.textSection, fontSize: 11, fontWeight: "600", letterSpacing: 0.4, paddingLeft: 4 }}>
+            外观与主题
+          </Text>
+          <View
+            style={{
+              backgroundColor: S.bgSurface,
+              borderRadius: 11,
+              borderCurve: "continuous",
+              borderWidth: 1,
+              borderColor: S.borderHairline,
+              padding: 16,
+              gap: 12,
+            }}
+          >
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 12 }}>
+              <Image src={S.brandIcon} style={{ width: 32, height: 32 }} />
+              <View style={{ flex: 1, gap: 2 }}>
+                <Text style={{ color: S.textPrimary, fontSize: 13, fontWeight: "600" }}>
+                  {`当前主题：${S.name}`}
+                </Text>
+                <Text style={{ color: S.textSecondary, fontSize: 11.5, lineHeight: 16 }}>
+                  同步切换应用配色、托盘图标、任务栏图标与图片关联图标
+                </Text>
+              </View>
+            </View>
+
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+              {THEME_LIST.map((t) => {
+                const active = activeThemeId() === t.id;
+                return (
+                  <Button
+                    onPress={() => {
+                      applyAppTheme(t.id);
+                      persistSettingsNow(`已切换为「${t.name}」主题并更新图标`);
+                    }}
+                    accessibilityLabel={`主题 ${t.name}`}
+                    hoverStyle={{ backgroundColor: active ? S.accentSegBg : S.bgSubtle }}
+                    style={{
+                      height: 30,
+                      paddingLeft: 10,
+                      paddingRight: 11,
+                      borderRadius: 8,
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: 7,
+                      backgroundColor: active ? S.accentSegBg : S.bgRow,
+                      borderWidth: 1,
+                      borderColor: active ? S.borderActiveViolet : S.borderHairline,
+                    }}
+                  >
+                    <View
+                      style={{
+                        width: 11,
+                        height: 11,
+                        borderRadius: 999,
+                        backgroundColor: t.swatch,
+                        borderWidth: 1,
+                        borderColor: "rgba(255,255,255,0.45)",
+                      }}
+                    />
+                    <Text
+                      style={{
+                        color: active ? S.textPrimary : S.textSecondary,
+                        fontSize: 11.5,
+                        fontWeight: active ? "600" : "500",
+                      }}
+                    >
+                      {t.name}
+                    </Text>
+                  </Button>
+                );
+              })}
+            </View>
+          </View>
+        </View>
+
         {/* 分组一：常规与桌面入口 */}
         <View style={{ gap: 7 }}>
           <Text style={{ color: S.textSection, fontSize: 11, fontWeight: "600", letterSpacing: 0.4, paddingLeft: 4 }}>

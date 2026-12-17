@@ -25,9 +25,9 @@
 - [x] **全窗口交互与细节打磨**：补齐遮罩 `Ctrl+Z`/`Ctrl+C`/`Enter`、看图 `Ctrl+C`/拖放高亮/OCR 滚动选字/旋转独立符号、视频剪辑窗拖放与红字报错、`StickyNoteView` 悬浮条不随贴图变暗及窄窗防裁切、`SettingsWindow` 关联未保存提示、`FolderPickerWindow` 回车新建文件夹。
 - [ ] **长路径清单、`pick_video_file` 去 WinForms 与卸载注册表清理**
   - 为 `PixWit.exe` Manifest 补充 `longPathAware`；将 `pick_video_file` 替换为自研暗色文件选择器；完善 `PixWit.iss` 卸载清理注册表项。
-- [ ] **颜色主题选择与动态图标切换**
-  - 在偏好设置新增主题色预设（如紫罗兰 / 钴蓝 / 翠绿 / 琥珀 / 极简灰），持久化 `themeId` 并联动全应用高亮色、选区框色与品牌图标；
-  - 动态图标分层实现：托盘图标通过 `Tray.set({ icon })` 运行时传入主题 SVG/PNG 即时切换；应用内标题栏/胶囊图标通过 `tintColor`/SVG 响应式更新；任务栏与 `Alt+Tab` 窗口图标通过 Rust Win32 `SendMessageW(hwnd, WM_SETICON, ICON_SMALL/ICON_BIG, hicon)` 动态替换；关联图片后缀图标通过切换 `HKCU\Software\Classes\PixWit.Image\DefaultIcon` 指向对应主题 `.ico` 并触发 `SHChangeNotify(SHCNE_ASSOCCHANGED)` 刷新（仅 `PixWit.exe` 文件本身的静态 PE 资源图标无法运行时修改）。
+- [x] **颜色主题选择与动态图标切换**
+  - 已在偏好设置顶部新增「外观与主题」区块与 6 套预设（紫罗兰 / 钴蓝 / 翠绿 / 琥珀 / 绯红 / 极简灰），持久化 `themeId` 并联动全应用配色、选区框色、悬浮胶囊与品牌图标；
+  - 已实现 4 层动态图标切换：托盘图标通过 `Tray.set({ icon })` 即时切色；应用内标题栏图标响应式更新；任务栏与 `Alt+Tab` 窗口图标通过 Rust Win32 `CreateIconFromResourceEx` + `SendMessageW(hwnd, WM_SETICON)` 动态替换；关联图片后缀图标同步更新 `%LOCALAPPDATA%\PixWit\icons\pixwit_<theme>.ico` 与 `PixWit.Image\DefaultIcon` 并触发 `SHChangeNotify(SHCNE_ASSOCCHANGED)`。
 
 ---
 

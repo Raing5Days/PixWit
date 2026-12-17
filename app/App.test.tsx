@@ -24,6 +24,7 @@ import {
   REGION_OVERLAY_WINDOW_OPTIONS,
 } from "./windowOptions";
 import { computeGridColumns, groupItemsIntoRows, type GalleryItem } from "./ViewerWindow";
+import { activeThemeId, applyAppTheme, getTheme, normalizeThemeId, THEME_LIST } from "./theme";
 
 test("renders obsidian-glass floating capsule with accessible icon buttons", async () => {
   const app = await open("./App.tsx");
@@ -267,4 +268,24 @@ test("extractImagePathFromArgs parses quoted paths, file:// drop URIs, and skips
   expect(extractImagePathFromArgs(["file:///D:/my%20pics/preview.webp"])).toBe("D:\\my pics\\preview.webp");
   expect(extractImagePathFromArgs(["C:\\icons\\app.ico"])).toBe("C:\\icons\\app.ico");
   expect(extractImagePathFromArgs(["C:\\bin\\tool.exe"])).toBeNull();
+});
+
+test("theme registry supports 6 presets, normalization, and reactive switching", () => {
+  expect(THEME_LIST.length).toBe(6);
+  const ids = new Set(THEME_LIST.map((t) => t.id));
+  const swatches = new Set(THEME_LIST.map((t) => t.swatch));
+  expect(ids.size).toBe(6);
+  expect(swatches.size).toBe(6);
+
+  expect(normalizeThemeId("Cobalt")).toBe("cobalt");
+  expect(normalizeThemeId("  ROSE  ")).toBe("rose");
+  expect(normalizeThemeId("unknown-color")).toBe("violet");
+
+  const emerald = applyAppTheme("emerald", { syncNative: false });
+  expect(activeThemeId()).toBe("emerald");
+  expect(getTheme().id).toBe("emerald");
+  expect(getTheme().accentSolid).toBe(emerald.accentSolid);
+
+  applyAppTheme("violet", { syncNative: false });
+  expect(getTheme().id).toBe("violet");
 });

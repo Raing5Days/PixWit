@@ -234,7 +234,10 @@ mod win_reg {
         }
 
         let open_cmd = format!("\"{exe_path}\" \"%1\"");
-        let default_icon = format!("\"{exe_path}\",0");
+        let theme_id = crate::load_saved_theme_id();
+        let default_icon = crate::theme_icon::write_theme_ico_file(&theme_id)
+            .map(|p| format!("\"{}\",0", p.to_string_lossy()))
+            .unwrap_or_else(|_| format!("\"{exe_path}\",0"));
 
         if !selected.is_empty() {
             if let Err(e) = reg_set_sz(&format!("Software\\Classes\\{PROG_ID}"), None, "PixWit 图片")
@@ -330,6 +333,19 @@ mod win_reg {
             }
         }
     }
+
+    pub fn update_default_icon_if_registered(ico_path: &std::path::Path) {
+        let prog_key = format!("Software\\Classes\\{PROG_ID}");
+        if reg_get_sz(&prog_key, None).is_none() {
+            return;
+        }
+        let icon_val = format!("\"{}\",0", ico_path.to_string_lossy());
+        if reg_set_sz(&format!("{prog_key}\\DefaultIcon"), None, &icon_val).is_ok() {
+            unsafe {
+                SHChangeNotify(SHCNE_ASSOCCHANGED as i32, SHCNF_IDLIST, null(), null());
+            }
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -364,6 +380,8 @@ mod win_reg {
     pub fn is_primary_instance_running() -> bool {
         false
     }
+
+    pub fn update_default_icon_if_registered(_ico_path: &std::path::Path) {}
 }
 
 pub fn extract_image_arg_from_list(args: &[String], cwd: Option<&Path>) -> Option<String> {
@@ -463,6 +481,10 @@ pub fn set_file_associations(exts: &[String]) -> FileAssocStatus {
 
 pub fn open_default_apps_settings() -> bool {
     win_reg::open_default_apps_settings()
+}
+
+pub fn update_default_icon_if_registered(ico_path: &Path) {
+    win_reg::update_default_icon_if_registered(ico_path);
 }
 
 #[cfg(test)]

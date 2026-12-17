@@ -55,6 +55,7 @@ import {
   loadPreferences,
   SettingsWindow,
 } from "./SettingsWindow";
+import { activeThemeId, getTheme, registerThemeChangedHandler } from "./theme";
 import { openDirectImageFile, refreshGallery, setPinImageHandler, ViewerWindow } from "./ViewerWindow";
 
 type ToolId = "none" | "rect" | "circle" | "arrow" | "line" | "mosaic" | "text";
@@ -120,28 +121,7 @@ interface RecordStatusResult {
   message: string;
 }
 
-// Design tokens: Snipaste-clean Obsidian Glass + Muted Violet
-const T = {
-  glassSurface: "rgba(19, 17, 28, 0.84)",
-  glassToolbar: "rgba(22, 20, 32, 0.94)",
-  glassSubBar: "rgba(28, 25, 40, 0.95)",
-  canvasBacking: "rgba(12, 11, 18, 0.96)",
-  dimMask: "rgba(0, 0, 0, 0.34)",
-  idleDimMask: "rgba(0, 0, 0, 0.12)",
-  borderHairline: "rgba(255, 255, 255, 0.12)",
-  borderActiveViolet: "rgba(167, 139, 250, 0.55)",
-  selectionBorder: "#8B5CF6",
-  accentSolid: "#7C3AED",
-  accentHover: "#8B5CF6",
-  accentSoftBg: "rgba(139, 92, 246, 0.24)",
-  ghostHover: "rgba(255, 255, 255, 0.10)",
-  ghostActive: "rgba(255, 255, 255, 0.18)",
-  dangerHoverBg: "rgba(244, 63, 94, 0.22)",
-  textPrimary: "#F4F4F5",
-  textIcon: "#E4E4E7",
-  textSecondary: "#A1A1AA",
-  violetTint: "#C4B5FD",
-} as const;
+// Design tokens & palette now resolve dynamically via getTheme() in ./theme.ts
 
 const BTN_TRANSITION = {
   transitionProperty: "background-color, border-color, opacity, transform",
@@ -317,7 +297,15 @@ function openWindowSafely(
   errorHint: string,
 ): WindowRef | null {
   try {
-    return Window.open(component, options);
+    const win = Window.open(component, options);
+    setTimeout(() => {
+      try {
+        PixWitCore.applyThemeIcon(activeThemeId());
+      } catch {
+        // Ignore outside native runtime
+      }
+    }, 120);
+    return win;
   } catch (err) {
     statusHint.set(errorHint);
     showCapsule();
@@ -765,6 +753,27 @@ function openSettingsWindow() {
   win?.focus();
 }
 
+function syncTrayMenu() {
+  if (!isAvailable) return;
+  const theme = getTheme();
+  Tray.set({
+    icon: theme.brandIcon,
+    tooltip: "PixWit · Alt+W 截图",
+    menu: [
+      { label: "区域截图 (Alt+W)", onSelect: () => startCaptureFlow(false) },
+      { label: "全屏截图", onSelect: () => startCaptureFlow(true) },
+      { label: "开始全屏录屏", onSelect: startFullscreenRecording },
+      { label: "视频剪辑 / GIF 导出", onSelect: () => openMediaStudio() },
+      { label: "历史画廊 / 图片查看器", onSelect: openGalleryViewer },
+      { label: "偏好设置", onSelect: openSettingsWindow },
+      { label: "显示悬浮胶囊", onSelect: () => showCapsule(true) },
+      { label: "打开历史目录", onSelect: handleOpenHistory },
+      { type: "separator" },
+      { label: "退出 PixWit", onSelect: () => Application.quit() },
+    ],
+  });
+}
+
 let desktopInitialized = false;
 let pendingOpenTimer: number | undefined;
 function initDesktopIntegrations() {
@@ -774,6 +783,7 @@ function initDesktopIntegrations() {
   desktopInitialized = true;
   Application.setQuitMode("explicit");
   setPinImageHandler(pinImageFileToSticky);
+  registerThemeChangedHandler(() => syncTrayMenu());
   loadPreferences();
   if (!isFloatingCapsuleEnabled()) {
     setTimeout(() => hideCapsule(), 0);
@@ -820,21 +830,7 @@ function initDesktopIntegrations() {
     PixWitCore.logViewerEvent(`listener attach error: ${String(err)}`);
   }
 
-  Tray.set({
-    tooltip: "PixWit · Alt+W 截图",
-    menu: [
-      { label: "区域截图 (Alt+W)", onSelect: () => startCaptureFlow(false) },
-      { label: "全屏截图", onSelect: () => startCaptureFlow(true) },
-      { label: "开始全屏录屏", onSelect: startFullscreenRecording },
-      { label: "视频剪辑 / GIF 导出", onSelect: () => openMediaStudio() },
-      { label: "历史画廊 / 图片查看器", onSelect: openGalleryViewer },
-      { label: "偏好设置", onSelect: openSettingsWindow },
-      { label: "显示悬浮胶囊", onSelect: () => showCapsule(true) },
-      { label: "打开历史目录", onSelect: handleOpenHistory },
-      { type: "separator" },
-      { label: "退出 PixWit", onSelect: () => Application.quit() },
-    ],
-  });
+  syncTrayMenu();
 
   GlobalShortcut.unregisterAll();
   void Promise.all(CAPTURE_SHORTCUTS.map((key) => GlobalShortcut.register(key, () => startCaptureFlow(false))));
@@ -862,19 +858,20 @@ function initDesktopIntegrations() {
   });
 }
 
-// 1. 迷你悬浮胶囊（48×92 烟熏暗紫玻璃入口，无 DWM 矩形毛玻璃底角）
+// 1. 迷你悬浮胶囊（48×92 烟熏玻璃入口，无 DWM 矩形毛玻璃底角）
 function MainCapsuleView() {
   initDesktopIntegrations();
+  const T = getTheme();
 
   return (
     <View
       style={{
         flex: 1,
-        backgroundColor: "rgba(19, 17, 28, 0.94)",
+        backgroundColor: T.glassSurface,
         borderRadius: 14,
         borderCurve: "continuous",
         borderWidth: 1,
-        borderColor: "rgba(255, 255, 255, 0.14)",
+        borderColor: T.borderActiveViolet,
         padding: 5,
         gap: 5,
         alignItems: "center",
@@ -907,14 +904,14 @@ function MainCapsuleView() {
         onPress={() => startCaptureFlow(false)}
         tooltip="区域截图 (Alt+W)"
         accessibilityLabel="区域截图"
-        hoverStyle={{ backgroundColor: T.accentSolid, borderColor: "#C4B5FD" }}
-        activeStyle={{ backgroundColor: "#6D28D9", transform: [{ scale: 0.94 }] }}
+        hoverStyle={{ backgroundColor: T.accentHover, borderColor: T.violetTint }}
+        activeStyle={{ backgroundColor: T.accentActive, transform: [{ scale: 0.94 }] }}
         style={{
           width: 38,
           height: 38,
           borderRadius: 10,
           borderCurve: "continuous",
-          backgroundColor: "rgba(139, 92, 246, 0.28)",
+          backgroundColor: T.accentSoftBg,
           borderWidth: 1,
           borderColor: T.borderActiveViolet,
           alignItems: "center",
@@ -972,6 +969,7 @@ function cursorForDragMode(mode: DragMode, tool: ToolId) {
 
 // 2. Snipaste 一体化全屏遮罩：自动窗口探测 + 8 手柄精调 + 原地实时标注与紧凑工具条
 function RegionSelectorOverlay() {
+  const T = getTheme();
   const overlayPan = PanResponder.create({
     onStartShouldSetPanResponder: () => true,
     onMoveShouldSetPanResponder: () => true,
@@ -1272,7 +1270,7 @@ function RegionSelectorOverlay() {
                   width: box.w,
                   height: box.h,
                   borderWidth: isIdleHover ? 2 : 1.5,
-                  borderColor: isIdleHover ? "#A78BFA" : T.selectionBorder,
+                  borderColor: isIdleHover ? T.violetTint : T.selectionBorder,
                 }}
               />
 
@@ -1520,15 +1518,15 @@ function RegionSelectorOverlay() {
                     onPress={() => handleToggleTool(item.id)}
                     tooltip={item.label}
                     accessibilityLabel={item.label}
-                    hoverStyle={{ backgroundColor: selected ? "rgba(139, 92, 246, 0.24)" : T.ghostHover }}
+                    hoverStyle={{ backgroundColor: selected ? T.accentSoftBg : T.ghostHover }}
                     activeStyle={{ transform: [{ scale: 0.94 }] }}
                     style={{
                       width: 30,
                       height: 30,
                       borderRadius: 7,
-                      backgroundColor: selected ? "rgba(139, 92, 246, 0.22)" : "transparent",
+                      backgroundColor: selected ? T.accentSoftBg : "transparent",
                       borderWidth: selected ? 1 : 0,
-                      borderColor: selected ? "rgba(167, 139, 250, 0.50)" : "transparent",
+                      borderColor: selected ? T.borderActiveViolet : "transparent",
                       alignItems: "center",
                       justifyContent: "center",
                       ...BTN_TRANSITION,
@@ -1536,7 +1534,7 @@ function RegionSelectorOverlay() {
                   >
                     <Image
                       src={item.icon}
-                      style={{ width: 15, height: 15, tintColor: selected ? "#DDD6FE" : T.textIcon }}
+                      style={{ width: 15, height: 15, tintColor: selected ? T.violetTint : T.textIcon }}
                     />
                   </Button>
                 );
@@ -1940,6 +1938,7 @@ function applyStickyZoom(nextZoom: number) {
 }
 
 function StickyNoteView() {
+  const T = getTheme();
   const cycleOpacity = () => {
     const cur = stickyOpacity();
     if (cur > 0.9) stickyOpacity.set(0.85);
@@ -2110,6 +2109,7 @@ function StickyNoteView() {
 
 // 4. 紧凑录屏控制悬浮胶囊（时间 + 暂停 + 停止剪辑）
 function RecordingBarView() {
+  const T = getTheme();
   const formatClock = (sec: number) => {
     const m = Math.floor(sec / 60);
     const s = sec % 60;

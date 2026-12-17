@@ -26,6 +26,7 @@ mod assoc;
 mod gallery;
 mod media;
 mod ocr;
+mod theme_icon;
 
 /// Exports `PixWitCore` to `App.tsx` via `import { PixWitCore } from "pixwit-native"`.
 #[native_module("pixwit-native")]
@@ -147,6 +148,8 @@ pub struct AppSettings {
     pub record_fps: i32,
     #[serde(default = "default_show_capsule")]
     pub show_floating_capsule: bool,
+    #[serde(default = "default_theme_id")]
+    pub theme_id: String,
 }
 
 fn default_auto_copy() -> bool {
@@ -161,6 +164,10 @@ fn default_show_capsule() -> bool {
     true
 }
 
+fn default_theme_id() -> String {
+    "violet".to_owned()
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
@@ -168,12 +175,17 @@ impl Default for AppSettings {
             auto_copy_on_capture: true,
             record_fps: 30,
             show_floating_capsule: true,
+            theme_id: default_theme_id(),
         }
     }
 }
 
 fn settings_file_path() -> PathBuf {
     gallery::app_data_dir().join("settings.json")
+}
+
+pub fn load_saved_theme_id() -> String {
+    load_app_settings_from_path(&settings_file_path()).theme_id
 }
 
 fn default_history_dir() -> PathBuf {
@@ -192,6 +204,7 @@ pub fn load_app_settings_from_path(path: &Path) -> AppSettings {
     let mut s = serde_json::from_str::<AppSettings>(&raw).unwrap_or_default();
     s.history_dir = s.history_dir.trim().to_owned();
     s.record_fps = s.record_fps.clamp(10, 60);
+    s.theme_id = theme_icon::normalize_theme_id(&s.theme_id).to_owned();
     s
 }
 
@@ -204,6 +217,7 @@ pub fn save_app_settings_to_path(path: &Path, settings: &AppSettings) -> Result<
         auto_copy_on_capture: settings.auto_copy_on_capture,
         record_fps: settings.record_fps.clamp(10, 60),
         show_floating_capsule: settings.show_floating_capsule,
+        theme_id: theme_icon::normalize_theme_id(&settings.theme_id).to_owned(),
     };
     let json = serde_json::to_string_pretty(&normalized).map_err(|e| format!("序列化设置失败: {e}"))?;
     fs::write(path, json).map_err(|e| format!("写入设置失败: {e}"))
@@ -2396,6 +2410,7 @@ impl PixWitCore {
             auto_copy_on_capture: bool,
             record_fps: i32,
             show_floating_capsule: bool,
+            theme_id: String,
         }
         let s = load_app_settings_from_path(&settings_file_path());
         serde_json::to_string(&SettingsPayload {
@@ -2404,6 +2419,7 @@ impl PixWitCore {
             auto_copy_on_capture: s.auto_copy_on_capture,
             record_fps: s.record_fps,
             show_floating_capsule: s.show_floating_capsule,
+            theme_id: s.theme_id,
         })
         .unwrap_or_default()
     }
@@ -2418,6 +2434,7 @@ impl PixWitCore {
             record_fps: i32,
             auto_copy_on_capture: bool,
             show_floating_capsule: bool,
+            theme_id: String,
             message: String,
         }
         let parsed = match serde_json::from_str::<AppSettings>(&settings_json) {
@@ -2429,11 +2446,13 @@ impl PixWitCore {
                     record_fps: 30,
                     auto_copy_on_capture: true,
                     show_floating_capsule: true,
+                    theme_id: default_theme_id(),
                     message: format!("设置格式错误: {err}"),
                 })
                 .unwrap_or_default();
             }
         };
+        let normalized_theme = theme_icon::normalize_theme_id(&parsed.theme_id).to_owned();
         match save_app_settings_to_path(&settings_file_path(), &parsed) {
             Ok(()) => {
                 let effective = history_dir().to_string_lossy().into_owned();
@@ -2443,6 +2462,7 @@ impl PixWitCore {
                     record_fps: parsed.record_fps.clamp(10, 60),
                     auto_copy_on_capture: parsed.auto_copy_on_capture,
                     show_floating_capsule: parsed.show_floating_capsule,
+                    theme_id: normalized_theme,
                     message: "偏好设置已保存".to_owned(),
                 })
                 .unwrap_or_default()
@@ -2453,10 +2473,18 @@ impl PixWitCore {
                 record_fps: parsed.record_fps.clamp(10, 60),
                 auto_copy_on_capture: parsed.auto_copy_on_capture,
                 show_floating_capsule: parsed.show_floating_capsule,
+                theme_id: normalized_theme,
                 message: err,
             })
             .unwrap_or_default(),
         }
+    }
+
+    /// Generates the theme `.ico`, updates active Win32 top-level window icons
+    /// (`WM_SETICON`), and refreshes `PixWit.Image\DefaultIcon` if registered.
+    pub fn apply_theme_icon(theme_id: String) -> String {
+        let res = theme_icon::apply_theme_icon(&theme_id);
+        serde_json::to_string(&res).unwrap_or_default()
     }
 }
 
@@ -2604,12 +2632,14 @@ mod tests {
         assert!(defaults.auto_copy_on_capture);
         assert!(defaults.show_floating_capsule);
         assert_eq!(defaults.record_fps, 30);
+        assert_eq!(defaults.theme_id, "violet");
 
         let custom = AppSettings {
             history_dir: "  D:/CustomShots  ".to_owned(),
             auto_copy_on_capture: false,
             record_fps: 120,
             show_floating_capsule: false,
+            theme_id: "Cobalt".to_owned(),
         };
         save_app_settings_to_path(&cfg, &custom).expect("save settings ok");
 
@@ -2618,6 +2648,15 @@ mod tests {
         assert!(!reloaded.auto_copy_on_capture);
         assert!(!reloaded.show_floating_capsule);
         assert_eq!(reloaded.record_fps, 60);
+        assert_eq!(reloaded.theme_id, "cobalt");
+
+        let invalid = AppSettings {
+            theme_id: "neon-invalid".to_owned(),
+            ..custom
+        };
+        save_app_settings_to_path(&cfg, &invalid).expect("save invalid theme fallback");
+        let reloaded_fallback = load_app_settings_from_path(&cfg);
+        assert_eq!(reloaded_fallback.theme_id, "violet");
 
         let _ = fs::remove_dir_all(&base);
     }

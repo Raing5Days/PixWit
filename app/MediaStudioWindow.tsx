@@ -3,8 +3,8 @@ import { Button, Input } from "nsh/base";
 import { isAvailable, Window } from "nsh/desktop";
 import { PixWitCore } from "pixwit-native";
 
-import areaIcon from "./assets/icons/area_screenshot.svg";
 import closeIcon from "./assets/icons/close.svg";
+import { getTheme } from "./theme";
 
 interface VideoProbeResult {
   ok: boolean;
@@ -22,21 +22,6 @@ interface MediaOpResult {
   elapsedMs: number;
   message: string;
 }
-
-const M = {
-  bgCanvas: "#110F1A",
-  bgSurface: "#191626",
-  bgCard: "rgba(255, 255, 255, 0.04)",
-  borderHairline: "rgba(255, 255, 255, 0.11)",
-  borderViolet: "rgba(167, 139, 250, 0.50)",
-  accentSolid: "#7C3AED",
-  accentHover: "#8B5CF6",
-  ghostHover: "rgba(255, 255, 255, 0.09)",
-  textPrimary: "#F4F4F5",
-  textSecondary: "#A1A1AA",
-  violetTint: "#C4B5FD",
-  successText: "#34D399",
-} as const;
 
 const videoPath = signal<string>("");
 const probeInfo = signal<VideoProbeResult | null>(null);
@@ -175,6 +160,7 @@ function handleGifExport() {
 }
 
 export function MediaStudioWindow() {
+  const M = getTheme();
   const p = () => probeInfo();
 
   return (
@@ -188,7 +174,7 @@ export function MediaStudioWindow() {
       }}
       style={{
         flex: 1,
-        backgroundColor: "#0E0D14",
+        backgroundColor: M.bgCanvas,
         borderRadius: 12,
         borderCurve: "continuous",
         borderWidth: isVideoDragOver() ? 2 : 1,
@@ -201,7 +187,7 @@ export function MediaStudioWindow() {
         desktop={{ windowDrag: true }}
         style={{
           height: 40,
-          backgroundColor: "#14121D",
+          backgroundColor: M.bgBar,
           borderBottomWidth: 1,
           borderBottomColor: "rgba(255, 255, 255, 0.06)",
           paddingLeft: 16,
@@ -212,7 +198,7 @@ export function MediaStudioWindow() {
         }}
       >
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-          <Image src={areaIcon} style={{ width: 15, height: 15, tintColor: M.violetTint }} />
+          <Image src={M.brandIcon} style={{ width: 16, height: 16 }} />
           <Text style={{ color: M.textPrimary, fontSize: 13, fontWeight: "600" }}>视频剪辑与高清 GIF</Text>
         </View>
         <Button

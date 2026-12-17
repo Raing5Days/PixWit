@@ -3,12 +3,12 @@ import { Button, Input } from "nsh/base";
 import { isAvailable, Window } from "nsh/desktop";
 import { PixWitCore } from "pixwit-native";
 
-import areaIcon from "./assets/icons/area_screenshot.svg";
 import closeIcon from "./assets/icons/close.svg";
 import copyIcon from "./assets/icons/copy.svg";
 import pinIcon from "./assets/icons/pin.svg";
 import { openFolderPicker } from "./FolderPickerWindow";
 import { extractImagePathFromArgs } from "./selectionGeometry";
+import { getTheme } from "./theme";
 
 export interface GalleryItem {
   path: string;
@@ -62,23 +62,6 @@ interface GalleryRow {
   key: string;
   cells: Array<{ item: GalleryItem; index: number }>;
 }
-
-const V = {
-  bgCanvas: "#110F1A",
-  bgSurface: "#191626",
-  bgElevated: "rgba(28, 25, 42, 0.94)",
-  bgCard: "rgba(255, 255, 255, 0.04)",
-  bgCardHover: "rgba(139, 92, 246, 0.16)",
-  borderHairline: "rgba(255, 255, 255, 0.10)",
-  borderViolet: "rgba(167, 139, 250, 0.45)",
-  accentSolid: "#7C3AED",
-  accentHover: "#8B5CF6",
-  ghostHover: "rgba(255, 255, 255, 0.09)",
-  dangerHover: "rgba(244, 63, 94, 0.24)",
-  textPrimary: "#F4F4F5",
-  textSecondary: "#A1A1AA",
-  violetTint: "#C4B5FD",
-} as const;
 
 const currentFolder = signal<string>("");
 const activeFolderLabel = signal<string>("截图历史");
@@ -460,6 +443,7 @@ function formatSizeKb(bytes: number): string {
 }
 
 export function ViewerWindow() {
+  const V = getTheme();
   if (!initialized) {
     initialized = true;
     if (isAvailable) {
@@ -558,11 +542,11 @@ export function ViewerWindow() {
       }}
       style={{
         flex: 1,
-        backgroundColor: "#0E0D14",
+        backgroundColor: V.bgCanvas,
         borderRadius: 12,
         borderCurve: "continuous",
         borderWidth: isDragOver() ? 2 : 1,
-        borderColor: isDragOver() ? V.accentHover : "rgba(255, 255, 255, 0.11)",
+        borderColor: isDragOver() ? V.accentHover : V.borderCard,
         overflow: "hidden",
       }}
     >
@@ -571,7 +555,7 @@ export function ViewerWindow() {
         desktop={{ windowDrag: true }}
         style={{
           height: 38,
-          backgroundColor: "#14121D",
+          backgroundColor: V.bgBar,
           borderBottomWidth: 1,
           borderBottomColor: "rgba(255, 255, 255, 0.06)",
           paddingLeft: 14,
@@ -582,7 +566,7 @@ export function ViewerWindow() {
         }}
       >
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-          <Image src={areaIcon} style={{ width: 15, height: 15, tintColor: V.violetTint }} />
+          <Image src={V.brandIcon} style={{ width: 16, height: 16 }} />
           <Text style={{ color: V.textPrimary, fontSize: 12.5, fontWeight: "600" }}>
             {viewMode() === "viewer" && currentItem()
               ? `${currentItem()!.filename} · PixWit 看图`
