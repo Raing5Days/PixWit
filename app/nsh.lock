@@ -1,0 +1,11 @@
+{
+  "version": 2,
+  "packages": [
+    {
+      "name": "pixwit-native",
+      "version": "0.1.0",
+      "path": "ext/pixwit-native",
+      "module": "pixwit-native"
+    }
+  ]
+}

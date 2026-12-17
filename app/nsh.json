@@ -1,0 +1,23 @@
+{
+  "name": "PixWit",
+  "id": "io.github.raing5days.pixwit",
+  "version": "2.0.0",
+  "build": 1,
+  "icon": "assets/icon.png",
+  "capabilities": {
+    "application": true,
+    "clipboard": true,
+    "picker": true,
+    "notifications": true,
+    "windows": {
+      "kinds": ["normal", "dialog", "panel", "popup", "overlay"],
+      "levels": ["normal", "floating", "aboveDock", "desktopIcon", "screenSaver"],
+      "overlay": true
+    }
+  },
+  "dependencies": {
+    "pixwit-native": {
+      "path": "ext/pixwit-native"
+    }
+  }
+}
