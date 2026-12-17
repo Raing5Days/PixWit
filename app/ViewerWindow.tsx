@@ -1,12 +1,12 @@
-import { Image, List, PanResponder, signal, Text, View } from "nsh";
+import { Image, List, PanResponder, Scroll, signal, Text, View } from "nsh";
 import { Button, Input } from "nsh/base";
 import { isAvailable, Window } from "nsh/desktop";
 import { PixWitCore } from "pixwit-native";
 
+import areaIcon from "./assets/icons/area_screenshot.svg";
 import closeIcon from "./assets/icons/close.svg";
 import copyIcon from "./assets/icons/copy.svg";
 import pinIcon from "./assets/icons/pin.svg";
-import undoIcon from "./assets/icons/undo.svg";
 import { openFolderPicker } from "./FolderPickerWindow";
 import { extractImagePathFromArgs } from "./selectionGeometry";
 
@@ -98,12 +98,15 @@ const viewerRotation = signal<number>(0);
 const viewerOcrText = signal<string | null>(null);
 const viewerOcrElapsed = signal<number>(0);
 const showInfoHud = signal<boolean>(false);
+const isDragOver = signal<boolean>(false);
+const pendingDeletePath = signal<string | null>(null);
 
 const panStartOffset = signal<{ x: number; y: number }>({ x: 0, y: 0 });
 const panStartPointer = signal<{ x: number; y: number }>({ x: 0, y: 0 });
 
 let initialized = false;
 let thumbPollTimer: number | undefined;
+let deleteConfirmTimer: number | undefined;
 let lastViewerTapTs = 0;
 let lastViewerTapPos = { x: 0, y: 0 };
 let pinImageHandler: ((path: string) => void) | null = null;
@@ -400,6 +403,18 @@ function handleViewerDelete() {
   const idx = selectedIndex();
   const cur = items[idx];
   if (!cur) return;
+
+  if (pendingDeletePath() !== cur.path) {
+    pendingDeletePath.set(cur.path);
+    galleryStatus.set("再次点击「删除」或按 Delete 确认永久删除");
+    if (deleteConfirmTimer !== undefined) {
+      clearTimeout(deleteConfirmTimer);
+    }
+    deleteConfirmTimer = setTimeout(() => pendingDeletePath.set(null), 3000);
+    return;
+  }
+
+  pendingDeletePath.set(null);
   const res = parseJson<DeleteResult>(PixWitCore.deleteImageFile(cur.path), {
     ok: false,
     message: "删除失败",
@@ -489,16 +504,36 @@ export function ViewerWindow() {
   return (
     <View
       focusable
+      onFileDragEnter={() => isDragOver.set(true)}
+      onFileDragLeave={() => isDragOver.set(false)}
       onFileDrop={(e) => {
+        isDragOver.set(false);
         const dropped = extractImagePathFromArgs(e.uris);
         if (dropped) {
           openDirectImageFile(dropped);
         }
       }}
       onKeyDown={(e) => {
+        const mod = e.modifiers.control || e.modifiers.platform;
+        if (e.key === "Escape") {
+          if (viewerOcrText() !== null) {
+            viewerOcrText.set(null);
+          } else if (showInfoHud()) {
+            showInfoHud.set(false);
+          } else if (pendingDeletePath()) {
+            pendingDeletePath.set(null);
+          } else if (viewMode() === "viewer") {
+            viewMode.set("grid");
+          } else if (isAvailable) {
+            Window.get("gallery-viewer")?.close();
+          }
+          return;
+        }
         if (viewMode() !== "viewer") return;
         const k = e.key;
-        if (k === "ArrowLeft" || k === "a" || k === "A") {
+        if (mod && (k === "c" || k === "C")) {
+          handleViewerCopy();
+        } else if (k === "ArrowLeft" || k === "a" || k === "A") {
           stepViewerImage(-1);
         } else if (k === "ArrowRight" || k === "d" || k === "D") {
           stepViewerImage(1);
@@ -521,8 +556,71 @@ export function ViewerWindow() {
           handleViewerDelete();
         }
       }}
-      style={{ flex: 1, backgroundColor: V.bgCanvas }}
+      style={{
+        flex: 1,
+        backgroundColor: "#0E0D14",
+        borderRadius: 12,
+        borderCurve: "continuous",
+        borderWidth: isDragOver() ? 2 : 1,
+        borderColor: isDragOver() ? V.accentHover : "rgba(255, 255, 255, 0.11)",
+        overflow: "hidden",
+      }}
     >
+      {/* 无边框暗色标题栏 */}
+      <View
+        desktop={{ windowDrag: true }}
+        style={{
+          height: 38,
+          backgroundColor: "#14121D",
+          borderBottomWidth: 1,
+          borderBottomColor: "rgba(255, 255, 255, 0.06)",
+          paddingLeft: 14,
+          paddingRight: 10,
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "space-between",
+        }}
+      >
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+          <Image src={areaIcon} style={{ width: 15, height: 15, tintColor: V.violetTint }} />
+          <Text style={{ color: V.textPrimary, fontSize: 12.5, fontWeight: "600" }}>
+            {viewMode() === "viewer" && currentItem()
+              ? `${currentItem()!.filename} · PixWit 看图`
+              : "PixWit · 超高速图片查看器与历史画廊"}
+          </Text>
+        </View>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+          <Button
+            onPress={() => {
+              if (isAvailable) Window.get("gallery-viewer")?.minimize();
+            }}
+            accessibilityLabel="最小化"
+            hoverStyle={{ backgroundColor: V.ghostHover }}
+            style={{ width: 26, height: 26, borderRadius: 6, alignItems: "center", justifyContent: "center" }}
+          >
+            <Text style={{ color: V.textSecondary, fontSize: 12 }}>─</Text>
+          </Button>
+          <Button
+            onPress={toggleViewerFullscreen}
+            accessibilityLabel="切换全屏"
+            hoverStyle={{ backgroundColor: V.ghostHover }}
+            style={{ width: 26, height: 26, borderRadius: 6, alignItems: "center", justifyContent: "center" }}
+          >
+            <Text style={{ color: V.textSecondary, fontSize: 11 }}>□</Text>
+          </Button>
+          <Button
+            onPress={() => {
+              if (isAvailable) Window.get("gallery-viewer")?.close();
+            }}
+            accessibilityLabel="关闭看图器"
+            hoverStyle={{ backgroundColor: V.dangerHover }}
+            style={{ width: 26, height: 26, borderRadius: 6, alignItems: "center", justifyContent: "center" }}
+          >
+            <Image src={closeIcon} style={{ width: 10, height: 10, tintColor: V.textSecondary }} />
+          </Button>
+        </View>
+      </View>
+
       {/* 顶部工具栏 */}
       <View
         style={{
@@ -703,9 +801,13 @@ export function ViewerWindow() {
             style={{ flex: 1, padding: 14 }}
             empty={
               <View style={{ flex: 1, minHeight: 420, alignItems: "center", justifyContent: "center", gap: 8 }}>
-                <Text style={{ color: V.textPrimary, fontSize: 15, fontWeight: "600" }}>当前目录暂无图片</Text>
+                <Text style={{ color: V.textPrimary, fontSize: 15, fontWeight: "600" }}>
+                  {searchQuery().trim() ? `未找到匹配「${searchQuery().trim()}」的图片` : "当前目录暂无图片"}
+                </Text>
                 <Text style={{ color: V.textSecondary, fontSize: 12 }}>
-                  使用 Alt+W 截图后将自动录入 SQLite 索引，或点击上方「打开文件夹...」浏览本地图库
+                  {searchQuery().trim()
+                    ? "请尝试更换文件名/OCR 关键词，或清空搜索框"
+                    : "使用 Alt+W 截图后将自动录入 SQLite 索引，或直接拖入图片 / 点击「打开文件夹...」"}
                 </Text>
               </View>
             }
@@ -935,7 +1037,11 @@ export function ViewerWindow() {
                   </Button>
                 </View>
               </View>
-              <Text style={{ color: V.textPrimary, fontSize: 12 }}>{viewerOcrText()}</Text>
+              <Scroll style={{ maxHeight: 280 }}>
+                <Text style={{ color: V.textPrimary, fontSize: 12 }}>
+                  {viewerOcrText()}
+                </Text>
+              </Scroll>
             </View>
           ) : null}
 
@@ -979,6 +1085,7 @@ export function ViewerWindow() {
                   viewerZoom.set(1.0);
                   viewerOffset.set({ x: 0, y: 0 });
                 }}
+                tooltip="重置适应窗口 (0)"
                 hoverStyle={{ backgroundColor: V.ghostHover }}
                 style={{ height: 26, paddingLeft: 8, paddingRight: 8, borderRadius: 6, justifyContent: "center" }}
               >
@@ -986,12 +1093,10 @@ export function ViewerWindow() {
               </Button>
               <Button
                 onPress={() => {
-                  const data = viewerImage();
-                  if (data && data.width > 0) {
-                    viewerZoom.set(1.0);
-                    viewerOffset.set({ x: 0, y: 0 });
-                  }
+                  viewerZoom.set(viewerZoom() >= 1.9 ? 1.0 : 2.0);
+                  if (viewerZoom() === 1.0) viewerOffset.set({ x: 0, y: 0 });
                 }}
+                tooltip="点击切换 100% / 200% 细节放大"
                 hoverStyle={{ backgroundColor: V.ghostHover }}
                 style={{ height: 26, paddingLeft: 8, paddingRight: 8, borderRadius: 6, justifyContent: "center" }}
               >
@@ -1001,10 +1106,11 @@ export function ViewerWindow() {
               </Button>
               <Button
                 onPress={() => viewerRotation.set((viewerRotation() + 90) % 360)}
+                tooltip="顺时针旋转 90° (R)"
                 hoverStyle={{ backgroundColor: V.ghostHover }}
                 style={{ height: 26, paddingLeft: 8, paddingRight: 8, borderRadius: 6, alignItems: "center", justifyContent: "center", flexDirection: "row", gap: 4 }}
               >
-                <Image src={undoIcon} style={{ width: 13, height: 13, tintColor: V.textPrimary }} />
+                <Text style={{ color: V.violetTint, fontSize: 13, fontWeight: "700" }}>↻</Text>
                 <Text style={{ color: V.textPrimary, fontSize: 11 }}>旋转</Text>
               </Button>
 
@@ -1068,9 +1174,19 @@ export function ViewerWindow() {
               <Button
                 onPress={handleViewerDelete}
                 hoverStyle={{ backgroundColor: V.dangerHover }}
-                style={{ height: 26, paddingLeft: 8, paddingRight: 8, borderRadius: 6, justifyContent: "center" }}
+                style={{
+                  height: 26,
+                  paddingLeft: 8,
+                  paddingRight: 8,
+                  borderRadius: 6,
+                  backgroundColor:
+                    currentItem() && pendingDeletePath() === currentItem()!.path ? "rgba(244, 63, 94, 0.30)" : "transparent",
+                  justifyContent: "center",
+                }}
               >
-                <Text style={{ color: "#FDA4AF", fontSize: 11 }}>删除</Text>
+                <Text style={{ color: "#FDA4AF", fontSize: 11, fontWeight: "600" }}>
+                  {currentItem() && pendingDeletePath() === currentItem()!.path ? "确认删除?" : "删除"}
+                </Text>
               </Button>
 
               <View style={{ width: 1, height: 16, backgroundColor: "rgba(255, 255, 255, 0.14)" }} />

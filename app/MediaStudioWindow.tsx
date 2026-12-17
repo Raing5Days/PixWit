@@ -1,6 +1,10 @@
-import { signal, Text, View } from "nsh";
+import { Image, signal, Text, View } from "nsh";
 import { Button, Input } from "nsh/base";
+import { isAvailable, Window } from "nsh/desktop";
 import { PixWitCore } from "pixwit-native";
+
+import areaIcon from "./assets/icons/area_screenshot.svg";
+import closeIcon from "./assets/icons/close.svg";
 
 interface VideoProbeResult {
   ok: boolean;
@@ -43,9 +47,11 @@ const cutStartText = signal<string>("1.0");
 const cutEndText = signal<string>("2.0");
 const gifFps = signal<number>(15);
 const gifWidth = signal<number>(640);
-const studioStatus = signal<string>("选择录屏 MP4 或本地视频开始剪辑 / 导出 GIF");
+const studioStatus = signal<string>("选择或拖入录屏 MP4 / 本地视频开始剪辑 / 导出 GIF");
+const studioError = signal<boolean>(false);
 const lastOutputPath = signal<string>("");
 const isBusy = signal<boolean>(false);
+const isVideoDragOver = signal<boolean>(false);
 
 function parseJson<T>(raw: string, fallback: T): T {
   try {
@@ -55,11 +61,29 @@ function parseJson<T>(raw: string, fallback: T): T {
   }
 }
 
+function extractVideoPath(uris: ReadonlyArray<string>): string | null {
+  for (const raw of uris) {
+    let candidate = raw.trim().replace(/^["']|["']$/g, "");
+    if (/^file:\/\//i.test(candidate)) {
+      try {
+        candidate = decodeURIComponent(candidate.replace(/^file:\/+/i, "")).replace(/\//g, "\\");
+      } catch {
+        continue;
+      }
+    }
+    if (/\.(mp4|mkv|mov|avi|webm)$/i.test(candidate)) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
 export function loadMediaFile(path: string) {
   const trimmed = path.trim();
   if (!trimmed) return;
   videoPath.set(trimmed);
   lastOutputPath.set("");
+  studioError.set(false);
 
   const probe = parseJson<VideoProbeResult>(PixWitCore.probeVideo(trimmed), {
     ok: false,
@@ -79,8 +103,10 @@ export function loadMediaFile(path: string) {
     const midEnd = Math.max(midStart + 0.5, Number((probe.durationSec * 0.6).toFixed(1)));
     cutStartText.set(`${midStart}`);
     cutEndText.set(`${midEnd}`);
+    studioError.set(false);
     studioStatus.set(`已载入：${probe.width}×${probe.height} · ${probe.durationSec.toFixed(2)}s`);
   } else {
+    studioError.set(true);
     studioStatus.set(probe.error ?? "解析视频失败");
   }
 }
@@ -95,6 +121,7 @@ function handleTrimExport() {
   const path = videoPath();
   if (!path || isBusy()) return;
   isBusy.set(true);
+  studioError.set(false);
   studioStatus.set("正在裁剪导出 MP4...");
 
   setTimeout(() => {
@@ -109,9 +136,12 @@ function handleTrimExport() {
     );
     isBusy.set(false);
     if (res.ok) {
+      studioError.set(false);
       lastOutputPath.set(res.outputPath);
       studioStatus.set(`${res.message}（${Math.round(res.elapsedMs)}ms）`);
     } else {
+      studioError.set(true);
+      lastOutputPath.set("");
       studioStatus.set(res.message);
     }
   }, 16);
@@ -121,6 +151,7 @@ function handleGifExport() {
   const path = videoPath();
   if (!path || isBusy()) return;
   isBusy.set(true);
+  studioError.set(false);
   studioStatus.set("正在生成调色板并导出高清 GIF...");
 
   setTimeout(() => {
@@ -132,9 +163,12 @@ function handleGifExport() {
     );
     isBusy.set(false);
     if (res.ok) {
+      studioError.set(false);
       lastOutputPath.set(res.outputPath);
       studioStatus.set(`${res.message}（${Math.round(res.elapsedMs)}ms）`);
     } else {
+      studioError.set(true);
+      lastOutputPath.set("");
       studioStatus.set(res.message);
     }
   }, 16);
@@ -144,7 +178,56 @@ export function MediaStudioWindow() {
   const p = () => probeInfo();
 
   return (
-    <View style={{ flex: 1, backgroundColor: M.bgCanvas, padding: 18, gap: 14 }}>
+    <View
+      onFileDragEnter={() => isVideoDragOver.set(true)}
+      onFileDragLeave={() => isVideoDragOver.set(false)}
+      onFileDrop={(e) => {
+        isVideoDragOver.set(false);
+        const v = extractVideoPath(e.uris);
+        if (v) loadMediaFile(v);
+      }}
+      style={{
+        flex: 1,
+        backgroundColor: "#0E0D14",
+        borderRadius: 12,
+        borderCurve: "continuous",
+        borderWidth: isVideoDragOver() ? 2 : 1,
+        borderColor: isVideoDragOver() ? M.accentHover : M.borderHairline,
+        overflow: "hidden",
+      }}
+    >
+      {/* 无边框暗色标题栏 */}
+      <View
+        desktop={{ windowDrag: true }}
+        style={{
+          height: 40,
+          backgroundColor: "#14121D",
+          borderBottomWidth: 1,
+          borderBottomColor: "rgba(255, 255, 255, 0.06)",
+          paddingLeft: 16,
+          paddingRight: 12,
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "space-between",
+        }}
+      >
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+          <Image src={areaIcon} style={{ width: 15, height: 15, tintColor: M.violetTint }} />
+          <Text style={{ color: M.textPrimary, fontSize: 13, fontWeight: "600" }}>视频剪辑与高清 GIF</Text>
+        </View>
+        <Button
+          onPress={() => {
+            if (isAvailable) Window.get("media-studio")?.close();
+          }}
+          accessibilityLabel="关闭视频剪辑"
+          hoverStyle={{ backgroundColor: M.ghostHover }}
+          style={{ width: 26, height: 26, borderRadius: 6, alignItems: "center", justifyContent: "center" }}
+        >
+          <Image src={closeIcon} style={{ width: 10, height: 10, tintColor: M.textSecondary }} />
+        </Button>
+      </View>
+
+      <View style={{ flex: 1, padding: 18, gap: 14 }}>
       {/* 顶部文件选择 */}
       <View
         style={{
@@ -159,9 +242,17 @@ export function MediaStudioWindow() {
           gap: 12,
         }}
       >
-        <View style={{ flex: 1, gap: 3 }}>
-          <Text style={{ color: M.textPrimary, fontSize: 13, fontWeight: "600" }}>
-            {videoPath() ? videoPath() : "未选择视频文件"}
+        <View style={{ flex: 1, flexShrink: 1, gap: 3 }}>
+          <Text
+            style={{
+              color: M.textPrimary,
+              fontSize: 13,
+              fontWeight: "600",
+              numberOfLines: 1,
+              textOverflow: "ellipsis-middle",
+            }}
+          >
+            {videoPath() ? videoPath() : "未选择视频文件（支持直接拖入）"}
           </Text>
           <Text style={{ color: M.textSecondary, fontSize: 11, fontVariant: ["tabular-nums"] }}>
             {p()?.ok
@@ -204,6 +295,7 @@ export function MediaStudioWindow() {
         <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
           <Button
             onPress={() => cutMiddle.set(false)}
+            hoverStyle={{ backgroundColor: !cutMiddle() ? M.accentHover : M.ghostHover }}
             style={{
               height: 28,
               paddingLeft: 12,
@@ -219,6 +311,7 @@ export function MediaStudioWindow() {
           </Button>
           <Button
             onPress={() => cutMiddle.set(true)}
+            hoverStyle={{ backgroundColor: cutMiddle() ? M.accentHover : M.ghostHover }}
             style={{
               height: 28,
               paddingLeft: 12,
@@ -330,6 +423,7 @@ export function MediaStudioWindow() {
           {[10, 15, 20].map((f) => (
             <Button
               onPress={() => gifFps.set(f)}
+              hoverStyle={{ backgroundColor: gifFps() === f ? M.accentHover : M.ghostHover }}
               style={{
                 height: 26,
                 paddingLeft: 10,
@@ -349,6 +443,7 @@ export function MediaStudioWindow() {
           {[480, 640, 960].map((w) => (
             <Button
               onPress={() => gifWidth.set(w)}
+              hoverStyle={{ backgroundColor: gifWidth() === w ? M.accentHover : M.ghostHover }}
               style={{
                 height: 26,
                 paddingLeft: 10,
@@ -424,9 +519,15 @@ export function MediaStudioWindow() {
         ) : null}
       </View>
 
-      <Text style={{ color: lastOutputPath() ? M.successText : M.textSecondary, fontSize: 12 }}>
+      <Text
+        style={{
+          color: studioError() ? "#FDA4AF" : lastOutputPath() ? M.successText : M.textSecondary,
+          fontSize: 12,
+        }}
+      >
         {studioStatus()}
       </Text>
+      </View>
     </View>
   );
 }

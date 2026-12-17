@@ -62,8 +62,11 @@ test("region overlay, sticky note, and edit window options allow input, focus, a
   const viewer = createViewerWindowOptions();
   expect(viewer.id).toBe("gallery-viewer");
   expect(viewer.kind).toBe("normal");
+  expect(viewer.frame).toBe("none");
+  expect(viewer.backdrop).toBe("none");
+  expect(viewer.shadow).toBe(false);
   expect(viewer.defaultSize).toEqual({ width: 1080, height: 720 });
-  expect(viewer.closeOnEscape).toBe(true);
+  expect(viewer.closeOnEscape).toBe(false);
 
   const recBar = createRecordingBarWindowOptions();
   expect(recBar.id).toBe("recording-bar");
@@ -73,6 +76,9 @@ test("region overlay, sticky note, and edit window options allow input, focus, a
   const studio = createMediaStudioWindowOptions();
   expect(studio.id).toBe("media-studio");
   expect(studio.kind).toBe("normal");
+  expect(studio.frame).toBe("none");
+  expect(studio.backdrop).toBe("none");
+  expect(studio.shadow).toBe(false);
   expect(studio.closeOnEscape).toBe(true);
 
   const settings = createSettingsWindowOptions();

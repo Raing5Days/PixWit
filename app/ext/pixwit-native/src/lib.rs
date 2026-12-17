@@ -759,7 +759,7 @@ fn commit_capture_to_state(
     bgra: Vec<u8>,
     capture_ms: f64,
 ) -> CaptureResult {
-    let file_name = format!("{}.png", Local::now().format("%Y%m%d_%H%M%S"));
+    let file_name = format!("{}.png", Local::now().format("%Y%m%d_%H%M%S_%3f"));
     let file_path = history_dir().join(file_name);
     let file_path_str = file_path.to_string_lossy().into_owned();
 
@@ -1134,6 +1134,16 @@ mod win32 {
     unsafe extern "system" fn enum_window_proc(hwnd: HWND, lparam: LPARAM) -> i32 {
         unsafe {
             if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+                return 1;
+            }
+            let mut cloaked: u32 = 0;
+            let cloak_hr = DwmGetWindowAttribute(
+                hwnd,
+                14, // DWMWA_CLOAKED
+                (&mut cloaked as *mut u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            );
+            if cloak_hr == 0 && cloaked != 0 {
                 return 1;
             }
             let title_len = GetWindowTextLengthW(hwnd);
@@ -1853,7 +1863,7 @@ impl PixWitCore {
             .unwrap_or_default();
         }
 
-        let file_path = dir.join(format!("screenshot_{}.png", Local::now().format("%Y%m%d_%H%M%S")));
+        let file_path = dir.join(format!("screenshot_{}.png", Local::now().format("%Y%m%d_%H%M%S_%3f")));
         match encode_bgra_bottom_up_to_png(state.width as u32, state.height as u32, &state.bgra_bottom_up)
             .and_then(|bytes| fs::write(&file_path, bytes).map_err(|e| format!("写入失败: {e}")))
         {
@@ -2279,18 +2289,35 @@ impl PixWitCore {
         assoc::take_pending_open_file()
     }
 
-    /// Appends a diagnostic line to `%LOCALAPPDATA%/PixWit/viewer_launch.log`.
+    /// Appends a diagnostic line to `%LOCALAPPDATA%/PixWit/viewer_launch.log` (capped at 512 KB).
     pub fn log_viewer_event(msg: String) -> bool {
         let dir = gallery::app_data_dir();
         if fs::create_dir_all(&dir).is_err() {
             return false;
         }
         let log_path = dir.join("viewer_launch.log");
+        if let Ok(meta) = fs::metadata(&log_path)
+            && meta.len() > 512 * 1024
+        {
+            let _ = fs::remove_file(&log_path);
+        }
         let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&log_path) else {
             return false;
         };
         let ts = Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
         writeln!(f, "[{ts}] {msg}").is_ok()
+    }
+
+    /// Releases frozen screen & annotation undo buffers to reclaim memory when overlay closes.
+    pub fn clear_capture_buffers() -> bool {
+        if let Ok(mut frozen) = frozen_state().lock() {
+            *frozen = None;
+        }
+        if let Ok(mut stack) = undo_stack().lock() {
+            stack.clear();
+            stack.shrink_to_fit();
+        }
+        true
     }
 
     /// Loads an image file from disk into the active capture state for desktop pinning.

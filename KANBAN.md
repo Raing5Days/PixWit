@@ -9,30 +9,25 @@
 
 - [ ] **便携包外部依赖兜底（干净机器可运行）**
   - 当前便携包仅含 `PixWit.exe` + `dxcompiler.dll`，离线 OCR（`onnxruntime.dll` + PP-OCR 模型）与录屏/剪辑（`ffmpeg.exe` / `ffprobe.exe`）仍回退读取本机 `%LOCALAPPDATA%\PixWit`；需补充依赖随包/首次缺失引导与 VC++ 运行库检测。
-- [ ] **混合 DPI 多屏对齐与跨屏录屏**
-  - 修复 `findMonitorLogicalBounds` 以 `origin * scaleFactor` 匹配 Win32 物理 `rcMonitor` 在异缩放副屏上的错位偏差；支持副屏与跨屏区域录屏（当前 `startFullscreenRecording` 仅取主屏）。
-- [ ] **选区复制开关边界 & 操作反馈轻提示**
-  - 修复 `autoCopyOnCapture: false` 且未提前提交选区时，`handleOverlayCopy` 跳过 `copyLastCapture()` 导致未写入剪贴板却静默成功的问题。
-  - 在选区遮罩、贴图窗及看图器渲染 `statusHint` 轻提示 Toast；看图器删除动作（`Delete` / 「删除」）前增加二次确认或改为移入系统回收站。
-- [ ] **全应用暗色标题栏统一 & `ESC` 分级回退**
-  - 将 `ViewerWindow` 与 `MediaStudioWindow` 从原生白色 `frame: "default"` 统一升级为无边框 Obsidian Glass 暗色标题栏（与 `SettingsWindow` / `FolderPickerWindow` 一致）。
-  - 将 `ESC` 从直接关窗（`closeOnEscape: true`）改为与右键一致的分级回退：看图大图模式退回网格 / 关闭浮层，选区遮罩先退回工具/重选再退出。
+- [ ] **跨屏区域与副屏直接录屏**
+  - `startFullscreenRecording` 当前仅采集主屏，需支持按光标所在显示器或跨屏区域录制。
+- [x] **混合 DPI 多屏遮罩对齐**：已改用距显示器中心距离 + 物理范围加权匹配 `findMonitorLogicalBounds`，修正异缩放副屏计算错位。
+- [x] **选区复制开关边界 & 操作反馈轻提示**：已修复 `autoCopyOnCapture: false` 时 `handleOverlayCopy` 跳过写入剪贴板的缺陷；遮罩与贴图窗均已渲染浮动 Toast；看图器删除前新增两步确认。
+- [x] **全应用暗色标题栏统一 & `ESC` 分级回退**：`ViewerWindow` 与 `MediaStudioWindow` 已统一为无边框 Obsidian Glass 暗色窗框；看图器与选区均已支持 `ESC` 逐级回退（关 HUD → 退网格 → 关窗 / 退工具 → 清选区 → 退出）。
 
 ---
 
 ## P1 — 交互打磨与系统健壮性
 
-- [ ] **单实例 IPC 原子化与长路径支持**
-  - 将 `pending_open.txt` 改为唯一队列文件 / 命名管道或追加写入 + TTL/PID 校验（避免连开文件 <180ms 竞争丢路径及崩溃残留误触发）；为 `PixWit.exe` Manifest 开启 `longPathAware`。
-- [ ] **文件关联校验与卸载清理**
-  - 读取关联状态时同步校验 `HKCU\Software\Classes\PixWit.Image\shell\open\command` 是否仍指向当前 EXE 路径；取消关联时还原先前的 `UserChoice` 默认值；完善 `PixWit.iss` 卸载清理注册表项。
-- [ ] **SQLite 并发锁、内存释放与后台进程托管**
-  - `open_db` 统一配置 `busy_timeout` 防 `SQLITE_BUSY`；退出遮罩及时释放 `FROZEN_FRAME` 与 20 层 `UNDO_STACK`；删除图片清理 `thumb_cache`；限制 `viewer_launch.log` 体积轮转；退出应用时确保 `stop_recording()` 清理 `ffmpeg` 子进程，`cut_middle` 保留音轨；`EnumWindows` 过滤 `DWMWA_CLOAKED` 隐身窗口。
-- [ ] **全窗口 Token 归一化与控件细节打磨**
-  - 收敛 `App.tsx` / `ViewerWindow` / `SettingsWindow` / `FolderPickerWindow` / `MediaStudioWindow` 5 套色板与投影 (`boxShadow`)；补齐常用快捷键（`Ctrl+C` / `Ctrl+Z` / `Enter`）。
-  - `SettingsWindow` 增加关联未保存状态标示与拖拽改尺寸手柄；`FolderPickerWindow` 新建文件夹自动聚焦与底部路径可编辑；`pick_video_file` 替换为自研暗色文件选择器。
-  - `ViewerWindow` 区分「适应窗口」与「100% 原始像素」、换用独立旋转图标、增加文件拖放高亮框与 OCR 文本框滚动/选词复制；`MediaStudioWindow` 修复裁剪模式与 GIF 导出状态错位并增加视频预览与拖放。
-  - `StickyNoteView` 优化极窄贴图悬浮胶囊防裁切及不随贴图透明度变暗；`RecordingBarView` 动态居中定位。
+- [x] **单实例 IPC 原子化与过期保护**：已升级为 `%LOCALAPPDATA%\PixWit\open_queue\<timestamp>_<pid>.txt` 独立队列文件 + 15 秒过期清理，避免连开丢失与崩溃残留误触发。
+- [x] **文件关联命令路径精确校验**：已修复 `.jpeg(PixWit.exe)` / `.gif(PixWit.exe)` 误报（校验 `Applications\PixWit.exe\shell\open\command` 与 `PixWit.Image\shell\open\command` 是否匹配当前 EXE）。
+- [x] **SQLite 并发锁、内存释放与窗口枚举清理**：`open_db` 已加 `PRAGMA busy_timeout=5000`；退出遮罩释放 `FROZEN_FRAME` 与 `UNDO_STACK`；删图同步清理 `thumb_cache/*.jpg`；截图文件名加毫秒防同秒覆盖；日志上限 512KB；应用退出停止录屏防 `ffmpeg` 残留；`EnumWindows` 过滤 `DWMWA_CLOAKED` 隐身窗。
+- [x] **全窗口交互与细节打磨**：补齐遮罩 `Ctrl+Z`/`Ctrl+C`/`Enter`、看图 `Ctrl+C`/拖放高亮/OCR 滚动选字/旋转独立符号、视频剪辑窗拖放与红字报错、`StickyNoteView` 悬浮条不随贴图变暗及窄窗防裁切、`SettingsWindow` 关联未保存提示、`FolderPickerWindow` 回车新建文件夹。
+- [ ] **长路径清单、`pick_video_file` 去 WinForms 与卸载注册表清理**
+  - 为 `PixWit.exe` Manifest 补充 `longPathAware`；将 `pick_video_file` 替换为自研暗色文件选择器；完善 `PixWit.iss` 卸载清理注册表项。
+- [ ] **颜色主题选择与动态图标切换**
+  - 在偏好设置新增主题色预设（如紫罗兰 / 钴蓝 / 翠绿 / 琥珀 / 极简灰），持久化 `themeId` 并联动全应用高亮色、选区框色与品牌图标；
+  - 动态图标分层实现：托盘图标通过 `Tray.set({ icon })` 运行时传入主题 SVG/PNG 即时切换；应用内标题栏/胶囊图标通过 `tintColor`/SVG 响应式更新；任务栏与 `Alt+Tab` 窗口图标通过 Rust Win32 `SendMessageW(hwnd, WM_SETICON, ICON_SMALL/ICON_BIG, hicon)` 动态替换；关联图片后缀图标通过切换 `HKCU\Software\Classes\PixWit.Image\DefaultIcon` 指向对应主题 `.ico` 并触发 `SHChangeNotify(SHCNE_ASSOCCHANGED)` 刷新（仅 `PixWit.exe` 文件本身的静态 PE 资源图标无法运行时修改）。
 
 ---
 

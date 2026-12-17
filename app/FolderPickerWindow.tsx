@@ -415,6 +415,11 @@ export function FolderPickerWindow() {
                 newFolderName.set(e.value);
                 createFolderError.set(null);
               }}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  handleCreateNewFolder();
+                }
+              }}
               style={{
                 flex: 1,
                 height: 26,

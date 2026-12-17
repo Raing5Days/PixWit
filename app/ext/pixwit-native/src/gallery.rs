@@ -220,6 +220,7 @@ pub fn open_db(db_path: &Path) -> Result<Connection, String> {
     let conn = Connection::open(db_path).map_err(|e| format!("sqlite open failed: {e}"))?;
     conn.execute_batch(
         "
+        PRAGMA busy_timeout=5000;
         PRAGMA journal_mode=WAL;
         PRAGMA synchronous=NORMAL;
         PRAGMA temp_store=MEMORY;
@@ -807,6 +808,15 @@ pub fn delete_image_file(db_path: &Path, path: &Path) -> Result<(), String> {
         .map_err(|e| format!("删除索引失败: {e}"))?;
     if let Ok(mut guard) = caches().lock() {
         guard.evict_path_prefix(&path_str);
+    }
+    let thumb_prefix = format!("{}_", fnv1a_hex(&path_str));
+    if let Ok(entries) = fs::read_dir(default_thumb_cache_dir()) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with(&thumb_prefix) && name.ends_with(".jpg") {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
     }
     Ok(())
 }

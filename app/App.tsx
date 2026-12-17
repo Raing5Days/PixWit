@@ -235,9 +235,20 @@ const recState = signal<{ recording: boolean; paused: boolean; elapsedSec: numbe
   paused: false,
   elapsedSec: 0,
 });
+const toastMessage = signal<string | null>(null);
 
 let recPollTimer: number | undefined;
+let toastTimer: number | undefined;
 let suppressCancelRestore = false;
+
+function showToast(msg: string) {
+  statusHint.set(msg);
+  toastMessage.set(msg);
+  if (toastTimer !== undefined) {
+    clearTimeout(toastTimer);
+  }
+  toastTimer = setTimeout(() => toastMessage.set(null), 2200);
+}
 
 function getCapsuleDefaultPosition(): { x: number; y: number } {
   if (!isAvailable) {
@@ -269,21 +280,30 @@ function showCapsule(force = false) {
 
 function findMonitorLogicalBounds(physX: number, physY: number, physW: number, physH: number) {
   const list = isAvailable ? displays() : [];
+  if (list.length === 0) {
+    return { origin: { x: physX, y: physY }, size: { width: physW, height: physH } };
+  }
+  const cx = physX + physW * 0.5;
+  const cy = physY + physH * 0.5;
+  let best = list.find((d) => d.primary) ?? list[0];
+  let bestDist = Number.POSITIVE_INFINITY;
+
   for (const d of list) {
     const sf = d.scaleFactor || 1;
     const bx = d.bounds.origin.x * sf;
     const by = d.bounds.origin.y * sf;
     const bw = d.bounds.size.width * sf;
     const bh = d.bounds.size.height * sf;
-    if (physX >= bx - 8 && physX < bx + bw + 8 && physY >= by - 8 && physY < by + bh + 8) {
-      return d.bounds;
+    const inside = physX >= bx - 12 && physX < bx + bw + 12 && physY >= by - 12 && physY < by + bh + 12;
+    const dcx = bx + bw * 0.5;
+    const dcy = by + bh * 0.5;
+    const dist = Math.hypot(cx - dcx, cy - dcy) - (inside ? 1_000_000 : 0);
+    if (dist < bestDist) {
+      bestDist = dist;
+      best = d;
     }
   }
-  const primary = list.find((d) => d.primary) ?? list[0];
-  if (primary) {
-    return primary.bounds;
-  }
-  return { origin: { x: physX, y: physY }, size: { width: physW, height: physH } };
+  return best.bounds;
 }
 
 function hideCapsule() {
@@ -313,6 +333,7 @@ function closeOverlaySilently(restoreCapsule: boolean) {
       Window.get("region-selector")?.close();
     }
     if (restoreCapsule) {
+      PixWitCore.clearCaptureBuffers();
       showCapsule();
     }
   } finally {
@@ -474,23 +495,20 @@ function handleUndo() {
 }
 
 function handleOverlayCopy() {
-  const wasCommitted = regionCommitted();
   if (!ensureRegionCommitted()) {
     return;
   }
-  if (wasCommitted) {
-    const res = parseJson<CopyResult>(PixWitCore.copyLastCapture(), {
-      ok: false,
-      deduplicated: false,
-      elapsedMs: 0,
-      message: "复制失败",
-    });
-    if (!res.ok) {
-      statusHint.set(res.message);
-      return;
-    }
+  const res = parseJson<CopyResult>(PixWitCore.copyLastCapture(), {
+    ok: false,
+    deduplicated: false,
+    elapsedMs: 0,
+    message: "复制失败",
+  });
+  if (!res.ok) {
+    showToast(res.message);
+    return;
   }
-  statusHint.set("已复制到剪贴板");
+  showToast("已复制到剪贴板");
   closeOverlaySilently(true);
 }
 
@@ -503,8 +521,10 @@ function handleOverlaySave() {
     filePath: "",
     message: "保存失败",
   });
-  statusHint.set(res.ok ? "已保存" : res.message);
-  closeOverlaySilently(true);
+  showToast(res.ok ? "已保存 PNG 到图片目录" : res.message);
+  if (res.ok) {
+    closeOverlaySilently(true);
+  }
 }
 
 function handleOverlayPin() {
@@ -547,7 +567,7 @@ function handleStickyCopy() {
     elapsedMs: 0,
     message: "复制失败",
   });
-  statusHint.set(res.ok ? "已复制到剪贴板" : res.message);
+  showToast(res.ok ? "已复制到剪贴板" : res.message);
 }
 
 function handleStickySave() {
@@ -556,7 +576,7 @@ function handleStickySave() {
     filePath: "",
     message: "保存失败",
   });
-  statusHint.set(res.ok ? "已保存" : res.message);
+  showToast(res.ok ? "已保存 PNG" : res.message);
 }
 
 function handleOpenHistory() {
@@ -831,6 +851,9 @@ function initDesktopIntegrations() {
   }, 180);
 
   Application.on("quit", () => {
+    if (recState().recording) {
+      PixWitCore.stopRecording();
+    }
     if (pendingOpenTimer !== undefined) {
       clearInterval(pendingOpenTimer);
       pendingOpenTimer = undefined;
@@ -1100,13 +1123,13 @@ function RegionSelectorOverlay() {
   const r = () => selRect();
   const ob = () => overlayBounds();
   const showToolbar = () => stage() === "selected" && r().w >= 12 && r().h >= 12;
-  const subBarW = () => (activeTool() === "text" ? 490 : 252);
+  const subBarW = () => (activeTool() === "text" ? 420 : 252);
   const barLayout = () =>
     computeFloatingBarLayout(
       r(),
       ob().width,
       ob().height,
-      548,
+      562,
       40,
       subBarW(),
       34,
@@ -1123,6 +1146,31 @@ function RegionSelectorOverlay() {
 
   return (
     <View
+      focusable
+      onKeyDown={(e) => {
+        const mod = e.modifiers.control || e.modifiers.platform;
+        if (e.key === "Escape") {
+          if (overlayOcrText() !== null) {
+            overlayOcrText.set(null);
+          } else if (activeTool() !== "none") {
+            activeTool.set("none");
+          } else if (stage() === "selected") {
+            selRect.set({ x: 0, y: 0, w: 0, h: 0 });
+            regionCommitted.set(false);
+            annotatedUrl.set("");
+            undoDepth.set(0);
+            overlayStage.set("idle");
+          } else {
+            handleCancelRegion();
+          }
+          return;
+        }
+        if (mod && (e.key === "z" || e.key === "Z") && undoDepth() > 0) {
+          handleUndo();
+        } else if (stage() === "selected" && ((mod && (e.key === "c" || e.key === "C")) || e.key === "Enter")) {
+          handleOverlayCopy();
+        }
+      }}
       onLayout={(e) => {
         overlayBounds.set({ width: e.bounds.size.width, height: e.bounds.size.height });
         const origin = Window.get("region-selector")?.state()?.bounds.origin;
@@ -1721,7 +1769,11 @@ function RegionSelectorOverlay() {
                   </Button>
                 </View>
               </View>
-              <Text style={{ color: T.textPrimary, fontSize: 12 }}>{overlayOcrText()}</Text>
+              <Scroll style={{ maxHeight: 190 }}>
+                <Text style={{ color: T.textPrimary, fontSize: 12 }}>
+                  {overlayOcrText()}
+                </Text>
+              </Scroll>
             </View>
           ) : null}
 
@@ -1746,38 +1798,42 @@ function RegionSelectorOverlay() {
                 boxShadow: [{ x: 0, y: 6, blur: 16, color: "rgba(0, 0, 0, 0.42)" }],
               }}
             >
-              {THICKNESS_DOTS.map((opt) => {
-                const selected = activeThickness() === opt.value;
-                return (
-                  <Button
-                    onPress={() => activeThickness.set(opt.value)}
-                    tooltip={`粗细: ${opt.label}`}
-                    hoverStyle={{ backgroundColor: T.ghostHover }}
-                    style={{
-                      width: 22,
-                      height: 22,
-                      borderRadius: 5,
-                      backgroundColor: selected ? T.accentSoftBg : "transparent",
-                      borderWidth: selected ? 1 : 0,
-                      borderColor: selected ? T.borderActiveViolet : "transparent",
-                      alignItems: "center",
-                      justifyContent: "center",
-                      ...BTN_TRANSITION,
-                    }}
-                  >
-                    <View
-                      style={{
-                        width: opt.dotSize,
-                        height: opt.dotSize,
-                        borderRadius: 999,
-                        backgroundColor: selected ? "#F5F3FF" : T.textSecondary,
-                      }}
-                    />
-                  </Button>
-                );
-              })}
+              {activeTool() !== "text" ? (
+                <>
+                  {THICKNESS_DOTS.map((opt) => {
+                    const selected = activeThickness() === opt.value;
+                    return (
+                      <Button
+                        onPress={() => activeThickness.set(opt.value)}
+                        tooltip={`粗细: ${opt.label}`}
+                        hoverStyle={{ backgroundColor: T.ghostHover }}
+                        style={{
+                          width: 22,
+                          height: 22,
+                          borderRadius: 5,
+                          backgroundColor: selected ? T.accentSoftBg : "transparent",
+                          borderWidth: selected ? 1 : 0,
+                          borderColor: selected ? T.borderActiveViolet : "transparent",
+                          alignItems: "center",
+                          justifyContent: "center",
+                          ...BTN_TRANSITION,
+                        }}
+                      >
+                        <View
+                          style={{
+                            width: opt.dotSize,
+                            height: opt.dotSize,
+                            borderRadius: 999,
+                            backgroundColor: selected ? "#F5F3FF" : T.textSecondary,
+                          }}
+                        />
+                      </Button>
+                    );
+                  })}
 
-              <View style={{ width: 1, height: 15, backgroundColor: "rgba(255, 255, 255, 0.12)" }} />
+                  <View style={{ width: 1, height: 15, backgroundColor: "rgba(255, 255, 255, 0.12)" }} />
+                </>
+              ) : null}
 
               {COLOR_SWATCHES.map((hex) => {
                 const selected = activeColor() === hex;
@@ -1842,6 +1898,26 @@ function RegionSelectorOverlay() {
             </View>
           ) : null}
         </>
+      ) : null}
+
+      {toastMessage() ? (
+        <View style={{ position: "absolute", bottom: 24, left: 0, right: 0, alignItems: "center", pointerEvents: "none" }}>
+          <View
+            style={{
+              height: 30,
+              paddingLeft: 14,
+              paddingRight: 14,
+              borderRadius: 999,
+              backgroundColor: "rgba(17, 15, 25, 0.94)",
+              borderWidth: 1,
+              borderColor: T.borderActiveViolet,
+              justifyContent: "center",
+              boxShadow: [{ x: 0, y: 6, blur: 18, color: "rgba(0, 0, 0, 0.50)" }],
+            }}
+          >
+            <Text style={{ color: T.textPrimary, fontSize: 11.5, fontWeight: "500" }}>{toastMessage()}</Text>
+          </View>
+        </View>
       ) : null}
     </View>
   );
@@ -1916,10 +1992,9 @@ function StickyNoteView() {
         borderColor: "rgba(167, 139, 250, 0.45)",
         borderRadius: 0,
         overflow: "hidden",
-        opacity: stickyOpacity(),
       }}
     >
-      <View {...stickyPan.panHandlers} style={{ flex: 1, cursor: "move" }}>
+      <View {...stickyPan.panHandlers} style={{ flex: 1, cursor: "move", opacity: stickyOpacity() }}>
         {previewUrl() ? (
           <Image
             src={previewUrl()}
@@ -1933,19 +2008,21 @@ function StickyNoteView() {
       </View>
 
       {stickyHover() ? (
-        <View style={{ position: "absolute", top: 6, left: 0, right: 0, alignItems: "center" }}>
+        <View style={{ position: "absolute", top: 6, left: 4, right: 4, alignItems: "center" }}>
           <View
             style={{
               height: 26,
-              backgroundColor: "rgba(19, 17, 28, 0.88)",
+              maxWidth: "100%",
+              backgroundColor: "rgba(19, 17, 28, 0.92)",
               borderRadius: 999,
               borderWidth: 1,
               borderColor: T.borderHairline,
-              paddingLeft: 8,
-              paddingRight: 6,
+              paddingLeft: 7,
+              paddingRight: 5,
               flexDirection: "row",
               alignItems: "center",
-              gap: 4,
+              gap: 3,
+              overflow: "hidden",
               boxShadow: [{ x: 0, y: 4, blur: 12, color: "rgba(0, 0, 0, 0.45)" }],
             }}
           >
@@ -1974,7 +2051,7 @@ function StickyNoteView() {
               hoverStyle={{ backgroundColor: T.ghostHover }}
               style={{ paddingLeft: 5, paddingRight: 5, height: 18, borderRadius: 999, alignItems: "center", justifyContent: "center" }}
             >
-              <Text style={{ color: T.violetTint, fontSize: 10 }}>{`${Math.round(stickyOpacity() * 100)}%`}</Text>
+              <Text style={{ color: T.violetTint, fontSize: 10 }}>{`透${Math.round(stickyOpacity() * 100)}%`}</Text>
             </Button>
 
             <View style={{ width: 1, height: 11, backgroundColor: "rgba(255, 255, 255, 0.14)" }} />
@@ -2005,6 +2082,25 @@ function StickyNoteView() {
             >
               <Image src={closeIcon} style={{ width: 10, height: 10, tintColor: T.textSecondary }} />
             </Button>
+          </View>
+        </View>
+      ) : null}
+
+      {toastMessage() ? (
+        <View style={{ position: "absolute", bottom: 8, left: 6, right: 6, alignItems: "center", pointerEvents: "none" }}>
+          <View
+            style={{
+              height: 24,
+              paddingLeft: 10,
+              paddingRight: 10,
+              borderRadius: 999,
+              backgroundColor: "rgba(17, 15, 25, 0.92)",
+              borderWidth: 1,
+              borderColor: T.borderActiveViolet,
+              justifyContent: "center",
+            }}
+          >
+            <Text style={{ color: T.textPrimary, fontSize: 10.5 }}>{toastMessage()}</Text>
           </View>
         </View>
       ) : null}

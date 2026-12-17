@@ -80,6 +80,7 @@ const assocEntries = signal<ExtAssocEntry[]>([
   { ext: ".gif", registered: false, activeProgId: "", isSystemDefault: false },
   { ext: ".ico", registered: false, activeProgId: "", isSystemDefault: false },
 ]);
+const assocDirty = signal<boolean>(false);
 const settingsStatus = signal<string>("所有更改已自动保存");
 
 function parseJson<T>(raw: string, fallback: T): T {
@@ -113,6 +114,7 @@ export function loadPreferences() {
   if (assoc.entries.length > 0) {
     assocEntries.set(assoc.entries);
   }
+  assocDirty.set(false);
 
   if (isAvailable) {
     void Application.launchAtLogin()
@@ -580,7 +582,7 @@ export function SettingsWindow() {
             <View style={{ gap: 3 }}>
               <Text style={{ color: S.textPrimary, fontSize: 13, fontWeight: "500" }}>绑定图片后缀直接打开</Text>
               <Text style={{ color: S.textSecondary, fontSize: 11.5, lineHeight: 16 }}>
-                已选中的格式支持在资源管理器右键「打开方式」或双击直达 PixWit 超高速看图器（HKCU 免管理员权限）
+                选中后支持右键「打开方式」或双击直达 PixWit 看图器（HKCU 免管理员）
               </Text>
             </View>
 
@@ -593,6 +595,7 @@ export function SettingsWindow() {
                       assocEntries.update((list) =>
                         list.map((it) => (it.ext === entry.ext ? { ...it, registered: !it.registered } : it)),
                       );
+                      assocDirty.set(true);
                     }}
                     hoverStyle={{ backgroundColor: checked ? S.accentSegBg : S.ghostHover }}
                     style={{
@@ -645,6 +648,7 @@ export function SettingsWindow() {
                   if (res.entries.length > 0) {
                     assocEntries.set(res.entries);
                   }
+                  assocDirty.set(false);
                   settingsStatus.set(res.message);
                 }}
                 hoverStyle={{ backgroundColor: S.ghostHover }}
@@ -676,6 +680,7 @@ export function SettingsWindow() {
                   if (res.entries.length > 0) {
                     assocEntries.set(res.entries);
                   }
+                  assocDirty.set(false);
                   settingsStatus.set(res.message);
                 }}
                 hoverStyle={{ backgroundColor: S.accentHover }}
@@ -723,6 +728,7 @@ export function SettingsWindow() {
                   if (res.entries.length > 0) {
                     assocEntries.set(res.entries);
                   }
+                  assocDirty.set(false);
                   settingsStatus.set(res.message);
                 }}
                 hoverStyle={{ backgroundColor: S.ghostHover }}
@@ -783,9 +789,25 @@ export function SettingsWindow() {
           justifyContent: "space-between",
         }}
       >
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 7 }}>
-          <View style={{ width: 6, height: 6, borderRadius: 999, backgroundColor: S.successDot }} />
-          <Text style={{ color: "#9CA3AF", fontSize: 11.5 }}>{settingsStatus()}</Text>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 7, flex: 1, flexShrink: 1 }}>
+          <View
+            style={{
+              width: 6,
+              height: 6,
+              borderRadius: 999,
+              backgroundColor: assocDirty() ? "#F59E0B" : S.successDot,
+            }}
+          />
+          <Text
+            style={{
+              color: assocDirty() ? "#FCD34D" : "#9CA3AF",
+              fontSize: 11.5,
+              numberOfLines: 1,
+              textOverflow: "ellipsis",
+            }}
+          >
+            {assocDirty() ? "后缀勾选未应用，请点击「应用选中关联」生效" : settingsStatus()}
+          </Text>
         </View>
         <Button
           onPress={() => {

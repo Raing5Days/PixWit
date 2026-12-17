@@ -45,9 +45,19 @@ pub fn normalize_extensions(raw: &[String]) -> Vec<String> {
     out
 }
 
+pub fn command_matches_current_exe(cmd: &str, exe_path: &str) -> bool {
+    let clean_exe = exe_path.trim().trim_matches('"').to_ascii_lowercase();
+    if clean_exe.is_empty() {
+        return false;
+    }
+    cmd.to_ascii_lowercase().contains(&clean_exe)
+}
+
 #[cfg(windows)]
 mod win_reg {
-    use super::{ExtAssocEntry, FileAssocStatus, PROG_ID, SUPPORTED_IMAGE_EXTS};
+    use super::{
+        ExtAssocEntry, FileAssocStatus, PROG_ID, SUPPORTED_IMAGE_EXTS, command_matches_current_exe,
+    };
     use std::os::windows::process::CommandExt;
     use std::process::Command;
     use std::ptr::{null, null_mut};
@@ -165,12 +175,20 @@ mod win_reg {
 
     pub fn get_file_associations() -> FileAssocStatus {
         let exe_path = current_exe_path_string();
+        let prog_cmd_ok = reg_get_sz(&format!("Software\\Classes\\{PROG_ID}\\shell\\open\\command"), None)
+            .map(|cmd| command_matches_current_exe(&cmd, &exe_path))
+            .unwrap_or(false);
+        let app_cmd_ok = reg_get_sz("Software\\Classes\\Applications\\PixWit.exe\\shell\\open\\command", None)
+            .map(|cmd| command_matches_current_exe(&cmd, &exe_path))
+            .unwrap_or(false);
+
         let entries = SUPPORTED_IMAGE_EXTS
             .iter()
             .map(|&ext| {
                 let cap_matches = reg_get_sz("Software\\PixWit\\Capabilities\\FileAssociations", Some(ext))
                     .map(|v| v == PROG_ID)
-                    .unwrap_or(false);
+                    .unwrap_or(false)
+                    && prog_cmd_ok;
                 let user_choice_latest_key = format!(
                     "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\{ext}\\UserChoiceLatest\\ProgId"
                 );
@@ -183,8 +201,10 @@ mod win_reg {
                     .or_else(|| reg_get_sz(&user_choice_key, Some("ProgId")).filter(|s| !s.is_empty()))
                     .or_else(|| reg_get_sz(&ext_key, None))
                     .unwrap_or_default();
-                let is_system_default = active_prog_id.eq_ignore_ascii_case(PROG_ID)
-                    || active_prog_id.eq_ignore_ascii_case("Applications\\PixWit.exe");
+                let is_system_default = (active_prog_id.eq_ignore_ascii_case(PROG_ID) && prog_cmd_ok)
+                    || ((active_prog_id.eq_ignore_ascii_case("Applications\\PixWit.exe")
+                        || active_prog_id.eq_ignore_ascii_case("PixWit.exe"))
+                        && app_cmd_ok);
                 ExtAssocEntry {
                     ext: ext.to_owned(),
                     registered: cap_matches,
@@ -369,8 +389,8 @@ pub fn extract_image_arg_from_list(args: &[String], cwd: Option<&Path>) -> Optio
     None
 }
 
-pub fn pending_open_file_path() -> PathBuf {
-    crate::gallery::app_data_dir().join("pending_open.txt")
+pub fn pending_open_queue_dir() -> PathBuf {
+    crate::gallery::app_data_dir().join("open_queue")
 }
 
 pub fn forward_launch_arg_if_running() {
@@ -385,29 +405,51 @@ pub fn forward_launch_arg_if_running() {
     if !win_reg::is_primary_instance_running() {
         return;
     }
-    let p = pending_open_file_path();
-    if let Some(parent) = p.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let _ = fs::write(&p, format!("{img_path}\n"));
+    let dir = pending_open_queue_dir();
+    let _ = fs::create_dir_all(&dir);
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let pid = std::process::id();
+    let file = dir.join(format!("{stamp}_{pid}.txt"));
+    let _ = fs::write(&file, format!("{img_path}\n"));
 }
 
 pub fn take_pending_open_file() -> String {
-    let p = pending_open_file_path();
-    if !p.exists() {
-        return String::new();
-    }
-    let Ok(content) = fs::read_to_string(&p) else {
+    let dir = pending_open_queue_dir();
+    let Ok(entries) = fs::read_dir(&dir) else {
         return String::new();
     };
-    let _ = fs::remove_file(&p);
-    content
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .next_back()
-        .unwrap_or_default()
-        .to_owned()
+    let mut files: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("txt"))
+        .collect();
+    if files.is_empty() {
+        return String::new();
+    }
+    files.sort();
+    let now = std::time::SystemTime::now();
+    for path in files {
+        let is_stale = fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|mt| now.duration_since(mt).ok())
+            .map(|age| age.as_secs() > 15)
+            .unwrap_or(false);
+        let content = fs::read_to_string(&path).ok();
+        let _ = fs::remove_file(&path);
+        if is_stale {
+            continue;
+        }
+        if let Some(raw) = content
+            && let Some(line) = raw.lines().map(str::trim).find(|l| !l.is_empty())
+        {
+            return line.to_owned();
+        }
+    }
+    String::new()
 }
 
 pub fn get_file_associations() -> FileAssocStatus {
@@ -462,5 +504,17 @@ mod tests {
             extract_image_arg_from_list(&["shot.JPG".to_owned()], Some(cwd)),
             Some("C:\\Users\\test\\Desktop\\shot.JPG".to_owned())
         );
+    }
+
+    #[test]
+    fn test_command_matches_current_exe_case_insensitive() {
+        assert!(command_matches_current_exe(
+            "\"D:\\Proj\\PixWit_2开\\app\\.nsh\\out\\PixWit\\PixWit.exe\" \"%1\"",
+            "D:\\Proj\\PixWit_2开\\app\\.nsh\\out\\PixWit\\pixwit.exe"
+        ));
+        assert!(!command_matches_current_exe(
+            "\"C:\\Other\\PixWit.exe\" \"%1\"",
+            "D:\\Proj\\PixWit_2开\\app\\.nsh\\out\\PixWit\\PixWit.exe"
+        ));
     }
 }
