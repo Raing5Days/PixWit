@@ -46,13 +46,17 @@
 #include <climits>
 #include <QStandardPaths>
 #include <QDir>
+#include <QThreadPool>
 
 ScreenshotTool::ScreenshotTool(QObject *parent)
     : QObject(parent)
     , m_regionSelector(nullptr)
-    , m_lastEditPos()
+    , m_editWindow(nullptr)
     , m_lastCaptureTopLeft()
+    , m_lastEditPos()
     , m_delayedCaptureTimer(nullptr)
+    , m_autoCopyCompleted(false)
+    , m_lastAutoCopiedWindow(nullptr)
 {
     // 初始化延迟截图定时器
     m_delayedCaptureTimer = new QTimer(this);
@@ -65,12 +69,23 @@ ScreenshotTool::ScreenshotTool(QObject *parent)
         QTimer::singleShot(100, this, [this]() {
             QPixmap screenshot = captureFullScreen();
             if (!screenshot.isNull()) {
-                // 自动复制到剪贴板
-                QApplication::clipboard()->setPixmap(screenshot);
-                qDebug() << "[DelayedCapture] Screenshot captured and copied to clipboard";
-                
-                // 显示编辑窗口
+                // 先显示编辑窗口，避免剪贴板/写盘阻塞弹窗
                 showScreenshotEditWindow(screenshot, QPoint(100, 100));
+
+                QImage img = screenshot.toImage();
+                saveToHistoryAsync(img);
+
+                m_autoCopyCompleted = false;
+                QPointer<ScreenshotEditWindow> targetWin = m_editWindow;
+                m_lastAutoCopiedWindow = targetWin;
+                QTimer::singleShot(0, this, [this, img, targetWin]() {
+                    if (!m_autoCopyCompleted && m_lastAutoCopiedWindow == targetWin) {
+                        QApplication::clipboard()->setImage(img);
+                        m_autoCopyCompleted = true;
+                        qDebug() << "[DelayedCapture] Screenshot captured and copied to clipboard";
+                    }
+                });
+
                 emit screenshotCaptured(screenshot);
             }
         });
@@ -79,7 +94,7 @@ ScreenshotTool::ScreenshotTool(QObject *parent)
 
 ScreenshotTool::~ScreenshotTool()
 {
-    // 析构函数
+    QThreadPool::globalInstance()->waitForDone(2000);
 }
 
 QPixmap ScreenshotTool::captureRegion(const QRect &globalRect) {
@@ -324,9 +339,28 @@ bool ScreenshotTool::saveScreenshot(const QPixmap &pixmap, const QString &filePa
     return pixmap.save(filePath);
 }
 
+void ScreenshotTool::copyFromEditWindow(ScreenshotEditWindow *editWindow, const QPixmap &screenshot) {
+    // 若截图未做标注修改、自动复制已完成且本进程仍持有剪贴板所有权，跳过重复写剪贴板
+    if (editWindow && !editWindow->isModified()
+        && m_autoCopyCompleted
+        && m_lastAutoCopiedWindow == editWindow
+        && QApplication::clipboard()->ownsClipboard()) {
+        qDebug() << "[Copy] Screenshot unmodified and already on clipboard, skipping redundant copy";
+        return;
+    }
+
+    QApplication::clipboard()->setImage(screenshot.toImage());
+    if (editWindow) {
+        editWindow->markClipboardSynced();
+        m_lastAutoCopiedWindow = editWindow;
+    }
+    m_autoCopyCompleted = true;
+}
+
 void ScreenshotTool::showScreenshotEditWindow(const QPixmap &pixmap, const QPoint &initialPos) {
     // 先创建窗口，不立刻决定位置
     ScreenshotEditWindow *editWindow = new ScreenshotEditWindow(pixmap, QPoint());
+    m_editWindow = editWindow;
     
     // 连接信号
     connect(editWindow, &ScreenshotEditWindow::saveRequested, [this, editWindow](const QPixmap &screenshot) {
@@ -346,8 +380,8 @@ void ScreenshotTool::showScreenshotEditWindow(const QPixmap &pixmap, const QPoin
         m_lastEditPos = editWindow->pos();
     });
     
-    connect(editWindow, &ScreenshotEditWindow::copyRequested, [editWindow](const QPixmap &screenshot) {
-        QApplication::clipboard()->setPixmap(screenshot);
+    connect(editWindow, &ScreenshotEditWindow::copyRequested, this, [this, editWindow](const QPixmap &screenshot) {
+        copyFromEditWindow(editWindow, screenshot);
         // 复制后不弹出提示框
     });
     
@@ -537,15 +571,25 @@ void ScreenshotTool::onRegionSelected(const QRect &rect) {
         // 记录最新选择的区域左上角，供贴图使用
         m_lastCaptureTopLeft = rect.topLeft();
         
-        // 修复：自动复制截图到剪贴板，用户可以直接Ctrl+V粘贴
-        QApplication::clipboard()->setPixmap(screenshot);
-        qDebug() << "[AutoCopy] Screenshot automatically copied to clipboard";
-        
-        // 自动保存到历史文件夹
-        saveToHistory(screenshot);
-        
-        // 编辑窗口位置：使用选区的全局坐标作为初始位置
+        // 先弹出编辑窗口与工具条，确保截完即现、不被磁盘编码和剪贴板阻塞
         showScreenshotEditWindow(screenshot, rect.topLeft());
+
+        // 仅转换一次 QImage，复用给后台历史保存与自动复制
+        QImage img = screenshot.toImage();
+        saveToHistoryAsync(img);
+
+        // 在下一轮事件循环异步执行自动复制，让工具条首帧立即完成绘制
+        m_autoCopyCompleted = false;
+        QPointer<ScreenshotEditWindow> targetWin = m_editWindow;
+        m_lastAutoCopiedWindow = targetWin;
+        QTimer::singleShot(0, this, [this, img, targetWin]() {
+            if (!m_autoCopyCompleted && m_lastAutoCopiedWindow == targetWin) {
+                QApplication::clipboard()->setImage(img);
+                m_autoCopyCompleted = true;
+                qDebug() << "[AutoCopy] Screenshot automatically copied to clipboard";
+            }
+        });
+
         // 同时通知外部（主窗口仅用于隐藏自身）
         emit screenshotCaptured(screenshot);
     }
@@ -556,27 +600,33 @@ void ScreenshotTool::onSelectionCancelled() {
 }
 
 void ScreenshotTool::saveToHistory(const QPixmap &screenshot) {
-    // 获取历史截图文件夹路径
+    saveToHistoryAsync(screenshot.toImage());
+}
+
+void ScreenshotTool::saveToHistoryAsync(const QImage &image) {
+    if (image.isNull()) {
+        return;
+    }
+
+    // 在主线程计算目标路径后，将 PNG 编码与磁盘 I/O 派发到线程池
     QString appData = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
     QString historyPath = appData + "/ScreenshotHistory/images";
-    
-    // 确保目录存在
-    QDir dir;
-    if (!dir.exists(historyPath)) {
-        if (!dir.mkpath(historyPath)) {
-            qWarning() << "[History] Failed to create history folder:" << historyPath;
-            return;
-        }
-    }
-    
-    // 生成文件名：年月日_时分秒.png
     QString fileName = QDateTime::currentDateTime().toString("yyyyMMdd_HHmmss") + ".png";
     QString filePath = historyPath + "/" + fileName;
-    
-    // 保存截图
-    if (screenshot.save(filePath)) {
-        qDebug() << "[History] Screenshot saved to:" << filePath;
-    } else {
-        qWarning() << "[History] Failed to save screenshot to:" << filePath;
-    }
+
+    QThreadPool::globalInstance()->start([image, historyPath, filePath]() {
+        QDir dir;
+        if (!dir.exists(historyPath)) {
+            if (!dir.mkpath(historyPath)) {
+                qWarning() << "[History] Failed to create history folder:" << historyPath;
+                return;
+            }
+        }
+
+        if (image.save(filePath, "PNG")) {
+            qDebug() << "[History] Screenshot saved to:" << filePath;
+        } else {
+            qWarning() << "[History] Failed to save screenshot to:" << filePath;
+        }
+    });
 }

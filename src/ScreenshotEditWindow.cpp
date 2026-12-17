@@ -46,7 +46,18 @@
 #include <QGuiApplication>
 #include <QTimer>
 #include <QMenu>
+#include <QHash>
+#include <QStyle>
 #include <cmath>
+
+static const QIcon &cachedIcon(const QString &resourcePath) {
+    static QHash<QString, QIcon> cache;
+    auto it = cache.find(resourcePath);
+    if (it == cache.end()) {
+        it = cache.insert(resourcePath, QIcon(resourcePath));
+    }
+    return it.value();
+}
 
 ScreenshotEditWindow::ScreenshotEditWindow(const QPixmap &screenshot, const QPoint &initialPos, QWidget *parent)
     : QWidget(parent)
@@ -83,6 +94,8 @@ ScreenshotEditWindow::ScreenshotEditWindow(const QPixmap &screenshot, const QPoi
     , m_dpiUpdateTimer(nullptr)
     , m_undoStack()
     , m_isClosing(false)
+    , m_isModified(false)
+    , m_copyFeedbackTimer(nullptr)
 {
     // 设置窗口属性：无边框、置顶、工具窗口
     setWindowFlags(Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint | Qt::Tool);
@@ -167,70 +180,81 @@ QPixmap ScreenshotEditWindow::getScreenshot() const {
 }
 
 void ScreenshotEditWindow::paintEvent(QPaintEvent *event) {
-    Q_UNUSED(event)
-    
+    if (m_screenshot.isNull()) {
+        return;
+    }
+
+    const qreal dpr = m_screenshot.devicePixelRatio();
+    const QSize displaySize = m_screenshot.size() / dpr;
+    const QRect imageRect(0, 0, displaySize.width(), displaySize.height());
+    const QRect dirtyRect = event->rect();
+
+    // 工具栏按钮 hover/pressed 仅触发底部区域重绘，直接跳过大图与 QPainter 开销
+    if (!dirtyRect.intersects(imageRect)) {
+        return;
+    }
+
+    const QRect paintRect = imageRect.intersected(dirtyRect);
+
     QPainter painter(this);
-    painter.setRenderHint(QPainter::Antialiasing);  // 启用抗锯齿
-    painter.setRenderHint(QPainter::SmoothPixmapTransform); // 高质量缩放
-    
-    // 设置颜色管理，保持原始颜色不变
     painter.setCompositionMode(QPainter::CompositionMode_SourceOver);
-    
-    // 绘制截图内容，只在图片区域内绘制
-    if (!m_screenshot.isNull()) {
-        // 计算实际显示尺寸（考虑设备像素比）
-        QSize displaySize = m_screenshot.size() / m_screenshot.devicePixelRatio();
-        QRect imageRect(0, 0, displaySize.width(), displaySize.height());
-        
-        // 限制绘制区域为图片区域，不覆盖按钮区域
-        painter.setClipRect(imageRect);
-        painter.drawPixmap(imageRect, m_screenshot);
-        painter.setClipping(false); // 取消裁剪限制
-        
+
+    // 1:1 脏矩形快速贴图（禁用 SmoothPixmapTransform 与 Antialiasing 避免软缩放开销）
+    const QRectF srcRect(paintRect.x() * dpr, paintRect.y() * dpr,
+                         paintRect.width() * dpr, paintRect.height() * dpr);
+    painter.drawPixmap(QRectF(paintRect), m_screenshot, srcRect);
+
+    // 仅在脏矩形触及边框或正在矢量预览时开启抗锯齿
+    const QRect borderRect = imageRect.adjusted(1, 1, -1, -1);
+    const bool touchesBorder = !borderRect.adjusted(3, 3, -3, -3).contains(paintRect);
+    if (touchesBorder || (m_isDrawing && m_currentTool != 0)) {
+        painter.setRenderHint(QPainter::Antialiasing, true);
+    }
+
+    if (touchesBorder) {
         // 仅用于界面显示的虚线边框（不影响保存/复制/贴图的图片内容）
         QPen dashPen(QColor(160, 160, 160, 220));
         dashPen.setStyle(Qt::DashLine);
         dashPen.setWidth(2);
         painter.setPen(dashPen);
         painter.setBrush(Qt::NoBrush);
-        painter.drawRect(imageRect.adjusted(1, 1, -1, -1));
+        painter.drawRect(borderRect);
+    }
 
-        // 绘制预览中的图形（仅显示不落盘）
-        if (m_isDrawing && m_currentTool != 0) {
-            QPen previewPen(m_currentColor);
-            previewPen.setWidth(m_currentThickness);
-            previewPen.setCapStyle(Qt::RoundCap);
-            previewPen.setJoinStyle(Qt::RoundJoin);
-            painter.setPen(previewPen);
-            
-            if (m_currentTool == 1 && m_drawHistory.size() > 1) { // 画笔工具
-                for (int i = 1; i < m_drawHistory.size(); ++i) {
-                    painter.drawLine(m_drawHistory[i-1].first, m_drawHistory[i].first);
-                }
-            } else if (m_currentTool == 2) { // 直线工具
-                painter.drawLine(m_drawStartPos, m_drawEndPos);
-            } else if (m_currentTool == 3) { // 箭头工具
-                painter.drawLine(m_drawStartPos, m_drawEndPos);
-                // 预览箭头
-                auto drawHead = [&](const QPoint &from, const QPoint &to){
-                    QLineF line(from, to);
-                    double angle = std::atan2(-line.dy(), line.dx());
-                    double len = 12.0;
-                    QPointF p1 = QPointF(to) + QPointF(-len * std::cos(angle + 3.14159265358979323846/6.0), len * std::sin(angle + 3.14159265358979323846/6.0));
-                    QPointF p2 = QPointF(to) + QPointF(-len * std::cos(angle - 3.14159265358979323846/6.0), len * std::sin(angle - 3.14159265358979323846/6.0));
-                    painter.drawLine(to, p1.toPoint());
-                    painter.drawLine(to, p2.toPoint());
-                };
-                drawHead(m_drawStartPos, m_drawEndPos);
-            } else if (m_currentTool == 4) { // 圆形工具
-                QRect rect = QRect(m_drawStartPos, m_drawEndPos).normalized();
-                painter.drawEllipse(rect);
-            } else if (m_currentTool == 5) { // 矩形工具
-                QRect rect = QRect(m_drawStartPos, m_drawEndPos).normalized();
-                painter.drawRect(rect);
+    // 绘制预览中的图形（仅显示不落盘）
+    if (m_isDrawing && m_currentTool != 0) {
+        painter.setClipRect(imageRect);
+        QPen previewPen(m_currentColor);
+        previewPen.setWidth(m_currentThickness);
+        previewPen.setCapStyle(Qt::RoundCap);
+        previewPen.setJoinStyle(Qt::RoundJoin);
+        painter.setPen(previewPen);
+
+        if (m_currentTool == 1 && m_drawHistory.size() > 1) { // 画笔工具
+            for (int i = 1; i < m_drawHistory.size(); ++i) {
+                painter.drawLine(m_drawHistory[i-1].first, m_drawHistory[i].first);
             }
+        } else if (m_currentTool == 2) { // 直线工具
+            painter.drawLine(m_drawStartPos, m_drawEndPos);
+        } else if (m_currentTool == 3) { // 箭头工具
+            painter.drawLine(m_drawStartPos, m_drawEndPos);
+            auto drawHead = [&](const QPoint &from, const QPoint &to){
+                QLineF line(from, to);
+                double angle = std::atan2(-line.dy(), line.dx());
+                double len = 12.0;
+                QPointF p1 = QPointF(to) + QPointF(-len * std::cos(angle + 3.14159265358979323846/6.0), len * std::sin(angle + 3.14159265358979323846/6.0));
+                QPointF p2 = QPointF(to) + QPointF(-len * std::cos(angle - 3.14159265358979323846/6.0), len * std::sin(angle - 3.14159265358979323846/6.0));
+                painter.drawLine(to, p1.toPoint());
+                painter.drawLine(to, p2.toPoint());
+            };
+            drawHead(m_drawStartPos, m_drawEndPos);
+        } else if (m_currentTool == 4) { // 圆形工具
+            QRect rect = QRect(m_drawStartPos, m_drawEndPos).normalized();
+            painter.drawEllipse(rect);
+        } else if (m_currentTool == 5) { // 矩形工具
+            QRect rect = QRect(m_drawStartPos, m_drawEndPos).normalized();
+            painter.drawRect(rect);
         }
-        // 按钮区域不绘制任何背景，保持完全透明
     }
 }
 
@@ -278,10 +302,12 @@ void ScreenshotEditWindow::mouseMoveEvent(QMouseEvent *event) {
         if (m_currentTool == 1) { // 画笔工具
             m_drawHistory.append(qMakePair(event->pos(), event->pos()));
         } else if (m_currentTool == 6) { // 马赛克工具
-            // 马赛克工具：拖动过程中即时生效
+            // 马赛克工具：拖动过程中即时生效（内部已局部刷新）
             applyMosaicAt(event->pos());
+            return;
         }
-        update();
+        QSize displaySize = m_screenshot.size() / m_screenshot.devicePixelRatio();
+        update(QRect(QPoint(0, 0), displaySize));
         return;
     }
     if (m_isDragging && (event->buttons() & Qt::LeftButton)) {
@@ -325,9 +351,13 @@ void ScreenshotEditWindow::mouseReleaseEvent(QMouseEvent *event) {
             QRect r = QRect(m_drawStartPos, m_drawEndPos).normalized();
             p.drawRect(r);
         }
+        if (m_currentTool != 6) {
+            m_isModified = true;
+        }
         m_isDrawing = false;
         m_drawHistory.clear();
-        update();
+        QSize displaySize = m_screenshot.size() / m_screenshot.devicePixelRatio();
+        update(QRect(QPoint(0, 0), displaySize));
         return;
     }
     
@@ -379,6 +409,7 @@ void ScreenshotEditWindow::keyPressEvent(QKeyEvent *event) {
         break;
     case Qt::Key_C:
         if (event->modifiers() & Qt::ControlModifier) {
+            showCopyFeedback();
             emit copyRequested(m_screenshot);  // Ctrl+C复制截图
         }
         break;
@@ -427,7 +458,32 @@ void ScreenshotEditWindow::onSaveClicked() {
 }
 
 void ScreenshotEditWindow::onCopyClicked() {
+    showCopyFeedback();
     emit copyRequested(m_screenshot);
+}
+
+void ScreenshotEditWindow::showCopyFeedback() {
+    if (!m_copyBtn) return;
+
+    if (!m_copyFeedbackTimer) {
+        m_copyFeedbackTimer = new QTimer(this);
+        m_copyFeedbackTimer->setSingleShot(true);
+        connect(m_copyFeedbackTimer, &QTimer::timeout, this, [this]() {
+            if (!m_copyBtn) return;
+            m_copyBtn->setProperty("copied", false);
+            m_copyBtn->style()->unpolish(m_copyBtn);
+            m_copyBtn->style()->polish(m_copyBtn);
+            m_copyBtn->setToolTip("复制到剪贴板");
+            m_copyBtn->update();
+        });
+    }
+
+    m_copyBtn->setProperty("copied", true);
+    m_copyBtn->style()->unpolish(m_copyBtn);
+    m_copyBtn->style()->polish(m_copyBtn);
+    m_copyBtn->setToolTip("已复制到剪贴板");
+    m_copyBtn->update();
+    m_copyFeedbackTimer->start(800);
 }
 
 void ScreenshotEditWindow::onStickyNoteClicked() {
@@ -485,11 +541,13 @@ void ScreenshotEditWindow::onTextEditFinished() {
         QFontMetrics fm(font);
         QPoint drawPoint = QPoint(m_drawStartPos.x(), m_drawStartPos.y() + fm.ascent());
         p.drawText(drawPoint, text);
+        m_isModified = true;
     }
     m_textEdit->deleteLater();
     m_textEdit = nullptr;
     m_isTextEditing = false;
-    update();
+    QSize displaySize = m_screenshot.size() / m_screenshot.devicePixelRatio();
+    update(QRect(QPoint(0, 0), displaySize));
 }
 
 void ScreenshotEditWindow::setupUI() {
@@ -502,14 +560,14 @@ void ScreenshotEditWindow::setupUI() {
     m_mosaicToolBtn = new QPushButton(this);
     m_textToolBtn = new QPushButton(this);
     
-    // 设置SVG图标 - 矢量图标在任何DPI下都清晰 (使用英文文件名避免编码问题)
-    m_penToolBtn->setIcon(QIcon(":/icons/resources/icons/pen.svg"));
-    m_lineToolBtn->setIcon(QIcon(":/icons/resources/icons/line.svg"));
-    m_arrowToolBtn->setIcon(QIcon(":/icons/resources/icons/arrow.svg"));
-    m_circleToolBtn->setIcon(QIcon(":/icons/resources/icons/circle.svg"));
-    m_rectToolBtn->setIcon(QIcon(":/icons/resources/icons/rect.svg"));
-    m_mosaicToolBtn->setIcon(QIcon(":/icons/resources/icons/mosaic.svg"));
-    m_textToolBtn->setIcon(QIcon(":/icons/resources/icons/text.svg"));
+    // 设置SVG图标 - 矢量图标在任何DPI下都清晰 (使用静态缓存避免每次新建窗口重复解析SVG)
+    m_penToolBtn->setIcon(cachedIcon(":/icons/resources/icons/pen.svg"));
+    m_lineToolBtn->setIcon(cachedIcon(":/icons/resources/icons/line.svg"));
+    m_arrowToolBtn->setIcon(cachedIcon(":/icons/resources/icons/arrow.svg"));
+    m_circleToolBtn->setIcon(cachedIcon(":/icons/resources/icons/circle.svg"));
+    m_rectToolBtn->setIcon(cachedIcon(":/icons/resources/icons/rect.svg"));
+    m_mosaicToolBtn->setIcon(cachedIcon(":/icons/resources/icons/mosaic.svg"));
+    m_textToolBtn->setIcon(cachedIcon(":/icons/resources/icons/text.svg"));
     
     // 设置图标大小（SVG会自动缩放到此尺寸）
     QSize iconSize(20, 20);
@@ -560,12 +618,12 @@ void ScreenshotEditWindow::setupUI() {
     m_stickyBtn = new QPushButton(this);
     m_closeBtn = new QPushButton(this);
     
-    // 设置SVG图标 (使用英文文件名避免编码问题)
-    m_undoBtn->setIcon(QIcon(":/icons/resources/icons/undo.svg"));
-    m_saveBtn->setIcon(QIcon(":/icons/resources/icons/save.svg"));
-    m_copyBtn->setIcon(QIcon(":/icons/resources/icons/copy.svg"));
-    m_stickyBtn->setIcon(QIcon(":/icons/resources/icons/pin.svg"));
-    m_closeBtn->setIcon(QIcon(":/icons/resources/icons/close.svg"));
+    // 设置SVG图标 (静态缓存)
+    m_undoBtn->setIcon(cachedIcon(":/icons/resources/icons/undo.svg"));
+    m_saveBtn->setIcon(cachedIcon(":/icons/resources/icons/save.svg"));
+    m_copyBtn->setIcon(cachedIcon(":/icons/resources/icons/copy.svg"));
+    m_stickyBtn->setIcon(cachedIcon(":/icons/resources/icons/pin.svg"));
+    m_closeBtn->setIcon(cachedIcon(":/icons/resources/icons/close.svg"));
     
     // 设置图标大小
     m_undoBtn->setIconSize(iconSize);
@@ -581,53 +639,61 @@ void ScreenshotEditWindow::setupUI() {
     m_stickyBtn->setToolTip("贴图到桌面");
     m_closeBtn->setToolTip("关闭 (ESC)");
     
-    // 设置按钮样式 - 统一使用亮色背景，更清晰易识别
-    QString actionBtnStyle = "QPushButton { "
-                         "background-color: rgba(240, 240, 245, 230); "
-                         "color: #333; "
-                         "border: 1px solid rgba(0, 0, 0, 80); "
-                         "padding: 6px 12px; "
-                         "border-radius: 6px; "
-                         "font-weight: 500; "
-                         "font-size: 12px; "
-                         "} "
-                         "QPushButton:hover { "
-                         "background-color: rgba(230, 230, 240, 250); "
-                         "border: 1px solid rgba(0, 0, 0, 120); "
-                         "} "
-                         "QPushButton:pressed { "
-                         "background-color: rgba(220, 220, 230, 240); "
-                         "}";
-    QString toolBtnStyle = "QPushButton { "
-                         "background-color: rgba(255, 255, 255, 230); "
-                         "color: #333; "
-                         "border: 1px solid rgba(0, 0, 0, 80); "
-                         "padding: 6px 10px; "
-                         "border-radius: 6px; "
-                         "font-size: 12px; "
-                         "} "
-                         "QPushButton:checked { "
-                         "background-color: rgba(64, 158, 255, 240); "
-                         "color: white; "
-                         "border: 1px solid rgba(0,0,0,100); "
-                         "} "
-                         "QPushButton:hover { "
-                         "background-color: rgba(255, 255, 255, 250); "
-                         "border: 1px solid rgba(0, 0, 0, 120); "
-                         "}";
-    
-    m_undoBtn->setStyleSheet(actionBtnStyle);
-    m_saveBtn->setStyleSheet(actionBtnStyle);
-    m_copyBtn->setStyleSheet(actionBtnStyle);
-    m_stickyBtn->setStyleSheet(actionBtnStyle);
-    m_closeBtn->setStyleSheet(actionBtnStyle);
-    m_penToolBtn->setStyleSheet(toolBtnStyle);
-    m_lineToolBtn->setStyleSheet(toolBtnStyle);
-    m_arrowToolBtn->setStyleSheet(toolBtnStyle);
-    m_circleToolBtn->setStyleSheet(toolBtnStyle);
-    m_rectToolBtn->setStyleSheet(toolBtnStyle);
-    m_mosaicToolBtn->setStyleSheet(toolBtnStyle);
-    m_textToolBtn->setStyleSheet(toolBtnStyle);
+    // 使用动态属性 + 窗口级统一样式表，避免12次逐按钮解析QSS
+    m_undoBtn->setProperty("btnRole", "action");
+    m_saveBtn->setProperty("btnRole", "action");
+    m_copyBtn->setProperty("btnRole", "action");
+    m_copyBtn->setProperty("copied", false);
+    m_stickyBtn->setProperty("btnRole", "action");
+    m_closeBtn->setProperty("btnRole", "action");
+
+    m_penToolBtn->setProperty("btnRole", "tool");
+    m_lineToolBtn->setProperty("btnRole", "tool");
+    m_arrowToolBtn->setProperty("btnRole", "tool");
+    m_circleToolBtn->setProperty("btnRole", "tool");
+    m_rectToolBtn->setProperty("btnRole", "tool");
+    m_mosaicToolBtn->setProperty("btnRole", "tool");
+    m_textToolBtn->setProperty("btnRole", "tool");
+
+    this->setStyleSheet(
+        "QPushButton[btnRole=\"action\"] { "
+        "background-color: rgba(240, 240, 245, 230); "
+        "color: #333; "
+        "border: 1px solid rgba(0, 0, 0, 80); "
+        "padding: 6px 12px; "
+        "border-radius: 6px; "
+        "font-weight: 500; "
+        "font-size: 12px; "
+        "} "
+        "QPushButton[btnRole=\"action\"]:hover { "
+        "background-color: rgba(230, 230, 240, 250); "
+        "border: 1px solid rgba(0, 0, 0, 120); "
+        "} "
+        "QPushButton[btnRole=\"action\"]:pressed { "
+        "background-color: rgba(220, 220, 230, 240); "
+        "} "
+        "QPushButton[btnRole=\"action\"][copied=\"true\"] { "
+        "background-color: rgba(16, 185, 129, 235); "
+        "border: 1px solid rgba(5, 150, 105, 240); "
+        "} "
+        "QPushButton[btnRole=\"tool\"] { "
+        "background-color: rgba(255, 255, 255, 230); "
+        "color: #333; "
+        "border: 1px solid rgba(0, 0, 0, 80); "
+        "padding: 6px 10px; "
+        "border-radius: 6px; "
+        "font-size: 12px; "
+        "} "
+        "QPushButton[btnRole=\"tool\"]:checked { "
+        "background-color: rgba(64, 158, 255, 240); "
+        "color: white; "
+        "border: 1px solid rgba(0, 0, 0, 100); "
+        "} "
+        "QPushButton[btnRole=\"tool\"]:hover { "
+        "background-color: rgba(255, 255, 255, 250); "
+        "border: 1px solid rgba(0, 0, 0, 120); "
+        "}"
+    );
     
     // 关键修复：设置按钮最小尺寸（SVG图标模式，矢量图标自适应DPI）
     QSize btnMinSize(28, 28);   // 统一按钮最小尺寸（SVG矢量图标）
@@ -696,8 +762,10 @@ void ScreenshotEditWindow::setupConnections() {
         // 撤销功能实现：从撤销栈恢复上一个状态
         if (!m_undoStack.isEmpty()) {
             m_screenshot = m_undoStack.takeLast();
+            m_isModified = true;
             qDebug() << "[Undo] Restored previous state, stack size:" << m_undoStack.size();
-            update();
+            QSize displaySize = m_screenshot.size() / m_screenshot.devicePixelRatio();
+            update(QRect(QPoint(0, 0), displaySize));
         } else {
             qDebug() << "[Undo] No more undo history";
         }
@@ -853,7 +921,8 @@ void ScreenshotEditWindow::applyMosaicAt(const QPoint &center) {
     QPainter p(&m_screenshot);
     p.setRenderHint(QPainter::Antialiasing, false);
     p.drawImage(patchRect.topLeft(), pixelated);
-    update();
+    m_isModified = true;
+    update(patchRect.adjusted(-2, -2, 2, 2));
 }
 
 void ScreenshotEditWindow::updateWindowSizeForDPI() {
@@ -1025,6 +1094,7 @@ void ScreenshotEditWindow::showContextMenu(const QPoint &pos) {
     
     QAction *copyAction = contextMenu.addAction("复制 (Ctrl+C)");
     connect(copyAction, &QAction::triggered, this, [this]() {
+        showCopyFeedback();
         emit copyRequested(m_screenshot);
     });
     

@@ -79,6 +79,21 @@ public:
      */
     QPixmap getScreenshot() const;
 
+    /**
+     * @brief 查询截图是否已被标注修改
+     */
+    bool isModified() const { return m_isModified; }
+
+    /**
+     * @brief 标记当前截图已同步到剪贴板
+     */
+    void markClipboardSynced() { m_isModified = false; }
+
+    /**
+     * @brief 显示复制成功的即时视觉反馈
+     */
+    void showCopyFeedback();
+
 signals:
     /**
      * @brief 保存请求信号
@@ -316,6 +331,8 @@ private:
     
     // 对象状态
     bool m_isClosing;               ///< 是否正在关闭（防止重复处理）
+    bool m_isModified;              ///< 截图是否已被标注修改
+    QTimer *m_copyFeedbackTimer;    ///< 复制按钮反馈恢复定时器
 };
 
 #endif // SCREENSHOTEDITWINDOW_H

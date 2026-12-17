@@ -43,6 +43,7 @@
 #include <QDir>
 #include <QStandardPaths>
 #include <QDebug>
+#include <QPointer>
 
 class RegionSelector;
 class ScreenshotEditWindow;
@@ -179,6 +180,19 @@ public:
      */
     void showScreenshotEditWindow(const QPixmap &screenshot, const QPoint &position);
 
+    /**
+     * @brief 异步保存截图到历史文件夹（主线程仅派发任务，不阻塞）
+     * @param image 要保存的截图图像
+     */
+    void saveToHistoryAsync(const QImage &image);
+
+    /**
+     * @brief 处理来自编辑窗口的复制请求（带去重优化）
+     * @param editWindow 发起复制的编辑窗口
+     * @param screenshot 要复制的截图
+     */
+    void copyFromEditWindow(ScreenshotEditWindow *editWindow, const QPixmap &screenshot);
+
 private:
     /**
      * @brief 生成默认文件名
@@ -205,6 +219,8 @@ private:
     QPoint m_lastCaptureTopLeft;               ///< 最近一次选区左上角
     QPoint m_lastEditPos;                      ///< 最近一次编辑窗口位置
     QTimer *m_delayedCaptureTimer;             ///< 延迟截图定时器
+    bool m_autoCopyCompleted;                  ///< 最近一次自动复制是否已完成
+    QPointer<ScreenshotEditWindow> m_lastAutoCopiedWindow; ///< 最近一次自动复制关联的编辑窗口
 };
 
 #endif // SCREENSHOTTOOL_H
