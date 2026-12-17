@@ -22,6 +22,7 @@ import mosaicIcon from "./assets/icons/mosaic.svg";
 import pinIcon from "./assets/icons/pin.svg";
 import rectIcon from "./assets/icons/rect.svg";
 import saveIcon from "./assets/icons/save.svg";
+import scanIcon from "./assets/icons/scan.svg";
 import textIcon from "./assets/icons/text.svg";
 import undoIcon from "./assets/icons/undo.svg";
 import {
@@ -29,6 +30,7 @@ import {
   clampRectToBounds,
   computeArrowWings,
   computeFloatingBarLayout,
+  extractImagePathFromArgs,
   findWindowRectAtPoint,
   getSelectionHandles,
   hitTestSelection,
@@ -38,16 +40,22 @@ import {
 } from "./selectionGeometry";
 import {
   CAPTURE_SHORTCUTS,
+  createMainCapsuleWindowOptions,
   createMediaStudioWindowOptions,
   createRecordingBarWindowOptions,
+  createRegionOverlayWindowOptions,
   createSettingsWindowOptions,
   createStickyWindowOptions,
   createViewerWindowOptions,
-  REGION_OVERLAY_WINDOW_OPTIONS,
 } from "./windowOptions";
 import { loadMediaFile, MediaStudioWindow } from "./MediaStudioWindow";
-import { getConfiguredRecordFps, loadPreferences, SettingsWindow } from "./SettingsWindow";
-import { refreshGallery, ViewerWindow } from "./ViewerWindow";
+import {
+  getConfiguredRecordFps,
+  isFloatingCapsuleEnabled,
+  loadPreferences,
+  SettingsWindow,
+} from "./SettingsWindow";
+import { openDirectImageFile, refreshGallery, setPinImageHandler, ViewerWindow } from "./ViewerWindow";
 
 type ToolId = "none" | "rect" | "circle" | "arrow" | "line" | "mosaic" | "text";
 type OverlayStage = "idle" | "dragging" | "selected";
@@ -70,6 +78,7 @@ interface FreezeResult {
   width: number;
   height: number;
   previewUrl: string;
+  windows?: DetectedWindow[];
   elapsedMs: number;
   error?: string | null;
 }
@@ -117,8 +126,8 @@ const T = {
   glassToolbar: "rgba(22, 20, 32, 0.94)",
   glassSubBar: "rgba(28, 25, 40, 0.95)",
   canvasBacking: "rgba(12, 11, 18, 0.96)",
-  dimMask: "rgba(8, 7, 14, 0.48)",
-  idleDimMask: "rgba(8, 7, 14, 0.42)",
+  dimMask: "rgba(0, 0, 0, 0.34)",
+  idleDimMask: "rgba(0, 0, 0, 0.12)",
   borderHairline: "rgba(255, 255, 255, 0.12)",
   borderActiveViolet: "rgba(167, 139, 250, 0.55)",
   selectionBorder: "#8B5CF6",
@@ -172,9 +181,9 @@ const COLOR_SWATCHES: ReadonlyArray<string> = [
 ];
 
 const THICKNESS_DOTS: ReadonlyArray<{ label: string; value: number; dotSize: number }> = [
-  { label: "细", value: 2, dotSize: 5 },
-  { label: "中", value: 4, dotSize: 9 },
-  { label: "粗", value: 8, dotSize: 13 },
+  { label: "细", value: 3, dotSize: 5 },
+  { label: "中", value: 5, dotSize: 9 },
+  { label: "粗", value: 9, dotSize: 13 },
 ];
 
 // Shared reactive state across windows
@@ -187,7 +196,7 @@ const undoDepth = signal<number>(0);
 
 const activeTool = signal<ToolId>("none");
 const activeColor = signal<string>("#EF4444");
-const activeThickness = signal<number>(4);
+const activeThickness = signal<number>(5);
 const annotationText = signal<string>("PixWit 标注");
 const textFontSize = signal<number>(26);
 
@@ -246,13 +255,35 @@ function getCapsuleDefaultPosition(): { x: number; y: number } {
   };
 }
 
-function showCapsule() {
+function showCapsule(force = false) {
   if (!isAvailable) return;
+  if (!force && !isFloatingCapsuleEnabled()) {
+    return;
+  }
   const mainWin = Window.get("main");
   if (mainWin) {
     mainWin.show();
     mainWin.focus();
   }
+}
+
+function findMonitorLogicalBounds(physX: number, physY: number, physW: number, physH: number) {
+  const list = isAvailable ? displays() : [];
+  for (const d of list) {
+    const sf = d.scaleFactor || 1;
+    const bx = d.bounds.origin.x * sf;
+    const by = d.bounds.origin.y * sf;
+    const bw = d.bounds.size.width * sf;
+    const bh = d.bounds.size.height * sf;
+    if (physX >= bx - 8 && physX < bx + bw + 8 && physY >= by - 8 && physY < by + bh + 8) {
+      return d.bounds;
+    }
+  }
+  const primary = list.find((d) => d.primary) ?? list[0];
+  if (primary) {
+    return primary.bounds;
+  }
+  return { origin: { x: physX, y: physY }, size: { width: physW, height: physH } };
 }
 
 function hideCapsule() {
@@ -306,7 +337,9 @@ function executeFreezeAndOpenOverlay(preselectFullScreen = false) {
     return;
   }
 
-  const wins = parseJson<DetectedWindow[]>(PixWitCore.listVisibleWindows(), []);
+  const wins = Array.isArray(res.windows)
+    ? res.windows
+    : parseJson<DetectedWindow[]>(PixWitCore.listVisibleWindows(), []);
   detectedWindows.set(wins);
   hoverWindowRect.set(null);
 
@@ -324,11 +357,9 @@ function executeFreezeAndOpenOverlay(preselectFullScreen = false) {
   dragMode.set("none");
   isAnnotDragging.set(false);
 
+  const mb = findMonitorLogicalBounds(res.originX, res.originY, res.width, res.height);
   if (preselectFullScreen) {
-    const ob = overlayBounds();
-    const w = ob.width > 0 ? ob.width : res.width;
-    const h = ob.height > 0 ? ob.height : res.height;
-    selRect.set({ x: 0, y: 0, w, h });
+    selRect.set({ x: 0, y: 0, w: mb.size.width, h: mb.size.height });
     overlayStage.set("selected");
   } else {
     selRect.set({ x: 0, y: 0, w: 0, h: 0 });
@@ -336,14 +367,19 @@ function executeFreezeAndOpenOverlay(preselectFullScreen = false) {
   }
 
   if (isAvailable) {
+    const overlayOpts = createRegionOverlayWindowOptions(
+      mb.origin.x,
+      mb.origin.y,
+      mb.size.width,
+      mb.size.height,
+    );
     const overlayWin = openWindowSafely(
       RegionSelectorOverlay,
-      REGION_OVERLAY_WINDOW_OPTIONS,
+      overlayOpts,
       "选区窗口打开失败",
     );
     if (overlayWin) {
-      const origin = overlayWin.state()?.bounds.origin;
-      overlayScreenOrigin.set(origin ? { x: origin.x, y: origin.y } : { x: 0, y: 0 });
+      overlayScreenOrigin.set({ x: mb.origin.x, y: mb.origin.y });
       overlayWin.focus();
       overlayWin.on("close", () => {
         if (!suppressCancelRestore) {
@@ -357,8 +393,12 @@ function executeFreezeAndOpenOverlay(preselectFullScreen = false) {
 
 function startCaptureFlow(preselectFullScreen = false) {
   if (isAvailable) {
-    hideCapsule();
-    setTimeout(() => executeFreezeAndOpenOverlay(preselectFullScreen), 90);
+    if (isFloatingCapsuleEnabled()) {
+      hideCapsule();
+      setTimeout(() => executeFreezeAndOpenOverlay(preselectFullScreen), 24);
+    } else {
+      executeFreezeAndOpenOverlay(preselectFullScreen);
+    }
   } else {
     executeFreezeAndOpenOverlay(preselectFullScreen);
   }
@@ -633,6 +673,71 @@ function openGalleryViewer() {
   }
 }
 
+function resolveLaunchImagePath(args: ReadonlyArray<string>, cwd?: string): string | null {
+  const found = extractImagePathFromArgs(args);
+  if (!found) return null;
+  if (/^[A-Za-z]:[\\/]/.test(found) || found.startsWith("\\\\") || found.startsWith("/")) {
+    return found;
+  }
+  const base = (cwd ?? "").trim().replace(/[\\/]+$/, "");
+  return base ? `${base}\\${found}` : found;
+}
+
+function openImageFileInViewer(filePath: string) {
+  if (!isAvailable || !filePath) return;
+  try {
+    PixWitCore.logViewerEvent(`openImageFileInViewer: ${filePath}`);
+    openDirectImageFile(filePath);
+  } catch (err) {
+    PixWitCore.logViewerEvent(`openDirectImageFile error: ${String(err)}`);
+  }
+  const existing = Window.get("gallery-viewer");
+  const win = existing ?? openWindowSafely(ViewerWindow, createViewerWindowOptions(), "图片查看器打开失败");
+  if (win) {
+    win.restore();
+    win.show();
+    win.focus();
+  }
+}
+
+function pinImageFileToSticky(filePath: string) {
+  if (!isAvailable || !filePath) return;
+  const res = parseJson<{ ok: boolean; width: number; height: number; previewUrl: string; error?: string | null }>(
+    PixWitCore.loadImageFileAsCapture(filePath),
+    { ok: false, width: 0, height: 0, previewUrl: "", error: "读取图片失败" },
+  );
+  if (!res.ok || !res.previewUrl) {
+    statusHint.set(res.error ?? "贴图加载失败");
+    return;
+  }
+
+  const list = displays();
+  const primary = list.find((d) => d.primary) ?? list[0];
+  const screenW = primary?.bounds.size.width ?? 1920;
+  const screenH = primary?.bounds.size.height ?? 1080;
+  const sf = primary?.scaleFactor || 1;
+  let w = Math.max(80, Math.round(res.width / sf));
+  let h = Math.max(60, Math.round(res.height / sf));
+  const maxW = Math.min(720, Math.round(screenW * 0.65));
+  const maxH = Math.min(540, Math.round(screenH * 0.65));
+  if (w > maxW || h > maxH) {
+    const ratio = Math.min(maxW / w, maxH / h);
+    w = Math.max(80, Math.round(w * ratio));
+    h = Math.max(60, Math.round(h * ratio));
+  }
+  const x = (primary?.bounds.origin.x ?? 0) + Math.round((screenW - w) * 0.5);
+  const y = (primary?.bounds.origin.y ?? 0) + Math.round((screenH - h) * 0.5);
+
+  imgWidth.set(res.width);
+  imgHeight.set(res.height);
+  previewUrl.set(res.previewUrl);
+  stickyBaseSize.set({ width: w, height: h });
+  stickyZoom.set(1.0);
+  stickyOpacity.set(1.0);
+  stickyHover.set(false);
+  openWindowSafely(StickyNoteView, createStickyWindowOptions(x, y, w, h), "贴图窗口打开失败");
+}
+
 function openSettingsWindow() {
   if (!isAvailable) return;
   loadPreferences();
@@ -641,13 +746,59 @@ function openSettingsWindow() {
 }
 
 let desktopInitialized = false;
+let pendingOpenTimer: number | undefined;
 function initDesktopIntegrations() {
   if (!isAvailable || desktopInitialized) {
     return;
   }
   desktopInitialized = true;
   Application.setQuitMode("explicit");
+  setPinImageHandler(pinImageFileToSticky);
   loadPreferences();
+  if (!isFloatingCapsuleEnabled()) {
+    setTimeout(() => hideCapsule(), 0);
+  }
+
+  let launchArgs: string[] = [];
+  let launchCwd = "";
+  try {
+    const launchInfo = Application.launch();
+    launchArgs = launchInfo?.args ?? [];
+    launchCwd = launchInfo?.cwd ?? "";
+  } catch (err) {
+    PixWitCore.logViewerEvent(`Application.launch() error: ${String(err)}`);
+    launchArgs = [];
+  }
+  const rustArgs = parseJson<string[]>(PixWitCore.getLaunchArgs(), []);
+  PixWitCore.logViewerEvent(`initDesktop launchArgs=${JSON.stringify(launchArgs)} rustArgs=${JSON.stringify(rustArgs)}`);
+  const initialImg =
+    resolveLaunchImagePath(launchArgs, launchCwd) ??
+    resolveLaunchImagePath(rustArgs);
+  if (initialImg) {
+    setTimeout(() => openImageFileInViewer(initialImg), 16);
+  }
+
+  try {
+    Application.on("secondInstance", (payload) => {
+      PixWitCore.logViewerEvent(`secondInstance: ${JSON.stringify(payload)}`);
+      const nextImg = resolveLaunchImagePath(payload?.args ?? [], payload?.cwd);
+      if (nextImg) {
+        openImageFileInViewer(nextImg);
+      } else {
+        openGalleryViewer();
+      }
+    });
+
+    Application.on("openFiles", (payload) => {
+      PixWitCore.logViewerEvent(`openFiles: ${JSON.stringify(payload)}`);
+      const nextImg = resolveLaunchImagePath(payload?.paths ?? []);
+      if (nextImg) {
+        openImageFileInViewer(nextImg);
+      }
+    });
+  } catch (err) {
+    PixWitCore.logViewerEvent(`listener attach error: ${String(err)}`);
+  }
 
   Tray.set({
     tooltip: "PixWit · Alt+W 截图",
@@ -658,7 +809,7 @@ function initDesktopIntegrations() {
       { label: "视频剪辑 / GIF 导出", onSelect: () => openMediaStudio() },
       { label: "历史画廊 / 图片查看器", onSelect: openGalleryViewer },
       { label: "偏好设置", onSelect: openSettingsWindow },
-      { label: "显示悬浮胶囊", onSelect: showCapsule },
+      { label: "显示悬浮胶囊", onSelect: () => showCapsule(true) },
       { label: "打开历史目录", onSelect: handleOpenHistory },
       { type: "separator" },
       { label: "退出 PixWit", onSelect: () => Application.quit() },
@@ -668,26 +819,39 @@ function initDesktopIntegrations() {
   GlobalShortcut.unregisterAll();
   void Promise.all(CAPTURE_SHORTCUTS.map((key) => GlobalShortcut.register(key, () => startCaptureFlow(false))));
 
+  if (pendingOpenTimer !== undefined) {
+    clearInterval(pendingOpenTimer);
+  }
+  pendingOpenTimer = setInterval(() => {
+    const pending = PixWitCore.takePendingOpenFile().trim();
+    if (pending) {
+      PixWitCore.logViewerEvent(`ipcPendingOpen: ${pending}`);
+      openImageFileInViewer(pending);
+    }
+  }, 180);
+
   Application.on("quit", () => {
+    if (pendingOpenTimer !== undefined) {
+      clearInterval(pendingOpenTimer);
+      pendingOpenTimer = undefined;
+    }
     GlobalShortcut.unregisterAll();
   });
 }
 
-// 1. 迷你悬浮胶囊（48×92 烟熏磨砂玻璃入口）
+// 1. 迷你悬浮胶囊（48×92 烟熏暗紫玻璃入口，无 DWM 矩形毛玻璃底角）
 function MainCapsuleView() {
   initDesktopIntegrations();
 
   return (
     <View
-      windows={{ backdrop: { material: "blur" } }}
-      macos={{ backdrop: { material: "hudWindow", blending: "behindWindow" } }}
       style={{
         flex: 1,
-        backgroundColor: T.glassSurface,
+        backgroundColor: "rgba(19, 17, 28, 0.94)",
         borderRadius: 14,
         borderCurve: "continuous",
         borderWidth: 1,
-        borderColor: T.borderHairline,
+        borderColor: "rgba(255, 255, 255, 0.14)",
         padding: 5,
         gap: 5,
         alignItems: "center",
@@ -870,10 +1034,14 @@ function RegionSelectorOverlay() {
         const p2x = clampNum(Math.round(((endX - r.x) / r.w) * imgWidth()), 0, imgWidth() - 1);
         const p2y = clampNum(Math.round(((endY - r.y) / r.h) * imgHeight()), 0, imgHeight() - 1);
 
+        const dpiScale = r.w > 0 ? imgWidth() / r.w : 1;
+        const physThickness = Math.max(1, Math.round(activeThickness() * dpiScale));
+        const physFontSize = Math.max(10, Math.round(textFontSize() * dpiScale));
+
         const rawResult =
           tool === "text"
-            ? PixWitCore.applyTextAnnotation(p2x, p2y, annotationText(), activeColor(), textFontSize())
-            : PixWitCore.applyAnnotation(tool, p1x, p1y, p2x, p2y, activeColor(), activeThickness());
+            ? PixWitCore.applyTextAnnotation(p2x, p2y, annotationText(), activeColor(), physFontSize)
+            : PixWitCore.applyAnnotation(tool, p1x, p1y, p2x, p2y, activeColor(), physThickness);
 
         const res = parseJson<AnnotationResult>(rawResult, {
           ok: false,
@@ -938,8 +1106,8 @@ function RegionSelectorOverlay() {
       r(),
       ob().width,
       ob().height,
-      476,
-      38,
+      548,
+      40,
       subBarW(),
       34,
       activeTool() !== "none",
@@ -962,7 +1130,7 @@ function RegionSelectorOverlay() {
           overlayScreenOrigin.set({ x: origin.x, y: origin.y });
         }
       }}
-      style={{ flex: 1, backgroundColor: "#09080F" }}
+      style={{ flex: 1, backgroundColor: "transparent" }}
     >
       {frozenUrl() ? (
         <Image
@@ -1030,7 +1198,8 @@ function RegionSelectorOverlay() {
           if (!box) return null;
           const isIdleHover = stage() === "idle";
           const maskColor = isIdleHover ? T.idleDimMask : T.dimMask;
-          const pillTop = box.y >= 28 ? box.y - 24 : box.y + 6;
+          const pillLeft = box.y < 28 ? box.x + 8 : box.x;
+          const pillTop = box.y >= 28 ? box.y - 26 : box.y + 8;
           return (
             <>
               <View style={{ position: "absolute", left: 0, top: 0, right: 0, height: Math.max(0, box.y), backgroundColor: maskColor }} />
@@ -1083,16 +1252,17 @@ function RegionSelectorOverlay() {
                 <View
                   style={{
                     position: "absolute",
-                    left: box.x,
+                    left: pillLeft,
                     top: pillTop,
-                    height: 20,
-                    borderRadius: 5,
-                    backgroundColor: "rgba(19, 17, 28, 0.88)",
+                    height: 22,
+                    borderRadius: 6,
+                    backgroundColor: "rgba(17, 15, 25, 0.90)",
                     borderWidth: 1,
-                    borderColor: T.borderHairline,
-                    paddingLeft: 7,
-                    paddingRight: 7,
+                    borderColor: "rgba(255, 255, 255, 0.14)",
+                    paddingLeft: 8,
+                    paddingRight: 8,
                     justifyContent: "center",
+                    boxShadow: [{ x: 0, y: 2, blur: 8, color: "rgba(0, 0, 0, 0.38)" }],
                   }}
                 >
                   <Text
@@ -1135,8 +1305,7 @@ function RegionSelectorOverlay() {
                 const y1 = s.y - box.y;
                 const x2 = c.x - box.x;
                 const y2 = c.y - box.y;
-                const scale = imgWidth() > 0 && box.w > 0 ? box.w / imgWidth() : 1;
-                const lineW = Math.max(1, activeThickness() * scale);
+                const lineW = Math.max(1.5, activeThickness());
                 const color = activeColor();
 
                 cx.strokeStyle = color;
@@ -1186,7 +1355,7 @@ function RegionSelectorOverlay() {
                   const top = Math.min(y1, y2);
                   const mw = Math.max(1, Math.abs(x2 - x1));
                   const mh = Math.max(1, Math.abs(y2 - y1));
-                  const block = Math.max(8, Math.min(36, Math.round(activeThickness() * 4 * scale)));
+                  const block = Math.max(6, Math.min(36, Math.round(activeThickness() * 4)));
                   const step = Math.max(block, Math.ceil(Math.max(mw, mh) / 48));
                   for (let row = 0, py = top; py < top + mh; py += step, row += 1) {
                     const ch = Math.min(step, top + mh - py);
@@ -1201,7 +1370,7 @@ function RegionSelectorOverlay() {
                   cx.lineWidth = 1;
                   cx.strokeRect(left, top, mw, mh);
                 } else if (tool === "text") {
-                  const fz = Math.max(10, Math.round(textFontSize() * scale));
+                  const fz = Math.max(10, Math.round(textFontSize()));
                   cx.font = `${fz}px "Microsoft YaHei UI", sans-serif`;
                   cx.textBaseline = "top";
                   cx.fillStyle = color;
@@ -1214,22 +1383,59 @@ function RegionSelectorOverlay() {
 
         {/* 顶部轻量操作提示 */}
         {stage() === "idle" ? (
-          <View style={{ position: "absolute", top: 18, left: 0, right: 0, alignItems: "center" }}>
+          <View style={{ position: "absolute", top: 16, left: 0, right: 0, alignItems: "center" }}>
             <View
               style={{
-                height: 28,
-                paddingLeft: 12,
-                paddingRight: 12,
+                height: 32,
+                paddingLeft: 14,
+                paddingRight: 14,
                 borderRadius: 999,
-                backgroundColor: "rgba(19, 17, 28, 0.86)",
+                backgroundColor: "rgba(17, 15, 25, 0.90)",
                 borderWidth: 1,
-                borderColor: T.borderHairline,
-                justifyContent: "center",
+                borderColor: "rgba(255, 255, 255, 0.14)",
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 8,
+                boxShadow: [{ x: 0, y: 8, blur: 24, color: "rgba(0, 0, 0, 0.45)" }],
               }}
             >
-              <Text style={{ color: T.textPrimary, fontSize: 11 }}>
-                拖拽框选 · 单击选中高亮窗口 · 右键 / ESC 退出
-              </Text>
+              <View style={{ width: 5, height: 5, borderRadius: 999, backgroundColor: "#A78BFA" }} />
+              <Text style={{ color: "#E4E4E7", fontSize: 11.5, fontWeight: "500" }}>拖拽框选</Text>
+              <Text style={{ color: "#52525B", fontSize: 11 }}>·</Text>
+              <Text style={{ color: "#E4E4E7", fontSize: 11.5, fontWeight: "500" }}>单击高亮窗口</Text>
+              <Text style={{ color: "#52525B", fontSize: 11 }}>·</Text>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+                <View
+                  style={{
+                    height: 18,
+                    paddingLeft: 5,
+                    paddingRight: 5,
+                    borderRadius: 4,
+                    backgroundColor: "rgba(255, 255, 255, 0.09)",
+                    borderWidth: 1,
+                    borderColor: "rgba(255, 255, 255, 0.14)",
+                    justifyContent: "center",
+                  }}
+                >
+                  <Text style={{ color: "#F4F4F5", fontSize: 10, fontWeight: "600" }}>右键</Text>
+                </View>
+                <Text style={{ color: "#6B7280", fontSize: 10 }}>/</Text>
+                <View
+                  style={{
+                    height: 18,
+                    paddingLeft: 5,
+                    paddingRight: 5,
+                    borderRadius: 4,
+                    backgroundColor: "rgba(255, 255, 255, 0.09)",
+                    borderWidth: 1,
+                    borderColor: "rgba(255, 255, 255, 0.14)",
+                    justifyContent: "center",
+                  }}
+                >
+                  <Text style={{ color: "#F4F4F5", fontSize: 10, fontWeight: "600" }}>ESC</Text>
+                </View>
+                <Text style={{ color: "#9CA3AF", fontSize: 11.5 }}>退出</Text>
+              </View>
             </View>
           </View>
         ) : null}
@@ -1243,18 +1449,18 @@ function RegionSelectorOverlay() {
               position: "absolute",
               left: barLayout().mainLeft,
               top: barLayout().mainTop,
-              height: 38,
-              backgroundColor: T.glassToolbar,
-              borderRadius: 8,
+              height: 40,
+              backgroundColor: "rgba(18, 16, 27, 0.94)",
+              borderRadius: 10,
               borderCurve: "continuous",
               borderWidth: 1,
-              borderColor: T.borderHairline,
-              paddingLeft: 8,
-              paddingRight: 8,
+              borderColor: "rgba(255, 255, 255, 0.13)",
+              paddingLeft: 6,
+              paddingRight: 6,
               flexDirection: "row",
               alignItems: "center",
               gap: 4,
-              boxShadow: [{ x: 0, y: 6, blur: 18, color: "rgba(0, 0, 0, 0.45)" }],
+              boxShadow: [{ x: 0, y: 10, blur: 28, color: "rgba(0, 0, 0, 0.55)" }],
             }}
           >
             {/* 6 个标注工具 */}
@@ -1266,15 +1472,15 @@ function RegionSelectorOverlay() {
                     onPress={() => handleToggleTool(item.id)}
                     tooltip={item.label}
                     accessibilityLabel={item.label}
-                    hoverStyle={{ backgroundColor: selected ? T.accentSoftBg : T.ghostHover }}
+                    hoverStyle={{ backgroundColor: selected ? "rgba(139, 92, 246, 0.24)" : T.ghostHover }}
                     activeStyle={{ transform: [{ scale: 0.94 }] }}
                     style={{
-                      width: 28,
-                      height: 28,
-                      borderRadius: 6,
-                      backgroundColor: selected ? T.accentSoftBg : "transparent",
+                      width: 30,
+                      height: 30,
+                      borderRadius: 7,
+                      backgroundColor: selected ? "rgba(139, 92, 246, 0.22)" : "transparent",
                       borderWidth: selected ? 1 : 0,
-                      borderColor: selected ? T.borderActiveViolet : "transparent",
+                      borderColor: selected ? "rgba(167, 139, 250, 0.50)" : "transparent",
                       alignItems: "center",
                       justifyContent: "center",
                       ...BTN_TRANSITION,
@@ -1282,14 +1488,14 @@ function RegionSelectorOverlay() {
                   >
                     <Image
                       src={item.icon}
-                      style={{ width: 15, height: 15, tintColor: selected ? T.violetTint : T.textIcon }}
+                      style={{ width: 15, height: 15, tintColor: selected ? "#DDD6FE" : T.textIcon }}
                     />
                   </Button>
                 );
               })}
             </View>
 
-            <View style={{ width: 1, height: 18, backgroundColor: "rgba(255, 255, 255, 0.12)" }} />
+            <View style={{ width: 1, height: 18, backgroundColor: "rgba(255, 255, 255, 0.10)", marginLeft: 2, marginRight: 2 }} />
 
             <Button
               onPress={handleUndo}
@@ -1300,9 +1506,9 @@ function RegionSelectorOverlay() {
               activeStyle={{ transform: [{ scale: 0.94 }] }}
               disabledStyle={{ opacity: 0.32 }}
               style={{
-                width: 28,
-                height: 28,
-                borderRadius: 6,
+                width: 30,
+                height: 30,
+                borderRadius: 7,
                 backgroundColor: "transparent",
                 alignItems: "center",
                 justifyContent: "center",
@@ -1312,50 +1518,72 @@ function RegionSelectorOverlay() {
               <Image src={undoIcon} style={{ width: 15, height: 15, tintColor: T.textIcon }} />
             </Button>
 
-            <View style={{ width: 1, height: 18, backgroundColor: "rgba(255, 255, 255, 0.12)" }} />
+            <View style={{ width: 1, height: 18, backgroundColor: "rgba(255, 255, 255, 0.10)", marginLeft: 2, marginRight: 2 }} />
 
-            {/* 贴图 / OCR / 录屏 / 保存 / 取消 / 复制 */}
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 2 }}>
+            {/* OCR / 录屏 统一功效胶囊 */}
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
               <Button
                 onPress={handleOverlayOcr}
                 tooltip="离线 OCR 识别文字"
                 accessibilityLabel="OCR识字"
-                hoverStyle={{ backgroundColor: T.ghostHover }}
+                hoverStyle={{ backgroundColor: "rgba(139, 92, 246, 0.23)" }}
                 activeStyle={{ transform: [{ scale: 0.94 }] }}
                 style={{
                   height: 28,
-                  paddingLeft: 6,
-                  paddingRight: 6,
-                  borderRadius: 6,
-                  backgroundColor: "transparent",
+                  paddingLeft: 8,
+                  paddingRight: 9,
+                  borderRadius: 7,
+                  backgroundColor: "rgba(139, 92, 246, 0.13)",
+                  borderWidth: 1,
+                  borderColor: "rgba(139, 92, 246, 0.28)",
+                  flexDirection: "row",
                   alignItems: "center",
-                  justifyContent: "center",
+                  gap: 5,
                   ...BTN_TRANSITION,
                 }}
               >
-                <Text style={{ color: T.violetTint, fontSize: 11, fontWeight: "700" }}>OCR</Text>
+                <Image src={scanIcon} style={{ width: 13, height: 13, tintColor: "#C4B5FD" }} />
+                <Text style={{ color: "#E9D5FF", fontSize: 11.5, fontWeight: "600" }}>OCR</Text>
               </Button>
 
               <Button
                 onPress={handleOverlayRecord}
                 tooltip="录制当前选区为 MP4"
                 accessibilityLabel="录制选区"
-                hoverStyle={{ backgroundColor: T.dangerHoverBg }}
+                hoverStyle={{ backgroundColor: "rgba(244, 63, 94, 0.21)" }}
                 activeStyle={{ transform: [{ scale: 0.94 }] }}
                 style={{
                   height: 28,
-                  paddingLeft: 6,
-                  paddingRight: 6,
-                  borderRadius: 6,
-                  backgroundColor: "transparent",
+                  paddingLeft: 8,
+                  paddingRight: 9,
+                  borderRadius: 7,
+                  backgroundColor: "rgba(244, 63, 94, 0.11)",
+                  borderWidth: 1,
+                  borderColor: "rgba(244, 63, 94, 0.26)",
+                  flexDirection: "row",
                   alignItems: "center",
-                  justifyContent: "center",
+                  gap: 6,
                   ...BTN_TRANSITION,
                 }}
               >
-                <Text style={{ color: "#FB7185", fontSize: 11, fontWeight: "600" }}>录屏</Text>
+                <View
+                  style={{
+                    width: 10,
+                    height: 10,
+                    borderRadius: 999,
+                    backgroundColor: "rgba(244, 63, 94, 0.28)",
+                    alignItems: "center",
+                    justifyContent: "center",
+                  }}
+                >
+                  <View style={{ width: 6, height: 6, borderRadius: 999, backgroundColor: "#FB7185" }} />
+                </View>
+                <Text style={{ color: "#FDA4AF", fontSize: 11.5, fontWeight: "600" }}>录屏</Text>
               </Button>
+            </View>
 
+            {/* 贴图 / 保存 / 关闭 */}
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 2 }}>
               <Button
                 onPress={handleOverlayPin}
                 tooltip="贴图到桌面"
@@ -1363,16 +1591,16 @@ function RegionSelectorOverlay() {
                 hoverStyle={{ backgroundColor: T.ghostHover }}
                 activeStyle={{ transform: [{ scale: 0.94 }] }}
                 style={{
-                  width: 28,
-                  height: 28,
-                  borderRadius: 6,
+                  width: 30,
+                  height: 30,
+                  borderRadius: 7,
                   backgroundColor: "transparent",
                   alignItems: "center",
                   justifyContent: "center",
                   ...BTN_TRANSITION,
                 }}
               >
-                <Image src={pinIcon} style={{ width: 15, height: 15, tintColor: T.textIcon }} />
+                <Image src={pinIcon} style={{ width: 15, height: 15, tintColor: "#E4E4E7" }} />
               </Button>
 
               <Button
@@ -1382,59 +1610,64 @@ function RegionSelectorOverlay() {
                 hoverStyle={{ backgroundColor: T.ghostHover }}
                 activeStyle={{ transform: [{ scale: 0.94 }] }}
                 style={{
-                  width: 28,
-                  height: 28,
-                  borderRadius: 6,
+                  width: 30,
+                  height: 30,
+                  borderRadius: 7,
                   backgroundColor: "transparent",
                   alignItems: "center",
                   justifyContent: "center",
                   ...BTN_TRANSITION,
                 }}
               >
-                <Image src={saveIcon} style={{ width: 15, height: 15, tintColor: T.textIcon }} />
+                <Image src={saveIcon} style={{ width: 15, height: 15, tintColor: "#E4E4E7" }} />
               </Button>
 
               <Button
                 onPress={handleCancelRegion}
                 tooltip="关闭 (ESC)"
                 accessibilityLabel="关闭"
-                hoverStyle={{ backgroundColor: T.dangerHoverBg }}
+                hoverStyle={{ backgroundColor: "rgba(244, 63, 94, 0.18)" }}
                 activeStyle={{ transform: [{ scale: 0.94 }] }}
                 style={{
-                  width: 28,
-                  height: 28,
-                  borderRadius: 6,
+                  width: 30,
+                  height: 30,
+                  borderRadius: 7,
                   backgroundColor: "transparent",
                   alignItems: "center",
                   justifyContent: "center",
                   ...BTN_TRANSITION,
                 }}
               >
-                <Image src={closeIcon} style={{ width: 13, height: 13, tintColor: T.textSecondary }} />
-              </Button>
-
-              <Button
-                onPress={handleOverlayCopy}
-                tooltip="复制到剪贴板并完成"
-                accessibilityLabel="复制并完成"
-                hoverStyle={{ backgroundColor: T.accentHover }}
-                activeStyle={{ backgroundColor: "#6D28D9", transform: [{ scale: 0.95 }] }}
-                style={{
-                  height: 28,
-                  borderRadius: 6,
-                  backgroundColor: T.accentSolid,
-                  paddingLeft: 8,
-                  paddingRight: 9,
-                  flexDirection: "row",
-                  alignItems: "center",
-                  gap: 4,
-                  ...BTN_TRANSITION,
-                }}
-              >
-                <Image src={copyIcon} style={{ width: 13, height: 13, tintColor: "#FFFFFF" }} />
-                <Text style={{ color: "#FFFFFF", fontSize: 11, fontWeight: "600" }}>复制</Text>
+                <Image src={closeIcon} style={{ width: 12, height: 12, tintColor: "#9CA3AF" }} />
               </Button>
             </View>
+
+            <View style={{ width: 1, height: 18, backgroundColor: "rgba(255, 255, 255, 0.10)", marginLeft: 2, marginRight: 2 }} />
+
+            {/* 隔离主动作：复制 */}
+            <Button
+              onPress={handleOverlayCopy}
+              tooltip="复制到剪贴板并完成"
+              accessibilityLabel="复制并完成"
+              hoverStyle={{ backgroundColor: T.accentHover }}
+              activeStyle={{ backgroundColor: "#6D28D9", transform: [{ scale: 0.95 }] }}
+              style={{
+                height: 28,
+                borderRadius: 7,
+                backgroundColor: T.accentSolid,
+                borderWidth: 1,
+                borderColor: "rgba(196, 181, 253, 0.35)",
+                paddingLeft: 10,
+                paddingRight: 11,
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 5,
+                ...BTN_TRANSITION,
+              }}
+            >
+              <Image src={copyIcon} style={{ width: 13, height: 13, tintColor: "#FFFFFF" }} />
+              <Text style={{ color: "#FFFFFF", fontSize: 11.5, fontWeight: "600" }}>复制</Text>
+            </Button>
           </View>
 
           {/* 离线 OCR 浮层卡片 */}
@@ -1614,7 +1847,22 @@ function RegionSelectorOverlay() {
   );
 }
 
-// 3. 桌面置顶贴图：与原截屏位置 1:1 衔接的无边框浮图 + 仅悬停出现的极简控制胶囊
+// 3. 桌面置顶贴图：与原截屏位置 1:1 衔接的无边框浮图 + 滚轮缩放窗口 + 双击关闭
+let lastStickyTapTs = 0;
+let lastStickyTapPos = { x: 0, y: 0 };
+let stickyDragAnchor = { x: 0, y: 0 };
+
+function applyStickyZoom(nextZoom: number) {
+  const clamped = Math.round(clampNum(nextZoom, 0.25, 3.0) * 100) / 100;
+  stickyZoom.set(clamped);
+  const base = stickyBaseSize();
+  const targetW = Math.max(80, Math.round(base.width * clamped));
+  const targetH = Math.max(60, Math.round(base.height * clamped));
+  if (isAvailable) {
+    Window.get("sticky-note")?.setBounds({ size: { width: targetW, height: targetH } });
+  }
+}
+
 function StickyNoteView() {
   const cycleOpacity = () => {
     const cur = stickyOpacity();
@@ -1623,36 +1871,66 @@ function StickyNoteView() {
     else stickyOpacity.set(1.0);
   };
 
-  const baseW = stickyBaseSize().width;
-  const baseH = stickyBaseSize().height;
+  const stickyPan = PanResponder.create({
+    onStartShouldSetPanResponder: () => true,
+    onMoveShouldSetPanResponder: () => true,
+    onPanResponderGrant: (e) => {
+      const now = Date.now();
+      const dist = Math.hypot(e.locationX - lastStickyTapPos.x, e.locationY - lastStickyTapPos.y);
+      if (now - lastStickyTapTs <= 320 && dist <= 12) {
+        lastStickyTapTs = 0;
+        if (isAvailable) {
+          Window.get("sticky-note")?.close();
+        }
+        return;
+      }
+      lastStickyTapTs = now;
+      lastStickyTapPos = { x: e.locationX, y: e.locationY };
+      stickyDragAnchor = { x: e.locationX, y: e.locationY };
+    },
+    onPanResponderMove: (e) => {
+      if (!isAvailable) return;
+      const win = Window.get("sticky-note");
+      const origin = win?.state()?.bounds.origin;
+      if (!origin) return;
+      const dx = Math.round(e.locationX - stickyDragAnchor.x);
+      const dy = Math.round(e.locationY - stickyDragAnchor.y);
+      if (dx !== 0 || dy !== 0) {
+        win.setBounds({ origin: { x: origin.x + dx, y: origin.y + dy } });
+      }
+    },
+  });
 
   return (
     <View
       onMouseEnter={() => stickyHover.set(true)}
       onMouseLeave={() => stickyHover.set(false)}
+      onWheel={(e) => {
+        const step = e.delta.y < 0 ? 0.1 : -0.1;
+        applyStickyZoom(stickyZoom() + step);
+      }}
       style={{
         flex: 1,
         backgroundColor: T.canvasBacking,
         borderWidth: 1,
-        borderColor: "rgba(167, 139, 250, 0.42)",
-        borderRadius: 6,
-        borderCurve: "continuous",
+        borderColor: "rgba(167, 139, 250, 0.45)",
+        borderRadius: 0,
         overflow: "hidden",
         opacity: stickyOpacity(),
       }}
     >
-      <Scroll desktop={{ windowDrag: true }} style={{ flex: 1 }}>
+      <View {...stickyPan.panHandlers} style={{ flex: 1, cursor: "move" }}>
         {previewUrl() ? (
           <Image
             src={previewUrl()}
             style={{
-              width: Math.round(baseW * stickyZoom()),
-              height: Math.round(baseH * stickyZoom()),
-              objectFit: "contain",
+              width: "100%",
+              height: "100%",
+              objectFit: "fill",
             }}
           />
         ) : null}
-      </Scroll>
+      </View>
 
       {stickyHover() ? (
         <View style={{ position: "absolute", top: 6, left: 0, right: 0, alignItems: "center" }}>
@@ -1672,8 +1950,8 @@ function StickyNoteView() {
             }}
           >
             <Button
-              onPress={() => stickyZoom.set(Math.max(0.5, Number((stickyZoom() - 0.25).toFixed(2))))}
-              tooltip="缩小"
+              onPress={() => applyStickyZoom(stickyZoom() - 0.25)}
+              tooltip="缩小 (也可使用滚轮)"
               hoverStyle={{ backgroundColor: T.ghostHover }}
               style={{ width: 18, height: 18, borderRadius: 999, alignItems: "center", justifyContent: "center" }}
             >
@@ -1683,8 +1961,8 @@ function StickyNoteView() {
               {`${Math.round(stickyZoom() * 100)}%`}
             </Text>
             <Button
-              onPress={() => stickyZoom.set(Math.min(2.5, Number((stickyZoom() + 0.25).toFixed(2))))}
-              tooltip="放大"
+              onPress={() => applyStickyZoom(stickyZoom() + 0.25)}
+              tooltip="放大 (也可使用滚轮)"
               hoverStyle={{ backgroundColor: T.ghostHover }}
               style={{ width: 18, height: 18, borderRadius: 999, alignItems: "center", justifyContent: "center" }}
             >
@@ -1845,20 +2123,7 @@ function RecordingBarView() {
 }
 
 mount(() => (
-  <Window
-    id="main"
-    title="PixWit"
-    kind="panel"
-    frame="none"
-    level="floating"
-    transparent={true}
-    shadow={true}
-    backdrop="hud"
-    resizable={false}
-    movable={true}
-    defaultSize={{ width: 48, height: 92 }}
-    defaultPosition={getCapsuleDefaultPosition()}
-  >
+  <Window {...createMainCapsuleWindowOptions(getCapsuleDefaultPosition())}>
     {MainCapsuleView}
   </Window>
 ));

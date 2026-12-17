@@ -4,6 +4,7 @@ import {
   applySelectionDrag,
   computeArrowWings,
   computeFloatingBarLayout,
+  extractImagePathFromArgs,
   findWindowRectAtPoint,
   hitTestSelection,
   type DetectedWindow,
@@ -12,8 +13,11 @@ import {
 import {
   CAPTURE_SHORTCUTS,
   createEditWindowOptions,
+  createFolderPickerWindowOptions,
+  createMainCapsuleWindowOptions,
   createMediaStudioWindowOptions,
   createRecordingBarWindowOptions,
+  createRegionOverlayWindowOptions,
   createSettingsWindowOptions,
   createStickyWindowOptions,
   createViewerWindowOptions,
@@ -73,12 +77,44 @@ test("region overlay, sticky note, and edit window options allow input, focus, a
 
   const settings = createSettingsWindowOptions();
   expect(settings.id).toBe("settings-window");
-  expect(settings.defaultSize).toEqual({ width: 560, height: 420 });
+  expect(settings.frame).toBe("none");
+  expect(settings.transparent).toBe(true);
+  expect(settings.backdrop).toBe("none");
+  expect(settings.shadow).toBe(false);
+  expect(settings.defaultSize?.height).toBeGreaterThanOrEqual(500);
+  expect(settings.resizable).toBe(true);
   expect(settings.closeOnEscape).toBe(true);
+
+  const folderPicker = createFolderPickerWindowOptions();
+  expect(folderPicker.id).toBe("folder-picker");
+  expect(folderPicker.kind).toBe("dialog");
+  expect(folderPicker.frame).toBe("none");
+  expect(folderPicker.transparent).toBe(true);
+  expect(folderPicker.backdrop).toBe("none");
+  expect(folderPicker.shadow).toBe(false);
+  expect(folderPicker.closeOnEscape).toBe(true);
+
+  const customOverlay = createRegionOverlayWindowOptions(0, 0, 1920, 1080);
+  expect(customOverlay.defaultMode).toBe("fullScreen");
+  expect(customOverlay.backdrop).toBe("none");
+  expect(customOverlay.shadow).toBe(false);
+  expect(customOverlay.defaultSize).toEqual({ width: 1920, height: 1080 });
+
+  const mainCapsule = createMainCapsuleWindowOptions({ x: 100, y: 200 });
+  expect(mainCapsule.transparent).toBe(true);
+  expect(mainCapsule.backdrop).toBe("none");
+  expect(mainCapsule.shadow).toBe(false);
+  expect(sticky.transparent).toBe(true);
+  expect(sticky.backdrop).toBe("none");
+  expect(sticky.shadow).toBe(false);
+  expect(recBar.transparent).toBe(true);
+  expect(recBar.backdrop).toBe("none");
+  expect(recBar.shadow).toBe(false);
 });
 
-test("nsh.json grants overlay, screenSaver, and desktop capabilities", () => {
+test("nsh.json grants overlay, screenSaver, singleInstance, and desktop capabilities", () => {
   const caps = nshConfig.capabilities;
+  expect(nshConfig.singleInstance).toBe(true);
   expect(caps.application).toBe(true);
   expect(caps.clipboard).toBe(true);
   expect(caps.windows.overlay).toBe(true);
@@ -207,4 +243,22 @@ test("computeArrowWings returns null for tiny drags and symmetric wings for dire
   expect(wings.wx2).toBeLessThan(100);
   expect(Math.abs(wings.wx1 - wings.wx2)).toBeLessThan(1e-6);
   expect(Math.abs(wings.wy1 + wings.wy2)).toBeLessThan(1e-6);
+
+  // Verify DPI invariance: scaling coordinates and thickness by 1.5 scales wing geometry identically
+  const dpi = 1.5;
+  const scaled = computeArrowWings(0, 0, 100 * dpi, 0, 4 * dpi);
+  expect(scaled).not.toBeNull();
+  if (!scaled) return;
+  expect(Math.abs(scaled.wx1 - wings.wx1 * dpi)).toBeLessThan(1e-6);
+  expect(Math.abs(scaled.wy1 - wings.wy1 * dpi)).toBeLessThan(1e-6);
+  expect(Math.abs(scaled.wx2 - wings.wx2 * dpi)).toBeLessThan(1e-6);
+  expect(Math.abs(scaled.wy2 - wings.wy2 * dpi)).toBeLessThan(1e-6);
+});
+
+test("extractImagePathFromArgs parses quoted paths, file:// drop URIs, and skips flags or non-images", () => {
+  expect(extractImagePathFromArgs(["--minimized", "C:\\notes\\readme.txt"])).toBeNull();
+  expect(extractImagePathFromArgs(["-q", "\"D:\\shots\\screen_01.PNG\""])).toBe("D:\\shots\\screen_01.PNG");
+  expect(extractImagePathFromArgs(["file:///D:/my%20pics/preview.webp"])).toBe("D:\\my pics\\preview.webp");
+  expect(extractImagePathFromArgs(["C:\\icons\\app.ico"])).toBe("C:\\icons\\app.ico");
+  expect(extractImagePathFromArgs(["C:\\bin\\tool.exe"])).toBeNull();
 });

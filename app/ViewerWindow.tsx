@@ -1,11 +1,14 @@
 import { Image, List, PanResponder, signal, Text, View } from "nsh";
 import { Button, Input } from "nsh/base";
-import { isAvailable } from "nsh/desktop";
+import { isAvailable, Window } from "nsh/desktop";
 import { PixWitCore } from "pixwit-native";
 
 import closeIcon from "./assets/icons/close.svg";
 import copyIcon from "./assets/icons/copy.svg";
+import pinIcon from "./assets/icons/pin.svg";
 import undoIcon from "./assets/icons/undo.svg";
+import { openFolderPicker } from "./FolderPickerWindow";
+import { extractImagePathFromArgs } from "./selectionGeometry";
 
 export interface GalleryItem {
   path: string;
@@ -94,12 +97,24 @@ const viewerOffset = signal<{ x: number; y: number }>({ x: 0, y: 0 });
 const viewerRotation = signal<number>(0);
 const viewerOcrText = signal<string | null>(null);
 const viewerOcrElapsed = signal<number>(0);
+const showInfoHud = signal<boolean>(false);
 
 const panStartOffset = signal<{ x: number; y: number }>({ x: 0, y: 0 });
 const panStartPointer = signal<{ x: number; y: number }>({ x: 0, y: 0 });
 
 let initialized = false;
 let thumbPollTimer: number | undefined;
+let lastViewerTapTs = 0;
+let lastViewerTapPos = { x: 0, y: 0 };
+let pinImageHandler: ((path: string) => void) | null = null;
+
+export function setPinImageHandler(handler: (path: string) => void) {
+  pinImageHandler = handler;
+}
+
+function normalizePathKey(p: string): string {
+  return p.trim().replace(/\//g, "\\").toLowerCase();
+}
 
 export function computeGridColumns(viewportWidth: number): number {
   if (viewportWidth <= 0) return 4;
@@ -227,6 +242,91 @@ function openImageInViewer(idx: number) {
   }
 }
 
+export function openDirectImageFile(rawPath: string) {
+  const filePath = rawPath.trim();
+  if (!filePath) return;
+
+  initialized = true;
+  viewMode.set("viewer");
+  viewerZoom.set(1.0);
+  viewerOffset.set({ x: 0, y: 0 });
+  viewerRotation.set(0);
+  viewerOcrText.set(null);
+
+  const loaded = parseJson<ViewerLoadResult>(PixWitCore.loadViewerImage(filePath), {
+    ok: false,
+    path: filePath,
+    dataUrl: "",
+    width: 0,
+    height: 0,
+    fileSize: 0,
+    cached: false,
+    elapsedMs: 0,
+    error: "加载失败",
+  });
+  viewerImage.set(loaded);
+
+  const sepIdx = Math.max(filePath.lastIndexOf("\\"), filePath.lastIndexOf("/"));
+  const fileName = sepIdx >= 0 ? filePath.slice(sepIdx + 1) : filePath;
+  let parentDir = sepIdx >= 0 ? filePath.slice(0, sepIdx) : "";
+  if (/^[A-Za-z]:$/.test(parentDir)) {
+    parentDir = `${parentDir}\\`;
+  }
+
+  const folderParts = parentDir.split(/[/\\]/).filter(Boolean);
+  currentFolder.set(parentDir);
+  activeFolderLabel.set(folderParts[folderParts.length - 1] ?? (parentDir || "图片"));
+  galleryStatus.set(loaded.cached ? "内存 LRU 秒开" : `直读耗时 ${loaded.elapsedMs.toFixed(1)} ms`);
+
+  const fallbackItem: GalleryItem = {
+    path: filePath,
+    folder: parentDir,
+    filename: fileName,
+    width: loaded.width,
+    height: loaded.height,
+    fileSize: loaded.fileSize,
+    modifiedTs: Math.floor(Date.now() / 1000),
+    ocrText: "",
+  };
+  galleryItems.set([fallbackItem]);
+  galleryTotal.set(1);
+  selectedIndex.set(0);
+
+  if (!parentDir) return;
+  setTimeout(() => {
+    const res = parseJson<GalleryListResult>(PixWitCore.listGalleryImages(parentDir, "", 1000, 0), {
+      ok: false,
+      total: 0,
+      folder: parentDir,
+      items: [],
+      elapsedMs: 0,
+    });
+    if (!res.ok || res.items.length === 0) return;
+
+    const targetKey = normalizePathKey(filePath);
+    let idx = res.items.findIndex((it) => normalizePathKey(it.path) === targetKey);
+    let items = res.items;
+    if (idx < 0) {
+      items = [fallbackItem, ...res.items];
+      idx = 0;
+    }
+    galleryItems.set(items);
+    galleryTotal.set(Math.max(res.total, items.length));
+    selectedIndex.set(idx);
+
+    const neighbors: string[] = [];
+    for (const offset of [1, -1, 2]) {
+      const ni = idx + offset;
+      if (ni >= 0 && ni < items.length) {
+        neighbors.push(items[ni].path);
+      }
+    }
+    if (neighbors.length > 0) {
+      PixWitCore.prefetchViewerImages(JSON.stringify(neighbors));
+    }
+  }, 0);
+}
+
 function stepViewerImage(delta: number) {
   const items = galleryItems();
   if (items.length === 0) return;
@@ -235,13 +335,17 @@ function stepViewerImage(delta: number) {
 }
 
 function handlePickFolder() {
-  const chosen = PixWitCore.pickImageFolder().trim();
-  if (!chosen) return;
-  const parts = chosen.split(/[/\\]/).filter(Boolean);
-  currentFolder.set(chosen);
-  activeFolderLabel.set(parts[parts.length - 1] ?? chosen);
-  viewMode.set("grid");
-  refreshGallery(chosen, searchQuery());
+  openFolderPicker({
+    title: "选择要浏览的图片文件夹",
+    initialPath: currentFolder(),
+    onSelect: (chosen) => {
+      const parts = chosen.split(/[/\\]/).filter(Boolean);
+      currentFolder.set(chosen);
+      activeFolderLabel.set(parts[parts.length - 1] ?? chosen);
+      viewMode.set("grid");
+      refreshGallery(chosen, searchQuery());
+    },
+  });
 }
 
 function handleSwitchToHistory() {
@@ -314,6 +418,25 @@ function handleViewerDelete() {
   }
 }
 
+function handleViewerPin() {
+  const cur = galleryItems()[selectedIndex()];
+  if (!cur) return;
+  if (pinImageHandler) {
+    pinImageHandler(cur.path);
+    galleryStatus.set("已贴图到桌面");
+  } else {
+    galleryStatus.set("当前环境不支持桌面贴图");
+  }
+}
+
+function toggleViewerFullscreen() {
+  if (!isAvailable) return;
+  const win = Window.get("gallery-viewer");
+  if (!win) return;
+  const isFs = win.state()?.mode === "fullScreen";
+  win.setMode(isFs ? "normal" : "fullScreen");
+}
+
 function formatSizeKb(bytes: number): string {
   if (bytes >= 1024 * 1024) {
     return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
@@ -333,6 +456,20 @@ export function ViewerWindow() {
     onStartShouldSetPanResponder: () => true,
     onMoveShouldSetPanResponder: () => true,
     onPanResponderGrant: (e) => {
+      const now = Date.now();
+      const dist = Math.hypot(e.locationX - lastViewerTapPos.x, e.locationY - lastViewerTapPos.y);
+      if (now - lastViewerTapTs <= 320 && dist <= 12) {
+        lastViewerTapTs = 0;
+        if (viewerZoom() > 1.05) {
+          viewerZoom.set(1.0);
+          viewerOffset.set({ x: 0, y: 0 });
+        } else {
+          viewerZoom.set(2.0);
+        }
+        return;
+      }
+      lastViewerTapTs = now;
+      lastViewerTapPos = { x: e.locationX, y: e.locationY };
       panStartOffset.set(viewerOffset());
       panStartPointer.set({ x: e.locationX, y: e.locationY });
     },
@@ -350,7 +487,42 @@ export function ViewerWindow() {
   const currentItem = () => galleryItems()[selectedIndex()] ?? null;
 
   return (
-    <View style={{ flex: 1, backgroundColor: V.bgCanvas }}>
+    <View
+      focusable
+      onFileDrop={(e) => {
+        const dropped = extractImagePathFromArgs(e.uris);
+        if (dropped) {
+          openDirectImageFile(dropped);
+        }
+      }}
+      onKeyDown={(e) => {
+        if (viewMode() !== "viewer") return;
+        const k = e.key;
+        if (k === "ArrowLeft" || k === "a" || k === "A") {
+          stepViewerImage(-1);
+        } else if (k === "ArrowRight" || k === "d" || k === "D") {
+          stepViewerImage(1);
+        } else if (k === "ArrowUp" || k === "+" || k === "=") {
+          viewerZoom.set(Math.min(8.0, Number((viewerZoom() * 1.15).toFixed(3))));
+        } else if (k === "ArrowDown" || k === "-") {
+          viewerZoom.set(Math.max(0.1, Number((viewerZoom() * 0.87).toFixed(3))));
+        } else if (k === "0" || k === "1") {
+          viewerZoom.set(1.0);
+          viewerOffset.set({ x: 0, y: 0 });
+        } else if (k === "r" || k === "R") {
+          viewerRotation.set((viewerRotation() + 90) % 360);
+        } else if (k === "i" || k === "I") {
+          showInfoHud.set(!showInfoHud());
+        } else if (k === "p" || k === "P") {
+          handleViewerPin();
+        } else if (k === "f" || k === "F" || k === "F11") {
+          toggleViewerFullscreen();
+        } else if (k === "Delete") {
+          handleViewerDelete();
+        }
+      }}
+      style={{ flex: 1, backgroundColor: V.bgCanvas }}
+    >
       {/* 顶部工具栏 */}
       <View
         style={{
@@ -652,6 +824,66 @@ export function ViewerWindow() {
             )}
           </View>
 
+          {/* 图像 EXIF / 元信息 HUD 浮层（快捷键 I） */}
+          {showInfoHud() && currentItem() ? (
+            <View
+              style={{
+                position: "absolute",
+                top: 18,
+                left: 18,
+                width: 296,
+                backgroundColor: V.bgElevated,
+                borderRadius: 10,
+                borderWidth: 1,
+                borderColor: V.borderHairline,
+                padding: 12,
+                gap: 7,
+                boxShadow: [{ x: 0, y: 8, blur: 24, color: "rgba(0, 0, 0, 0.55)" }],
+              }}
+            >
+              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+                <Text style={{ color: V.violetTint, fontSize: 12, fontWeight: "600" }}>图片信息 (I)</Text>
+                <Button
+                  onPress={() => showInfoHud.set(false)}
+                  hoverStyle={{ backgroundColor: V.ghostHover }}
+                  style={{ width: 22, height: 22, borderRadius: 5, alignItems: "center", justifyContent: "center" }}
+                >
+                  <Image src={closeIcon} style={{ width: 10, height: 10, tintColor: V.textSecondary }} />
+                </Button>
+              </View>
+              <Text
+                style={{
+                  color: V.textPrimary,
+                  fontSize: 12,
+                  fontWeight: "600",
+                  numberOfLines: 1,
+                  textOverflow: "ellipsis",
+                }}
+              >
+                {currentItem()!.filename}
+              </Text>
+              <Text style={{ color: V.textSecondary, fontSize: 11, fontVariant: ["tabular-nums"] }}>
+                {`尺寸：${currentItem()!.width} × ${currentItem()!.height} (${((currentItem()!.width * currentItem()!.height) / 1_000_000).toFixed(2)} MP)`}
+              </Text>
+              <Text style={{ color: V.textSecondary, fontSize: 11, fontVariant: ["tabular-nums"] }}>
+                {`体积：${formatSizeKb(currentItem()!.fileSize)} · 缩放 ${Math.round(viewerZoom() * 100)}% · 旋转 ${viewerRotation()}°`}
+              </Text>
+              <Text
+                style={{
+                  color: "#71717A",
+                  fontSize: 10.5,
+                  numberOfLines: 1,
+                  textOverflow: "ellipsis-middle",
+                }}
+              >
+                {currentItem()!.path}
+              </Text>
+              <Text style={{ color: "#71717A", fontSize: 10.5 }}>
+                快捷键：←/→ 切图 · 双击/滚轮缩放 · P 贴图 · R 旋转 · F 全屏
+              </Text>
+            </View>
+          ) : null}
+
           {/* OCR 识字结果浮层 */}
           {viewerOcrText() !== null ? (
             <View
@@ -778,6 +1010,30 @@ export function ViewerWindow() {
 
               <View style={{ width: 1, height: 16, backgroundColor: "rgba(255, 255, 255, 0.14)" }} />
 
+              <Button
+                onPress={handleViewerPin}
+                tooltip="贴图到桌面 (P)"
+                hoverStyle={{ backgroundColor: V.ghostHover }}
+                style={{ height: 26, paddingLeft: 8, paddingRight: 8, borderRadius: 6, flexDirection: "row", alignItems: "center", gap: 4 }}
+              >
+                <Image src={pinIcon} style={{ width: 12, height: 12, tintColor: V.textPrimary }} />
+                <Text style={{ color: V.textPrimary, fontSize: 11 }}>贴图</Text>
+              </Button>
+              <Button
+                onPress={() => showInfoHud.set(!showInfoHud())}
+                tooltip="切换信息面板 (I)"
+                hoverStyle={{ backgroundColor: V.ghostHover }}
+                style={{
+                  height: 26,
+                  paddingLeft: 8,
+                  paddingRight: 8,
+                  borderRadius: 6,
+                  backgroundColor: showInfoHud() ? "rgba(139, 92, 246, 0.22)" : "transparent",
+                  justifyContent: "center",
+                }}
+              >
+                <Text style={{ color: showInfoHud() ? V.violetTint : V.textPrimary, fontSize: 11 }}>信息</Text>
+              </Button>
               <Button
                 onPress={handleViewerOcr}
                 hoverStyle={{ backgroundColor: V.ghostHover }}

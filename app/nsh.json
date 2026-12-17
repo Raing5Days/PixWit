@@ -1,8 +1,9 @@
 {
   "name": "PixWit",
   "id": "io.github.raing5days.pixwit",
-  "version": "2.1.0",
+  "version": "2.1.2",
   "build": 1,
+  "singleInstance": true,
   "icon": "assets/icon.png",
   "capabilities": {
     "application": true,

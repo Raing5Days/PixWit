@@ -1,13 +1,20 @@
-import { signal, Text, View } from "nsh";
+import { Image, Scroll, signal, Text, View } from "nsh";
+import type { JSX } from "nsh/jsx-runtime";
 import { Button } from "nsh/base";
-import { Application, isAvailable } from "nsh/desktop";
+import { Application, isAvailable, Window } from "nsh/desktop";
 import { PixWitCore } from "pixwit-native";
+
+import areaIcon from "./assets/icons/area_screenshot.svg";
+import closeIcon from "./assets/icons/close.svg";
+import folderIcon from "./assets/icons/folder.svg";
+import { openFolderPicker } from "./FolderPickerWindow";
 
 interface SettingsPayload {
   historyDir: string;
   effectiveHistoryDir: string;
   autoCopyOnCapture: boolean;
   recordFps: number;
+  showFloatingCapsule: boolean;
 }
 
 interface SaveSettingsResult {
@@ -15,22 +22,47 @@ interface SaveSettingsResult {
   effectiveHistoryDir: string;
   recordFps: number;
   autoCopyOnCapture: boolean;
+  showFloatingCapsule: boolean;
+  message: string;
+}
+
+interface ExtAssocEntry {
+  ext: string;
+  registered: boolean;
+  activeProgId: string;
+  isSystemDefault: boolean;
+}
+
+interface FileAssocStatus {
+  ok: boolean;
+  exePath: string;
+  entries: ExtAssocEntry[];
   message: string;
 }
 
 const S = {
-  bgCanvas: "#110F1A",
-  bgSurface: "#191626",
-  bgCard: "rgba(255, 255, 255, 0.04)",
-  borderHairline: "rgba(255, 255, 255, 0.11)",
-  borderViolet: "rgba(167, 139, 250, 0.50)",
+  bgCanvas: "#0E0D14",
+  bgSurface: "#16141F",
+  bgWell: "#0B0A10",
+  bgFooter: "#110F19",
+  bgRow: "rgba(255, 255, 255, 0.04)",
+  bgSubtle: "rgba(255, 255, 255, 0.055)",
+  borderHairline: "rgba(255, 255, 255, 0.08)",
+  borderCard: "rgba(255, 255, 255, 0.11)",
+  borderDivider: "rgba(255, 255, 255, 0.055)",
+  borderViolet: "rgba(139, 92, 246, 0.48)",
   accentSolid: "#7C3AED",
   accentHover: "#8B5CF6",
-  ghostHover: "rgba(255, 255, 255, 0.09)",
+  accentActive: "#6D28D9",
+  accentSegBg: "#29233D",
+  ghostHover: "rgba(255, 255, 255, 0.07)",
+  trackOff: "rgba(255, 255, 255, 0.12)",
   textPrimary: "#F4F4F5",
-  textSecondary: "#A1A1AA",
+  textSecondary: "#8B8D98",
+  textSection: "#8E8B9E",
+  textMuted: "#6B7280",
   violetTint: "#C4B5FD",
-  successText: "#34D399",
+  successDot: "#34D399",
 } as const;
 
 const launchAtLogin = signal<boolean>(false);
@@ -38,7 +70,17 @@ const historyDirInput = signal<string>("");
 const effectiveHistoryDir = signal<string>("");
 const autoCopyOnCapture = signal<boolean>(true);
 const recordFps = signal<number>(30);
-const settingsStatus = signal<string>("设置自动持久化至 %LOCALAPPDATA%\\PixWit\\settings.json");
+const showFloatingCapsule = signal<boolean>(true);
+const assocEntries = signal<ExtAssocEntry[]>([
+  { ext: ".png", registered: false, activeProgId: "", isSystemDefault: false },
+  { ext: ".jpg", registered: false, activeProgId: "", isSystemDefault: false },
+  { ext: ".jpeg", registered: false, activeProgId: "", isSystemDefault: false },
+  { ext: ".webp", registered: false, activeProgId: "", isSystemDefault: false },
+  { ext: ".bmp", registered: false, activeProgId: "", isSystemDefault: false },
+  { ext: ".gif", registered: false, activeProgId: "", isSystemDefault: false },
+  { ext: ".ico", registered: false, activeProgId: "", isSystemDefault: false },
+]);
+const settingsStatus = signal<string>("所有更改已自动保存");
 
 function parseJson<T>(raw: string, fallback: T): T {
   try {
@@ -54,11 +96,23 @@ export function loadPreferences() {
     effectiveHistoryDir: "",
     autoCopyOnCapture: true,
     recordFps: 30,
+    showFloatingCapsule: true,
   });
   historyDirInput.set(payload.historyDir);
   effectiveHistoryDir.set(payload.effectiveHistoryDir);
   autoCopyOnCapture.set(payload.autoCopyOnCapture);
   recordFps.set(payload.recordFps);
+  showFloatingCapsule.set(payload.showFloatingCapsule);
+
+  const assoc = parseJson<FileAssocStatus>(PixWitCore.getFileAssociations(), {
+    ok: false,
+    exePath: "",
+    entries: assocEntries(),
+    message: "",
+  });
+  if (assoc.entries.length > 0) {
+    assocEntries.set(assoc.entries);
+  }
 
   if (isAvailable) {
     void Application.launchAtLogin()
@@ -71,6 +125,38 @@ export function getConfiguredRecordFps(): number {
   return recordFps();
 }
 
+export function isFloatingCapsuleEnabled(): boolean {
+  return showFloatingCapsule();
+}
+
+function persistSettingsNow(hintText?: string) {
+  const res = parseJson<SaveSettingsResult>(
+    PixWitCore.saveSettings(
+      JSON.stringify({
+        historyDir: historyDirInput(),
+        autoCopyOnCapture: autoCopyOnCapture(),
+        recordFps: recordFps(),
+        showFloatingCapsule: showFloatingCapsule(),
+      }),
+    ),
+    {
+      ok: false,
+      effectiveHistoryDir: effectiveHistoryDir(),
+      recordFps: recordFps(),
+      autoCopyOnCapture: autoCopyOnCapture(),
+      showFloatingCapsule: showFloatingCapsule(),
+      message: "保存失败",
+    },
+  );
+  if (res.ok) {
+    effectiveHistoryDir.set(res.effectiveHistoryDir);
+    recordFps.set(res.recordFps);
+    autoCopyOnCapture.set(res.autoCopyOnCapture);
+    showFloatingCapsule.set(res.showFloatingCapsule);
+  }
+  settingsStatus.set(hintText && res.ok ? hintText : res.message);
+}
+
 async function handleToggleLaunchAtLogin() {
   if (!isAvailable) return;
   const next = !launchAtLogin();
@@ -79,239 +165,645 @@ async function handleToggleLaunchAtLogin() {
     launchAtLogin.set(next);
     settingsStatus.set(next ? "已开启开机自启动" : "已关闭开机自启动");
   } catch {
-    settingsStatus.set("当前为开发运行态 (nsh run)，打包安装后即可写入系统开机自启");
+    settingsStatus.set("当前为开发运行态，正式打包安装后生效");
   }
 }
 
-function handleSavePreferences() {
-  const res = parseJson<SaveSettingsResult>(
-    PixWitCore.saveSettings(
-      JSON.stringify({
-        historyDir: historyDirInput(),
-        autoCopyOnCapture: autoCopyOnCapture(),
-        recordFps: recordFps(),
-      }),
-    ),
-    {
-      ok: false,
-      effectiveHistoryDir: effectiveHistoryDir(),
-      recordFps: recordFps(),
-      autoCopyOnCapture: autoCopyOnCapture(),
-      message: "保存失败",
-    },
+function PillSwitch(props: { checked: () => boolean; label: string; onToggle: () => void }) {
+  const on = () => props.checked();
+  return (
+    <Button
+      onPress={props.onToggle}
+      accessibilityLabel={props.label}
+      style={{
+        width: 36,
+        height: 20,
+        borderRadius: 999,
+        padding: 2,
+        backgroundColor: on() ? S.accentSolid : S.trackOff,
+        borderWidth: 1,
+        borderColor: on() ? "rgba(167, 139, 250, 0.65)" : "rgba(255, 255, 255, 0.10)",
+        flexDirection: "row",
+        alignItems: "center",
+        justifyContent: on() ? "flex-end" : "flex-start",
+      }}
+    >
+      <View
+        style={{
+          width: 14,
+          height: 14,
+          borderRadius: 999,
+          backgroundColor: "#FFFFFF",
+        }}
+      />
+    </Button>
   );
-  if (res.ok) {
-    effectiveHistoryDir.set(res.effectiveHistoryDir);
-    recordFps.set(res.recordFps);
-    autoCopyOnCapture.set(res.autoCopyOnCapture);
-  }
-  settingsStatus.set(res.message);
+}
+
+function SettingRow(props: { title: string; desc: string; right: JSX.Element }) {
+  return (
+    <View
+      style={{
+        flexDirection: "row",
+        alignItems: "center",
+        justifyContent: "space-between",
+        gap: 16,
+        paddingTop: 12,
+        paddingBottom: 12,
+      }}
+    >
+      <View style={{ flex: 1, gap: 3 }}>
+        <Text style={{ color: S.textPrimary, fontSize: 13, fontWeight: "500" }}>{props.title}</Text>
+        <Text style={{ color: S.textSecondary, fontSize: 11.5, lineHeight: 16 }}>{props.desc}</Text>
+      </View>
+      {props.right}
+    </View>
+  );
 }
 
 export function SettingsWindow() {
   return (
-    <View style={{ flex: 1, backgroundColor: S.bgCanvas, padding: 18, gap: 12 }}>
+    <View
+      style={{
+        flex: 1,
+        backgroundColor: S.bgCanvas,
+        borderRadius: 12,
+        borderCurve: "continuous",
+        borderWidth: 1,
+        borderColor: S.borderCard,
+        overflow: "hidden",
+      }}
+    >
+      {/* 顶部无边框拖拽标题栏 */}
       <View
+        desktop={{ windowDrag: true }}
         style={{
-          backgroundColor: S.bgSurface,
-          borderRadius: 10,
-          borderWidth: 1,
-          borderColor: S.borderHairline,
-          padding: 14,
+          height: 44,
+          paddingLeft: 20,
+          paddingRight: 14,
+          borderBottomWidth: 1,
+          borderBottomColor: "rgba(255, 255, 255, 0.06)",
           flexDirection: "row",
           alignItems: "center",
           justifyContent: "space-between",
         }}
       >
-        <View style={{ gap: 2 }}>
-          <Text style={{ color: S.textPrimary, fontSize: 13, fontWeight: "600" }}>全局截图快捷键</Text>
-          <Text style={{ color: S.textSecondary, fontSize: 11 }}>已按项目规范独占绑定，避免冲突</Text>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+          <Image src={areaIcon} style={{ width: 16, height: 16, tintColor: S.violetTint }} />
+          <Text style={{ color: S.textPrimary, fontSize: 13.5, fontWeight: "600" }}>偏好设置</Text>
+          <Text style={{ color: S.textMuted, fontSize: 11 }}>PixWit</Text>
         </View>
-        <View
+        <Button
+          onPress={() => {
+            if (isAvailable) Window.get("settings-window")?.close();
+          }}
+          accessibilityLabel="关闭设置"
+          hoverStyle={{ backgroundColor: S.ghostHover }}
           style={{
-            height: 26,
-            paddingLeft: 10,
-            paddingRight: 10,
-            borderRadius: 6,
-            backgroundColor: "rgba(139, 92, 246, 0.22)",
-            borderWidth: 1,
-            borderColor: S.borderViolet,
+            width: 28,
+            height: 28,
+            borderRadius: 7,
+            alignItems: "center",
             justifyContent: "center",
           }}
         >
-          <Text style={{ color: S.violetTint, fontSize: 12, fontWeight: "700" }}>Alt + W</Text>
-        </View>
+          <Image src={closeIcon} style={{ width: 11, height: 11, tintColor: S.textSecondary }} />
+        </Button>
       </View>
 
-      <View
-        style={{
-          backgroundColor: S.bgCard,
-          borderRadius: 10,
-          borderWidth: 1,
-          borderColor: S.borderHairline,
-          padding: 14,
-          gap: 12,
-        }}
+      <Scroll
+        style={{ flex: 1 }}
+        contentStyle={{ paddingTop: 18, paddingBottom: 18, paddingLeft: 20, paddingRight: 20, gap: 18 }}
       >
-        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
-          <View style={{ gap: 2 }}>
-            <Text style={{ color: S.textPrimary, fontSize: 12, fontWeight: "600" }}>开机自启动</Text>
-            <Text style={{ color: S.textSecondary, fontSize: 11 }}>登录 Windows 后自动常驻托盘</Text>
-          </View>
-          <Button
-            onPress={() => void handleToggleLaunchAtLogin()}
-            hoverStyle={{ backgroundColor: S.ghostHover }}
+        {/* 分组一：常规与桌面入口 */}
+        <View style={{ gap: 7 }}>
+          <Text style={{ color: S.textSection, fontSize: 11, fontWeight: "600", letterSpacing: 0.4, paddingLeft: 4 }}>
+            常规与桌面入口
+          </Text>
+          <View
             style={{
-              height: 28,
-              paddingLeft: 12,
-              paddingRight: 12,
-              borderRadius: 6,
-              backgroundColor: launchAtLogin() ? S.accentSolid : S.bgSurface,
+              backgroundColor: S.bgSurface,
+              borderRadius: 11,
+              borderCurve: "continuous",
               borderWidth: 1,
-              borderColor: launchAtLogin() ? S.borderViolet : S.borderHairline,
-              justifyContent: "center",
+              borderColor: S.borderHairline,
+              paddingLeft: 16,
+              paddingRight: 16,
+              paddingTop: 2,
+              paddingBottom: 2,
             }}
           >
-            <Text style={{ color: S.textPrimary, fontSize: 11, fontWeight: "600" }}>
-              {launchAtLogin() ? "已开启" : "已关闭"}
-            </Text>
-          </Button>
+            <SettingRow
+              title="显示桌面右侧悬浮胶囊"
+              desc="关闭后彻底隐藏悬浮胶囊，仅通过 Alt+W 与托盘使用"
+              right={
+                <PillSwitch
+                  checked={showFloatingCapsule}
+                  label="显示桌面右侧悬浮胶囊"
+                  onToggle={() => {
+                    const next = !showFloatingCapsule();
+                    showFloatingCapsule.set(next);
+                    if (isAvailable) {
+                      if (next) Window.get("main")?.show();
+                      else Window.get("main")?.hide();
+                    }
+                    persistSettingsNow(next ? "已开启悬浮胶囊" : "已关闭悬浮胶囊，不再自动弹出");
+                  }}
+                />
+              }
+            />
+
+            <View style={{ height: 1, backgroundColor: S.borderDivider }} />
+
+            <SettingRow
+              title="全局截图快捷键"
+              desc="触发冻结遮罩、窗口探测与区域选区"
+              right={
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+                  <View
+                    style={{
+                      height: 24,
+                      minWidth: 26,
+                      paddingLeft: 8,
+                      paddingRight: 8,
+                      borderRadius: 6,
+                      backgroundColor: S.bgSubtle,
+                      borderWidth: 1,
+                      borderBottomWidth: 2,
+                      borderColor: "rgba(255, 255, 255, 0.14)",
+                      alignItems: "center",
+                      justifyContent: "center",
+                    }}
+                  >
+                    <Text style={{ color: "#E4E4E7", fontSize: 11, fontWeight: "600" }}>Alt</Text>
+                  </View>
+                  <Text style={{ color: S.textMuted, fontSize: 11 }}>+</Text>
+                  <View
+                    style={{
+                      height: 24,
+                      minWidth: 26,
+                      paddingLeft: 8,
+                      paddingRight: 8,
+                      borderRadius: 6,
+                      backgroundColor: S.bgSubtle,
+                      borderWidth: 1,
+                      borderBottomWidth: 2,
+                      borderColor: "rgba(255, 255, 255, 0.14)",
+                      alignItems: "center",
+                      justifyContent: "center",
+                    }}
+                  >
+                    <Text style={{ color: "#E4E4E7", fontSize: 11, fontWeight: "600" }}>W</Text>
+                  </View>
+                </View>
+              }
+            />
+
+            <View style={{ height: 1, backgroundColor: S.borderDivider }} />
+
+            <SettingRow
+              title="开机自动启动"
+              desc="登录 Windows 后静默常驻系统托盘"
+              right={
+                <PillSwitch
+                  checked={launchAtLogin}
+                  label="开机自动启动"
+                  onToggle={() => void handleToggleLaunchAtLogin()}
+                />
+              }
+            />
+          </View>
         </View>
 
-        <View style={{ height: 1, backgroundColor: "rgba(255,255,255,0.06)" }} />
-
-        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
-          <View style={{ gap: 2 }}>
-            <Text style={{ color: S.textPrimary, fontSize: 12, fontWeight: "600" }}>截图后自动写入剪贴板</Text>
-            <Text style={{ color: S.textSecondary, fontSize: 11 }}>开启后完成选区即自动复制并带去重</Text>
-          </View>
-          <Button
-            onPress={() => autoCopyOnCapture.set(!autoCopyOnCapture())}
-            hoverStyle={{ backgroundColor: S.ghostHover }}
+        {/* 分组二：截图与录屏 */}
+        <View style={{ gap: 7 }}>
+          <Text style={{ color: S.textSection, fontSize: 11, fontWeight: "600", letterSpacing: 0.4, paddingLeft: 4 }}>
+            截图与录屏行为
+          </Text>
+          <View
             style={{
-              height: 28,
-              paddingLeft: 12,
-              paddingRight: 12,
-              borderRadius: 6,
-              backgroundColor: autoCopyOnCapture() ? S.accentSolid : S.bgSurface,
+              backgroundColor: S.bgSurface,
+              borderRadius: 11,
+              borderCurve: "continuous",
               borderWidth: 1,
-              borderColor: autoCopyOnCapture() ? S.borderViolet : S.borderHairline,
-              justifyContent: "center",
+              borderColor: S.borderHairline,
+              paddingLeft: 16,
+              paddingRight: 16,
+              paddingTop: 2,
+              paddingBottom: 2,
             }}
           >
-            <Text style={{ color: S.textPrimary, fontSize: 11, fontWeight: "600" }}>
-              {autoCopyOnCapture() ? "自动复制" : "仅手动复制"}
-            </Text>
-          </Button>
+            <SettingRow
+              title="截图后自动写入剪贴板"
+              desc="确认选区时自动写入系统剪贴板并去重"
+              right={
+                <PillSwitch
+                  checked={autoCopyOnCapture}
+                  label="截图后自动写入剪贴板"
+                  onToggle={() => {
+                    autoCopyOnCapture.set(!autoCopyOnCapture());
+                    persistSettingsNow();
+                  }}
+                />
+              }
+            />
+
+            <View style={{ height: 1, backgroundColor: S.borderDivider }} />
+
+            <SettingRow
+              title="默认录屏帧率"
+              desc="影响新开启的 MP4 录屏采集帧率"
+              right={
+                <View
+                  style={{
+                    flexDirection: "row",
+                    padding: 3,
+                    gap: 2,
+                    borderRadius: 8,
+                    backgroundColor: S.bgWell,
+                    borderWidth: 1,
+                    borderColor: S.borderHairline,
+                  }}
+                >
+                  {[15, 24, 30, 60].map((fps) => {
+                    const active = recordFps() === fps;
+                    return (
+                      <Button
+                        onPress={() => {
+                          recordFps.set(fps);
+                          persistSettingsNow(`已将默认录屏帧率设为 ${fps} fps`);
+                        }}
+                        hoverStyle={{ backgroundColor: active ? S.accentSegBg : "rgba(255, 255, 255, 0.05)" }}
+                        style={{
+                          height: 24,
+                          paddingLeft: 10,
+                          paddingRight: 10,
+                          borderRadius: 6,
+                          backgroundColor: active ? S.accentSegBg : "transparent",
+                          borderWidth: active ? 1 : 0,
+                          borderColor: active ? S.borderViolet : "transparent",
+                          justifyContent: "center",
+                        }}
+                      >
+                        <Text
+                          style={{
+                            color: active ? S.textPrimary : "#9CA3AF",
+                            fontSize: 11,
+                            fontWeight: active ? "600" : "500",
+                            fontVariant: ["tabular-nums"],
+                          }}
+                        >
+                          {`${fps}`}
+                        </Text>
+                      </Button>
+                    );
+                  })}
+                </View>
+              }
+            />
+          </View>
         </View>
 
-        <View style={{ height: 1, backgroundColor: "rgba(255,255,255,0.06)" }} />
-
-        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
-          <Text style={{ color: S.textPrimary, fontSize: 12, fontWeight: "600" }}>默认录屏帧率</Text>
-          <View style={{ flexDirection: "row", gap: 6 }}>
-            {[15, 24, 30, 60].map((fps) => (
+        {/* 分组三：存储路径 */}
+        <View style={{ gap: 7 }}>
+          <Text style={{ color: S.textSection, fontSize: 11, fontWeight: "600", letterSpacing: 0.4, paddingLeft: 4 }}>
+            存储位置
+          </Text>
+          <View
+            style={{
+              backgroundColor: S.bgSurface,
+              borderRadius: 11,
+              borderCurve: "continuous",
+              borderWidth: 1,
+              borderColor: S.borderHairline,
+              padding: 16,
+              gap: 10,
+            }}
+          >
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+              <Text style={{ color: S.textPrimary, fontSize: 13, fontWeight: "500" }}>默认图片存放文件夹</Text>
               <Button
-                onPress={() => recordFps.set(fps)}
+                onPress={() => {
+                  historyDirInput.set("");
+                  persistSettingsNow("已恢复默认历史目录");
+                }}
+                hoverStyle={{ backgroundColor: "rgba(255, 255, 255, 0.06)" }}
                 style={{
-                  height: 26,
-                  paddingLeft: 9,
-                  paddingRight: 9,
-                  borderRadius: 6,
-                  backgroundColor: recordFps() === fps ? S.accentSolid : S.bgSurface,
-                  borderWidth: 1,
-                  borderColor: recordFps() === fps ? S.borderViolet : S.borderHairline,
+                  height: 24,
+                  paddingLeft: 8,
+                  paddingRight: 8,
+                  borderRadius: 5,
+                  backgroundColor: "transparent",
                   justifyContent: "center",
                 }}
               >
-                <Text style={{ color: S.textPrimary, fontSize: 11, fontVariant: ["tabular-nums"] }}>
-                  {`${fps} fps`}
-                </Text>
+                <Text style={{ color: "#9CA3AF", fontSize: 11 }}>恢复默认</Text>
               </Button>
-            ))}
+            </View>
+
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+              <View
+                style={{
+                  flex: 1,
+                  flexShrink: 1,
+                  height: 32,
+                  borderRadius: 7,
+                  backgroundColor: S.bgWell,
+                  borderWidth: 1,
+                  borderColor: S.borderHairline,
+                  paddingLeft: 10,
+                  paddingRight: 10,
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 8,
+                }}
+              >
+                <Image src={folderIcon} style={{ width: 13, height: 13, tintColor: S.textSection }} />
+                <Text
+                  style={{
+                    flex: 1,
+                    flexShrink: 1,
+                    color: "#D4D4D8",
+                    fontSize: 11.5,
+                    numberOfLines: 1,
+                    textOverflow: "ellipsis-middle",
+                  }}
+                >
+                  {historyDirInput() || effectiveHistoryDir() || "%LOCALAPPDATA%\\PixWit\\ScreenshotHistory\\images"}
+                </Text>
+              </View>
+
+              <Button
+                onPress={() => {
+                  openFolderPicker({
+                    title: "选择默认图片存放文件夹",
+                    initialPath: historyDirInput() || effectiveHistoryDir(),
+                    onSelect: (chosen) => {
+                      historyDirInput.set(chosen);
+                      persistSettingsNow("已更新默认截图保存目录");
+                    },
+                  });
+                }}
+                hoverStyle={{ backgroundColor: S.accentHover }}
+                activeStyle={{ backgroundColor: S.accentActive }}
+                style={{
+                  height: 32,
+                  paddingLeft: 12,
+                  paddingRight: 12,
+                  borderRadius: 7,
+                  backgroundColor: S.accentSolid,
+                  justifyContent: "center",
+                }}
+              >
+                <Text style={{ color: "#FFFFFF", fontSize: 11.5, fontWeight: "600" }}>更改...</Text>
+              </Button>
+            </View>
           </View>
         </View>
-      </View>
 
+        {/* 分组四：独立看图器与默认文件关联 */}
+        <View style={{ gap: 7 }}>
+          <Text style={{ color: S.textSection, fontSize: 11, fontWeight: "600", letterSpacing: 0.4, paddingLeft: 4 }}>
+            图片查看器与默认文件关联
+          </Text>
+          <View
+            style={{
+              backgroundColor: S.bgSurface,
+              borderRadius: 11,
+              borderCurve: "continuous",
+              borderWidth: 1,
+              borderColor: S.borderHairline,
+              padding: 16,
+              gap: 12,
+            }}
+          >
+            <View style={{ gap: 3 }}>
+              <Text style={{ color: S.textPrimary, fontSize: 13, fontWeight: "500" }}>绑定图片后缀直接打开</Text>
+              <Text style={{ color: S.textSecondary, fontSize: 11.5, lineHeight: 16 }}>
+                已选中的格式支持在资源管理器右键「打开方式」或双击直达 PixWit 超高速看图器（HKCU 免管理员权限）
+              </Text>
+            </View>
+
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+              {assocEntries().map((entry) => {
+                const checked = entry.registered;
+                return (
+                  <Button
+                    onPress={() => {
+                      assocEntries.update((list) =>
+                        list.map((it) => (it.ext === entry.ext ? { ...it, registered: !it.registered } : it)),
+                      );
+                    }}
+                    hoverStyle={{ backgroundColor: checked ? S.accentSegBg : S.ghostHover }}
+                    style={{
+                      height: 28,
+                      paddingLeft: 10,
+                      paddingRight: 10,
+                      borderRadius: 7,
+                      backgroundColor: checked ? S.accentSegBg : S.bgWell,
+                      borderWidth: 1,
+                      borderColor: checked ? S.borderViolet : S.borderHairline,
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: 5,
+                    }}
+                  >
+                    <View
+                      style={{
+                        width: 6,
+                        height: 6,
+                        borderRadius: 999,
+                        backgroundColor: checked ? S.violetTint : S.trackOff,
+                      }}
+                    />
+                    <Text
+                      style={{
+                        color: checked ? S.textPrimary : "#9CA3AF",
+                        fontSize: 11.5,
+                        fontWeight: checked ? "600" : "500",
+                      }}
+                    >
+                      {entry.ext}
+                    </Text>
+                  </Button>
+                );
+              })}
+            </View>
+
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+              <Button
+                onPress={() => {
+                  const next = assocEntries().map((it) => ({ ...it, registered: true }));
+                  assocEntries.set(next);
+                  const selected = next.map((e) => e.ext);
+                  const res = parseJson<FileAssocStatus>(PixWitCore.setFileAssociations(JSON.stringify(selected)), {
+                    ok: false,
+                    exePath: "",
+                    entries: next,
+                    message: "应用关联失败",
+                  });
+                  if (res.entries.length > 0) {
+                    assocEntries.set(res.entries);
+                  }
+                  settingsStatus.set(res.message);
+                }}
+                hoverStyle={{ backgroundColor: S.ghostHover }}
+                style={{
+                  height: 30,
+                  paddingLeft: 10,
+                  paddingRight: 10,
+                  borderRadius: 7,
+                  backgroundColor: S.bgSubtle,
+                  borderWidth: 1,
+                  borderColor: S.borderHairline,
+                  justifyContent: "center",
+                }}
+              >
+                <Text style={{ color: S.violetTint, fontSize: 11.5, fontWeight: "500" }}>全选并应用</Text>
+              </Button>
+
+              <Button
+                onPress={() => {
+                  const selected = assocEntries()
+                    .filter((e) => e.registered)
+                    .map((e) => e.ext);
+                  const res = parseJson<FileAssocStatus>(PixWitCore.setFileAssociations(JSON.stringify(selected)), {
+                    ok: false,
+                    exePath: "",
+                    entries: assocEntries(),
+                    message: "应用关联失败",
+                  });
+                  if (res.entries.length > 0) {
+                    assocEntries.set(res.entries);
+                  }
+                  settingsStatus.set(res.message);
+                }}
+                hoverStyle={{ backgroundColor: S.accentHover }}
+                activeStyle={{ backgroundColor: S.accentActive }}
+                style={{
+                  height: 30,
+                  paddingLeft: 12,
+                  paddingRight: 12,
+                  borderRadius: 7,
+                  backgroundColor: S.accentSolid,
+                  justifyContent: "center",
+                }}
+              >
+                <Text style={{ color: "#FFFFFF", fontSize: 11.5, fontWeight: "600" }}>应用选中关联</Text>
+              </Button>
+
+              <Button
+                onPress={() => {
+                  const opened = PixWitCore.openDefaultAppsSettings();
+                  settingsStatus.set(opened ? "已打开系统默认应用设置，可在其中确认为默认看图" : "无法打开系统设置");
+                }}
+                hoverStyle={{ backgroundColor: S.ghostHover }}
+                style={{
+                  height: 30,
+                  paddingLeft: 11,
+                  paddingRight: 11,
+                  borderRadius: 7,
+                  backgroundColor: S.bgSubtle,
+                  borderWidth: 1,
+                  borderColor: S.borderHairline,
+                  justifyContent: "center",
+                }}
+              >
+                <Text style={{ color: "#D4D4D8", fontSize: 11.5 }}>系统默认应用...</Text>
+              </Button>
+
+              <Button
+                onPress={() => {
+                  const res = parseJson<FileAssocStatus>(PixWitCore.setFileAssociations("[]"), {
+                    ok: false,
+                    exePath: "",
+                    entries: assocEntries(),
+                    message: "取消关联失败",
+                  });
+                  if (res.entries.length > 0) {
+                    assocEntries.set(res.entries);
+                  }
+                  settingsStatus.set(res.message);
+                }}
+                hoverStyle={{ backgroundColor: S.ghostHover }}
+                style={{
+                  height: 30,
+                  paddingLeft: 10,
+                  paddingRight: 10,
+                  borderRadius: 7,
+                  backgroundColor: "transparent",
+                  justifyContent: "center",
+                }}
+              >
+                <Text style={{ color: "#9CA3AF", fontSize: 11.5 }}>全部取消</Text>
+              </Button>
+            </View>
+
+            {(() => {
+              const overridden = assocEntries().filter((e) => e.activeProgId && !e.isSystemDefault);
+              if (overridden.length === 0) return null;
+              const sample = overridden
+                .slice(0, 3)
+                .map((e) => `${e.ext}(${e.activeProgId})`)
+                .join("、");
+              return (
+                <View
+                  style={{
+                    backgroundColor: "rgba(245, 158, 11, 0.10)",
+                    borderWidth: 1,
+                    borderColor: "rgba(245, 158, 11, 0.28)",
+                    borderRadius: 7,
+                    paddingLeft: 10,
+                    paddingRight: 10,
+                    paddingTop: 7,
+                    paddingBottom: 7,
+                  }}
+                >
+                  <Text style={{ color: "#FCD34D", fontSize: 11, lineHeight: 16 }}>
+                    {`检测到当前系统默认仍被其他/残留程序占用：${sample}。点击上方「系统默认应用...」将 PixWit 设为默认，或右键图片「打开方式 → 选择 PixWit → 始终」即可双击直开。`}
+                  </Text>
+                </View>
+              );
+            })()}
+          </View>
+        </View>
+      </Scroll>
+
+      {/* 底部状态条 */}
       <View
         style={{
-          backgroundColor: S.bgCard,
-          borderRadius: 10,
-          borderWidth: 1,
-          borderColor: S.borderHairline,
-          padding: 14,
-          gap: 8,
+          height: 42,
+          backgroundColor: S.bgFooter,
+          borderTopWidth: 1,
+          borderTopColor: "rgba(255, 255, 255, 0.06)",
+          paddingLeft: 20,
+          paddingRight: 20,
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "space-between",
         }}
       >
-        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
-          <Text style={{ color: S.textPrimary, fontSize: 12, fontWeight: "600" }}>历史截图存储目录</Text>
-          <View style={{ flexDirection: "row", gap: 6 }}>
-            <Button
-              onPress={() => {
-                const chosen = PixWitCore.pickImageFolder().trim();
-                if (chosen) historyDirInput.set(chosen);
-              }}
-              hoverStyle={{ backgroundColor: S.ghostHover }}
-              style={{
-                height: 26,
-                paddingLeft: 10,
-                paddingRight: 10,
-                borderRadius: 6,
-                backgroundColor: S.bgSurface,
-                borderWidth: 1,
-                borderColor: S.borderHairline,
-                justifyContent: "center",
-              }}
-            >
-              <Text style={{ color: S.textPrimary, fontSize: 11 }}>选择目录...</Text>
-            </Button>
-            <Button
-              onPress={() => historyDirInput.set("")}
-              hoverStyle={{ backgroundColor: S.ghostHover }}
-              style={{
-                height: 26,
-                paddingLeft: 10,
-                paddingRight: 10,
-                borderRadius: 6,
-                backgroundColor: S.bgSurface,
-                borderWidth: 1,
-                borderColor: S.borderHairline,
-                justifyContent: "center",
-              }}
-            >
-              <Text style={{ color: S.textSecondary, fontSize: 11 }}>恢复默认</Text>
-            </Button>
-          </View>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 7 }}>
+          <View style={{ width: 6, height: 6, borderRadius: 999, backgroundColor: S.successDot }} />
+          <Text style={{ color: "#9CA3AF", fontSize: 11.5 }}>{settingsStatus()}</Text>
         </View>
-        <Text
-          style={{
-            color: S.violetTint,
-            fontSize: 11,
-            numberOfLines: 1,
-            textOverflow: "ellipsis",
-          }}
-        >
-          {historyDirInput() || effectiveHistoryDir() || "%LOCALAPPDATA%\\PixWit\\ScreenshotHistory\\images"}
-        </Text>
-      </View>
-
-      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginTop: 2 }}>
-        <Text style={{ color: S.successText, fontSize: 11, flex: 1, numberOfLines: 1, textOverflow: "ellipsis" }}>
-          {settingsStatus()}
-        </Text>
         <Button
-          onPress={handleSavePreferences}
-          hoverStyle={{ backgroundColor: S.accentHover }}
+          onPress={() => {
+            if (isAvailable) Window.get("settings-window")?.close();
+          }}
+          hoverStyle={{ backgroundColor: S.ghostHover }}
           style={{
-            height: 32,
-            paddingLeft: 16,
-            paddingRight: 16,
-            borderRadius: 7,
-            backgroundColor: S.accentSolid,
+            height: 26,
+            paddingLeft: 12,
+            paddingRight: 12,
+            borderRadius: 6,
+            backgroundColor: S.bgRow,
+            borderWidth: 1,
+            borderColor: S.borderHairline,
             justifyContent: "center",
           }}
         >
-          <Text style={{ color: "#FFFFFF", fontSize: 12, fontWeight: "600" }}>保存设置</Text>
+          <Text style={{ color: S.textPrimary, fontSize: 11 }}>关闭</Text>
         </Button>
       </View>
     </View>

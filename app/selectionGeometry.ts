@@ -251,7 +251,7 @@ export function computeArrowWings(
     return null;
   }
   const angle = Math.atan2(dy, dx);
-  const headLen = Math.min(12 + thickness * 2, len * 0.6);
+  const headLen = Math.min(thickness * 3.8, len * 0.6);
   const wing = Math.PI / 6;
   return {
     wx1: x2 - headLen * Math.cos(angle - wing),
@@ -259,4 +259,33 @@ export function computeArrowWings(
     wx2: x2 - headLen * Math.cos(angle + wing),
     wy2: y2 - headLen * Math.sin(angle + wing),
   };
+}
+
+const SUPPORTED_IMAGE_ARG_RE = /\.(png|jpe?g|webp|bmp|gif|ico)$/i;
+
+export function extractImagePathFromArgs(args: ReadonlyArray<string>): string | null {
+  for (const raw of args) {
+    if (!raw) continue;
+    let candidate = raw.trim().replace(/^["']|["']$/g, "");
+    if (!candidate || candidate.startsWith("-")) {
+      continue;
+    }
+    if (/^file:\/\//i.test(candidate)) {
+      try {
+        let stripped = decodeURIComponent(candidate.replace(/^file:\/+/i, ""));
+        if (/^[A-Za-z]:\//.test(stripped)) {
+          stripped = stripped.replace(/\//g, "\\");
+        } else if (!stripped.startsWith("/") && !stripped.startsWith("\\")) {
+          stripped = `\\\\${stripped.replace(/\//g, "\\")}`;
+        }
+        candidate = stripped;
+      } catch {
+        continue;
+      }
+    }
+    if (SUPPORTED_IMAGE_ARG_RE.test(candidate)) {
+      return candidate;
+    }
+  }
+  return null;
 }

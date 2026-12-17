@@ -4,16 +4,25 @@
 use chrono::Local;
 use crc32fast::Hasher as Crc32;
 use flate2::{Compression, write::ZlibEncoder};
+use image::codecs::jpeg::JpegEncoder;
+use image::{ColorType, ImageEncoder};
 use nsh_core::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 use std::sync::{Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
+mod assoc;
 mod gallery;
 mod media;
 mod ocr;
@@ -21,6 +30,7 @@ mod ocr;
 /// Exports `PixWitCore` to `App.tsx` via `import { PixWitCore } from "pixwit-native"`.
 #[native_module("pixwit-native")]
 fn native(registry: &mut Registry) {
+    assoc::forward_launch_arg_if_running();
     registry.module::<PixWitCore>();
 }
 
@@ -135,6 +145,8 @@ pub struct AppSettings {
     pub auto_copy_on_capture: bool,
     #[serde(default = "default_record_fps")]
     pub record_fps: i32,
+    #[serde(default = "default_show_capsule")]
+    pub show_floating_capsule: bool,
 }
 
 fn default_auto_copy() -> bool {
@@ -145,12 +157,17 @@ fn default_record_fps() -> i32 {
     30
 }
 
+fn default_show_capsule() -> bool {
+    true
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
             history_dir: String::new(),
             auto_copy_on_capture: true,
             record_fps: 30,
+            show_floating_capsule: true,
         }
     }
 }
@@ -186,6 +203,7 @@ pub fn save_app_settings_to_path(path: &Path, settings: &AppSettings) -> Result<
         history_dir: settings.history_dir.trim().to_owned(),
         auto_copy_on_capture: settings.auto_copy_on_capture,
         record_fps: settings.record_fps.clamp(10, 60),
+        show_floating_capsule: settings.show_floating_capsule,
     };
     let json = serde_json::to_string_pretty(&normalized).map_err(|e| format!("序列化设置失败: {e}"))?;
     fs::write(path, json).map_err(|e| format!("写入设置失败: {e}"))
@@ -239,6 +257,41 @@ pub fn base64_encode(input: &[u8]) -> String {
 fn encode_preview_data_url(width: i32, height: i32, bgra_bottom_up: &[u8]) -> Result<String, String> {
     let png_bytes = encode_bgra_bottom_up_to_png(width as u32, height as u32, bgra_bottom_up)?;
     Ok(format!("data:image/png;base64,{}", base64_encode(&png_bytes)))
+}
+
+pub fn encode_fast_jpeg_preview_data_url(
+    width: i32,
+    height: i32,
+    bgra_bottom_up: &[u8],
+    quality: u8,
+) -> Result<String, String> {
+    if width <= 0 || height <= 0 {
+        return Err("Invalid image dimensions".to_owned());
+    }
+    let w = width as usize;
+    let h = height as usize;
+    let row_bgra = w * 4;
+    if bgra_bottom_up.len() < row_bgra * h {
+        return Err("Insufficient BGRA buffer length".to_owned());
+    }
+    let row_rgb = w * 3;
+    let mut rgb = vec![0u8; row_rgb * h];
+    for top_y in 0..h {
+        let dib_y = h - 1 - top_y;
+        let src_row = &bgra_bottom_up[dib_y * row_bgra..(dib_y + 1) * row_bgra];
+        let dst_row = &mut rgb[top_y * row_rgb..(top_y + 1) * row_rgb];
+        for (s, d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(3)) {
+            d[0] = s[2];
+            d[1] = s[1];
+            d[2] = s[0];
+        }
+    }
+    let mut jpg = Vec::with_capacity((w * h) / 4);
+    let encoder = JpegEncoder::new_with_quality(&mut jpg, quality.clamp(50, 98));
+    encoder
+        .write_image(&rgb, width as u32, height as u32, ColorType::Rgb8.into())
+        .map_err(|e| format!("JPEG preview encode failed: {e}"))?;
+    Ok(format!("data:image/jpeg;base64,{}", base64_encode(&jpg)))
 }
 
 fn should_skip_clipboard_copy(
@@ -411,13 +464,51 @@ fn set_pixel_top_left(
     }
 }
 
-fn draw_brush_disc(buf: &mut [u8], w: i32, h: i32, cx: i32, cy: i32, radius: i32, bgra: [u8; 4]) {
-    let r = radius.max(0);
-    let r2 = r * r;
-    for dy in -r..=r {
-        for dx in -r..=r {
-            if dx * dx + dy * dy <= r2 {
-                set_pixel_top_left(buf, w, h, cx + dx, cy + dy, bgra);
+#[inline]
+fn blend_pixel_top_left(
+    buf: &mut [u8],
+    w: i32,
+    h: i32,
+    x: i32,
+    y: i32,
+    bgra: [u8; 4],
+    alpha: f32,
+) {
+    if x < 0 || y < 0 || x >= w || y >= h || alpha <= 0.0 {
+        return;
+    }
+    let a = alpha.clamp(0.0, 1.0);
+    let dib_y = (h - 1 - y) as usize;
+    let idx = (dib_y * (w as usize) + (x as usize)) * 4;
+    if idx + 3 < buf.len() {
+        if a >= 0.999 {
+            buf[idx] = bgra[0];
+            buf[idx + 1] = bgra[1];
+            buf[idx + 2] = bgra[2];
+            buf[idx + 3] = 255;
+        } else {
+            let inv = 1.0 - a;
+            buf[idx] = (buf[idx] as f32 * inv + bgra[0] as f32 * a).round().clamp(0.0, 255.0) as u8;
+            buf[idx + 1] = (buf[idx + 1] as f32 * inv + bgra[1] as f32 * a).round().clamp(0.0, 255.0) as u8;
+            buf[idx + 2] = (buf[idx + 2] as f32 * inv + bgra[2] as f32 * a).round().clamp(0.0, 255.0) as u8;
+            buf[idx + 3] = 255;
+        }
+    }
+}
+
+fn draw_brush_disc_aa(buf: &mut [u8], w: i32, h: i32, cx: f32, cy: f32, radius: f32, bgra: [u8; 4]) {
+    let r = radius.max(0.5);
+    let pad = r.ceil() as i32 + 1;
+    let ix = cx.round() as i32;
+    let iy = cy.round() as i32;
+    for dy in -pad..=pad {
+        for dx in -pad..=pad {
+            let px = ix + dx;
+            let py = iy + dy;
+            let dist = (px as f32 - cx).hypot(py as f32 - cy);
+            let alpha = (r + 0.5 - dist).clamp(0.0, 1.0);
+            if alpha > 0.0 {
+                blend_pixel_top_left(buf, w, h, px, py, bgra, alpha);
             }
         }
     }
@@ -434,28 +525,35 @@ fn draw_thick_line(
     thickness: i32,
     bgra: [u8; 4],
 ) {
-    let radius = (thickness - 1).max(0) / 2;
-    let mut x = x0;
-    let mut y = y0;
-    let dx = (x1 - x0).abs();
-    let sx = if x0 < x1 { 1 } else { -1 };
-    let dy = -(y1 - y0).abs();
-    let sy = if y0 < y1 { 1 } else { -1 };
-    let mut err = dx + dy;
+    let r = (thickness as f32 * 0.5).max(0.5);
+    let pad = r.ceil() as i32 + 2;
+    let min_x = (x0.min(x1) - pad).clamp(0, w - 1);
+    let max_x = (x0.max(x1) + pad).clamp(0, w - 1);
+    let min_y = (y0.min(y1) - pad).clamp(0, h - 1);
+    let max_y = (y0.max(y1) + pad).clamp(0, h - 1);
 
-    loop {
-        draw_brush_disc(buf, w, h, x, y, radius, bgra);
-        if x == x1 && y == y1 {
-            break;
-        }
-        let e2 = 2 * err;
-        if e2 >= dy {
-            err += dy;
-            x += sx;
-        }
-        if e2 <= dx {
-            err += dx;
-            y += sy;
+    let ax = x0 as f32;
+    let ay = y0 as f32;
+    let bx = x1 as f32;
+    let by = y1 as f32;
+    let vx = bx - ax;
+    let vy = by - ay;
+    let v_len_sq = vx * vx + vy * vy;
+
+    for py in min_y..=max_y {
+        for px in min_x..=max_x {
+            let dist = if v_len_sq < 1e-4 {
+                (px as f32 - ax).hypot(py as f32 - ay)
+            } else {
+                let t = (((px as f32 - ax) * vx + (py as f32 - ay) * vy) / v_len_sq).clamp(0.0, 1.0);
+                let proj_x = ax + t * vx;
+                let proj_y = ay + t * vy;
+                (px as f32 - proj_x).hypot(py as f32 - proj_y)
+            };
+            let alpha = (r + 0.5 - dist).clamp(0.0, 1.0);
+            if alpha > 0.0 {
+                blend_pixel_top_left(buf, w, h, px, py, bgra, alpha);
+            }
         }
     }
 }
@@ -500,7 +598,7 @@ fn draw_arrow(
         return;
     }
     let angle = dy.atan2(dx);
-    let head_len = (12.0 + thickness as f64 * 2.0).min(len * 0.6);
+    let head_len = (thickness as f64 * 3.8).min(len * 0.6);
     let wing = std::f64::consts::PI / 6.0;
     let wx1 = x2 as f64 - head_len * (angle - wing).cos();
     let wy1 = y2 as f64 - head_len * (angle - wing).sin();
@@ -529,14 +627,22 @@ fn draw_ellipse_outline(
     let ry = ((bottom - top) * 0.5).max(1.0);
     let cx = (left + right) * 0.5;
     let cy = (top + bottom) * 0.5;
-    let radius = (thickness - 1).max(0) / 2;
+    let radius = (thickness as f32 * 0.5).max(0.5);
 
-    let steps = ((rx + ry) * 4.0).clamp(32.0, 2048.0) as usize;
-    for i in 0..=steps {
+    let steps = ((rx + ry) * 4.0).clamp(48.0, 2048.0) as usize;
+    let mut prev_x = (cx + rx) as i32;
+    let mut prev_y = cy as i32;
+    for i in 1..=steps {
         let theta = (i as f64 / steps as f64) * std::f64::consts::TAU;
         let px = (cx + rx * theta.cos()).round() as i32;
         let py = (cy + ry * theta.sin()).round() as i32;
-        draw_brush_disc(buf, w, h, px, py, radius, bgra);
+        if px != prev_x || py != prev_y {
+            draw_thick_line(buf, w, h, prev_x, prev_y, px, py, thickness, bgra);
+            prev_x = px;
+            prev_y = py;
+        } else {
+            draw_brush_disc_aa(buf, w, h, px as f32, py as f32, radius, bgra);
+        }
     }
 }
 
@@ -554,7 +660,7 @@ fn apply_mosaic_rect(
     let right = x1.max(x2).clamp(0, w - 1);
     let top = y1.min(y2).clamp(0, h - 1);
     let bottom = y1.max(y2).clamp(0, h - 1);
-    let block = (thickness.max(1) * 4).clamp(6, 36);
+    let block = (thickness.max(1) * 4).clamp(6, 72);
 
     let mut by = top;
     while by <= bottom {
@@ -613,7 +719,7 @@ pub fn rasterize_annotation(
         return Err("Invalid target capture buffer".to_owned());
     }
     let bgra = parse_hex_bgra(color_hex);
-    let thick = thickness.clamp(1, 24);
+    let thick = thickness.clamp(1, 48);
     match tool {
         "rect" => draw_rect_outline(buf, w, h, x1, y1, x2, y2, thick, bgra),
         "line" => draw_thick_line(buf, w, h, x1, y1, x2, y2, thick, bgra),
@@ -1136,6 +1242,212 @@ mod win32 {
     }
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct QuickFolderItem {
+    id: String,
+    label: String,
+    path: String,
+    kind: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DirEntryItem {
+    name: String,
+    path: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ListDirsResult {
+    ok: bool,
+    path: String,
+    parent: String,
+    dirs: Vec<DirEntryItem>,
+    error: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateFolderResult {
+    ok: bool,
+    path: String,
+    error: Option<String>,
+}
+
+fn collect_quick_folders() -> Vec<QuickFolderItem> {
+    let mut items = Vec::new();
+    let hist = default_history_dir();
+    let _ = fs::create_dir_all(&hist);
+    items.push(QuickFolderItem {
+        id: "history".to_owned(),
+        label: "默认历史".to_owned(),
+        path: hist.to_string_lossy().into_owned(),
+        kind: "history".to_owned(),
+    });
+
+    if let Some(profile) = std::env::var_os("USERPROFILE").map(PathBuf::from) {
+        for (id, label, sub) in [
+            ("desktop", "桌面", "Desktop"),
+            ("pictures", "图片", "Pictures"),
+            ("downloads", "下载", "Downloads"),
+            ("documents", "文档", "Documents"),
+        ] {
+            let p = profile.join(sub);
+            if p.is_dir() {
+                items.push(QuickFolderItem {
+                    id: id.to_owned(),
+                    label: label.to_owned(),
+                    path: p.to_string_lossy().into_owned(),
+                    kind: "special".to_owned(),
+                });
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        for letter in 'C'..='Z' {
+            let root = format!("{letter}:\\");
+            if Path::new(&root).exists() {
+                items.push(QuickFolderItem {
+                    id: format!("drive_{letter}"),
+                    label: format!("本地磁盘 ({letter}:)"),
+                    path: root,
+                    kind: "drive".to_owned(),
+                });
+            }
+        }
+    }
+
+    items
+}
+
+fn list_subdirs_for_path(raw_path: &str) -> ListDirsResult {
+    let trimmed = raw_path.trim();
+    let target = if trimmed.is_empty() {
+        let hist = history_dir();
+        if hist.is_dir() {
+            hist
+        } else {
+            std::env::var_os("USERPROFILE")
+                .map(PathBuf::from)
+                .unwrap_or_else(default_history_dir)
+        }
+    } else {
+        PathBuf::from(trimmed)
+    };
+
+    if !target.is_dir() {
+        let fallback = target
+            .parent()
+            .filter(|p| p.is_dir())
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(default_history_dir);
+        let _ = fs::create_dir_all(&fallback);
+        return list_subdirs_exact(&fallback);
+    }
+
+    list_subdirs_exact(&target)
+}
+
+fn list_subdirs_exact(target: &Path) -> ListDirsResult {
+    let normalized = fs::canonicalize(target)
+        .map(|p| {
+            let s = p.to_string_lossy().into_owned();
+            if let Some(stripped) = s.strip_prefix("\\\\?\\") {
+                PathBuf::from(stripped)
+            } else {
+                p
+            }
+        })
+        .unwrap_or_else(|_| target.to_path_buf());
+
+    let parent = normalized
+        .parent()
+        .map(|p| p.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_default();
+
+    let mut dirs = Vec::new();
+    match fs::read_dir(&normalized) {
+        Ok(entries) => {
+            for entry in entries.flatten() {
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if !ft.is_dir() {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with('.') || name.starts_with('$') {
+                    continue;
+                }
+                dirs.push(DirEntryItem {
+                    name,
+                    path: entry.path().to_string_lossy().into_owned(),
+                });
+            }
+            dirs.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+            ListDirsResult {
+                ok: true,
+                path: normalized.to_string_lossy().into_owned(),
+                parent,
+                dirs,
+                error: None,
+            }
+        }
+        Err(err) => ListDirsResult {
+            ok: false,
+            path: normalized.to_string_lossy().into_owned(),
+            parent,
+            dirs: Vec::new(),
+            error: Some(format!("无法读取目录: {err}")),
+        },
+    }
+}
+
+fn create_subdir_in_parent(parent_path: &str, name: &str) -> CreateFolderResult {
+    let clean_name = name.trim();
+    if clean_name.is_empty()
+        || clean_name == "."
+        || clean_name == ".."
+        || clean_name
+            .chars()
+            .any(|c| matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+    {
+        return CreateFolderResult {
+            ok: false,
+            path: String::new(),
+            error: Some("文件夹名称无效".to_owned()),
+        };
+    }
+
+    let parent = Path::new(parent_path.trim());
+    if !parent.is_dir() {
+        return CreateFolderResult {
+            ok: false,
+            path: String::new(),
+            error: Some("父目录不存在".to_owned()),
+        };
+    }
+
+    let new_dir = parent.join(clean_name);
+    match fs::create_dir_all(&new_dir) {
+        Ok(()) => CreateFolderResult {
+            ok: true,
+            path: new_dir.to_string_lossy().into_owned(),
+            error: None,
+        },
+        Err(err) => CreateFolderResult {
+            ok: false,
+            path: String::new(),
+            error: Some(format!("创建文件夹失败: {err}")),
+        },
+    }
+}
+
 /// Native Win32 capture, window detection, annotation, clipboard deduplication, and history APIs.
 #[module]
 pub struct PixWitCore;
@@ -1173,7 +1485,9 @@ impl PixWitCore {
             }
         };
 
-        let preview_url = encode_preview_data_url(width, height, &bgra).unwrap_or_default();
+        let preview_url = encode_fast_jpeg_preview_data_url(width, height, &bgra, 90)
+            .or_else(|_| encode_preview_data_url(width, height, &bgra))
+            .unwrap_or_default();
         let windows = win32::list_visible_windows();
         if let Ok(mut frozen) = frozen_state().lock() {
             *frozen = Some(FrozenFrame {
@@ -1797,8 +2111,11 @@ impl PixWitCore {
     /// Opens a native Windows folder browser dialog and returns the selected path or empty string.
     pub fn pick_image_folder() -> String {
         let script = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description = '选择图片文件夹'; if ($d.ShowDialog() -eq 'OK') { Write-Output $d.SelectedPath }";
-        let Ok(out) = Command::new("powershell")
-            .args(["-NoProfile", "-STA", "-Command", script])
+        let mut cmd = Command::new("powershell");
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        let Ok(out) = cmd
+            .args(["-NoProfile", "-WindowStyle", "Hidden", "-STA", "-Command", script])
             .output()
         else {
             return String::new();
@@ -1920,11 +2237,118 @@ impl PixWitCore {
         serde_json::to_string(&res).unwrap_or_default()
     }
 
+    /// Returns quick-access folders (default history, desktop, pictures, downloads, documents, drives).
+    pub fn get_quick_folders() -> String {
+        serde_json::to_string(&collect_quick_folders()).unwrap_or_else(|_| "[]".to_owned())
+    }
+
+    /// Lists subdirectories inside `path` for the custom in-app folder picker.
+    pub fn list_directory_entries(path: String) -> String {
+        serde_json::to_string(&list_subdirs_for_path(&path)).unwrap_or_default()
+    }
+
+    /// Creates a new subfolder inside `parent_path`.
+    pub fn create_directory(parent_path: String, name: String) -> String {
+        serde_json::to_string(&create_subdir_in_parent(&parent_path, &name)).unwrap_or_default()
+    }
+
+    /// Reads current HKCU Windows image file associations for PixWit.
+    pub fn get_file_associations() -> String {
+        serde_json::to_string(&assoc::get_file_associations()).unwrap_or_default()
+    }
+
+    /// Registers or unregisters HKCU Windows image file associations for PixWit without UAC.
+    pub fn set_file_associations(exts_json: String) -> String {
+        let exts = serde_json::from_str::<Vec<String>>(&exts_json).unwrap_or_default();
+        serde_json::to_string(&assoc::set_file_associations(&exts)).unwrap_or_default()
+    }
+
+    /// Opens the Windows Default Apps settings page so the user can confirm system defaults.
+    pub fn open_default_apps_settings() -> bool {
+        assoc::open_default_apps_settings()
+    }
+
+    /// Returns command-line arguments passed at process launch (excluding argv[0]).
+    pub fn get_launch_args() -> String {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        serde_json::to_string(&args).unwrap_or_else(|_| "[]".to_owned())
+    }
+
+    /// Consumes a pending image path forwarded by a secondary single-instance launch.
+    pub fn take_pending_open_file() -> String {
+        assoc::take_pending_open_file()
+    }
+
+    /// Appends a diagnostic line to `%LOCALAPPDATA%/PixWit/viewer_launch.log`.
+    pub fn log_viewer_event(msg: String) -> bool {
+        let dir = gallery::app_data_dir();
+        if fs::create_dir_all(&dir).is_err() {
+            return false;
+        }
+        let log_path = dir.join("viewer_launch.log");
+        let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&log_path) else {
+            return false;
+        };
+        let ts = Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
+        writeln!(f, "[{ts}] {msg}").is_ok()
+    }
+
+    /// Loads an image file from disk into the active capture state for desktop pinning.
+    pub fn load_image_file_as_capture(path: String) -> String {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct LoadPinResult {
+            ok: bool,
+            width: i32,
+            height: i32,
+            preview_url: String,
+            error: Option<String>,
+        }
+        let trimmed = path.trim();
+        let (w, h, bgra) = match gallery::decode_to_bgra_bottom_up(Path::new(trimmed)) {
+            Ok(decoded) => decoded,
+            Err(err) => {
+                return serde_json::to_string(&LoadPinResult {
+                    ok: false,
+                    width: 0,
+                    height: 0,
+                    preview_url: String::new(),
+                    error: Some(err),
+                })
+                .unwrap_or_default();
+            }
+        };
+        let preview_url = encode_preview_data_url(w, h, &bgra).unwrap_or_default();
+        if let Ok(mut stack) = undo_stack().lock() {
+            stack.clear();
+        }
+        if let Ok(mut guard) = capture_state().lock() {
+            *guard = Some(LastCaptureState {
+                width: w,
+                height: h,
+                bgra_bottom_up: bgra,
+                clipboard_seq: 0,
+                modified: true,
+            });
+        }
+        serde_json::to_string(&LoadPinResult {
+            ok: true,
+            width: w,
+            height: h,
+            preview_url,
+            error: None,
+        })
+        .unwrap_or_default()
+    }
+
     /// Opens a native Windows file dialog to pick a video file.
     pub fn pick_video_file() -> String {
         let script = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Title = '选择视频文件'; $d.Filter = '视频文件 (*.mp4;*.mkv;*.mov;*.avi;*.webm)|*.mp4;*.mkv;*.mov;*.avi;*.webm|All Files (*.*)|*.*'; if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }";
-        let Ok(out) = Command::new("powershell")
-            .args(["-NoProfile", "-STA", "-Command", script])
+        let mut cmd = Command::new("powershell");
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        let Ok(out) = cmd
+            .args(["-NoProfile", "-WindowStyle", "Hidden", "-STA", "-Command", script])
             .output()
         else {
             return String::new();
@@ -1944,6 +2368,7 @@ impl PixWitCore {
             effective_history_dir: String,
             auto_copy_on_capture: bool,
             record_fps: i32,
+            show_floating_capsule: bool,
         }
         let s = load_app_settings_from_path(&settings_file_path());
         serde_json::to_string(&SettingsPayload {
@@ -1951,6 +2376,7 @@ impl PixWitCore {
             effective_history_dir: history_dir().to_string_lossy().into_owned(),
             auto_copy_on_capture: s.auto_copy_on_capture,
             record_fps: s.record_fps,
+            show_floating_capsule: s.show_floating_capsule,
         })
         .unwrap_or_default()
     }
@@ -1964,6 +2390,7 @@ impl PixWitCore {
             effective_history_dir: String,
             record_fps: i32,
             auto_copy_on_capture: bool,
+            show_floating_capsule: bool,
             message: String,
         }
         let parsed = match serde_json::from_str::<AppSettings>(&settings_json) {
@@ -1974,6 +2401,7 @@ impl PixWitCore {
                     effective_history_dir: history_dir().to_string_lossy().into_owned(),
                     record_fps: 30,
                     auto_copy_on_capture: true,
+                    show_floating_capsule: true,
                     message: format!("设置格式错误: {err}"),
                 })
                 .unwrap_or_default();
@@ -1987,6 +2415,7 @@ impl PixWitCore {
                     effective_history_dir: effective,
                     record_fps: parsed.record_fps.clamp(10, 60),
                     auto_copy_on_capture: parsed.auto_copy_on_capture,
+                    show_floating_capsule: parsed.show_floating_capsule,
                     message: "偏好设置已保存".to_owned(),
                 })
                 .unwrap_or_default()
@@ -1996,6 +2425,7 @@ impl PixWitCore {
                 effective_history_dir: history_dir().to_string_lossy().into_owned(),
                 record_fps: parsed.record_fps.clamp(10, 60),
                 auto_copy_on_capture: parsed.auto_copy_on_capture,
+                show_floating_capsule: parsed.show_floating_capsule,
                 message: err,
             })
             .unwrap_or_default(),
@@ -2145,20 +2575,71 @@ mod tests {
         let defaults = load_app_settings_from_path(&cfg);
         assert_eq!(defaults, AppSettings::default());
         assert!(defaults.auto_copy_on_capture);
+        assert!(defaults.show_floating_capsule);
         assert_eq!(defaults.record_fps, 30);
 
         let custom = AppSettings {
             history_dir: "  D:/CustomShots  ".to_owned(),
             auto_copy_on_capture: false,
             record_fps: 120,
+            show_floating_capsule: false,
         };
         save_app_settings_to_path(&cfg, &custom).expect("save settings ok");
 
         let reloaded = load_app_settings_from_path(&cfg);
         assert_eq!(reloaded.history_dir, "D:/CustomShots");
         assert!(!reloaded.auto_copy_on_capture);
+        assert!(!reloaded.show_floating_capsule);
         assert_eq!(reloaded.record_fps, 60);
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_fast_jpeg_freeze_preview_header() {
+        let w = 64;
+        let h = 48;
+        let bgra = vec![140u8; (w * h * 4) as usize];
+        let url = encode_fast_jpeg_preview_data_url(w, h, &bgra, 90).expect("jpeg encode ok");
+        assert!(url.starts_with("data:image/jpeg;base64,"));
+    }
+
+    #[test]
+    fn test_directory_browser_and_create_folder() {
+        let root = std::env::temp_dir().join("pixwit_dir_browser_test");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("Zebra")).expect("create Zebra");
+        fs::create_dir_all(root.join("alpha")).expect("create alpha");
+        fs::create_dir_all(root.join(".hidden")).expect("create .hidden");
+
+        let res = list_subdirs_exact(&root);
+        assert!(res.ok);
+        let names: Vec<&str> = res.dirs.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, vec!["alpha", "Zebra"]);
+        assert!(!res.parent.is_empty());
+
+        let created = create_subdir_in_parent(&root.to_string_lossy(), "Screenshots_2026");
+        assert!(created.ok);
+        assert!(Path::new(&created.path).is_dir());
+
+        let invalid = create_subdir_in_parent(&root.to_string_lossy(), "bad/name");
+        assert!(!invalid.ok);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_scaled_arrow_rasterization_aa() {
+        let w = 120;
+        let h = 80;
+        let original = vec![240u8; (w * h * 4) as usize];
+        let mut work = original.clone();
+        rasterize_annotation(&mut work, w, h, "arrow", 12, 40, 100, 40, "#EF4444", 6)
+            .expect("scaled arrow should rasterize cleanly");
+        assert_ne!(work, original);
+        // Check shaft midpoint (56, 40) is red (#EF4444 -> BGRA 68, 68, 239, 255)
+        let dib_y = (h - 1 - 40) as usize;
+        let idx = (dib_y * (w as usize) + 56) * 4;
+        assert_eq!(&work[idx..idx + 4], &[68, 68, 239, 255]);
     }
 }

@@ -169,7 +169,7 @@ fn is_supported_image(path: &Path) -> bool {
     };
     matches!(
         ext.to_ascii_lowercase().as_str(),
-        "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif"
+        "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif" | "ico"
     )
 }
 
@@ -185,6 +185,7 @@ fn mime_for_path(path: &Path) -> &'static str {
         "webp" => "image/webp",
         "bmp" => "image/bmp",
         "gif" => "image/gif",
+        "ico" => "image/x-icon",
         _ => "application/octet-stream",
     }
 }

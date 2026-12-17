@@ -2,17 +2,56 @@ import type { WindowOptions } from "nsh/desktop";
 
 export const CAPTURE_SHORTCUTS = ["alt+w"] as const;
 
-export const REGION_OVERLAY_WINDOW_OPTIONS: WindowOptions = {
-  id: "region-selector",
-  kind: "overlay",
-  frame: "none",
-  level: "screenSaver",
-  defaultMode: "fullScreen",
-  pointerEvents: "auto",
-  focusable: true,
-  activate: true,
-  closeOnEscape: true,
-};
+export function createRegionOverlayWindowOptions(
+  originX: number,
+  originY: number,
+  width: number,
+  height: number,
+): WindowOptions {
+  return {
+    id: "region-selector",
+    kind: "overlay",
+    frame: "none",
+    level: "screenSaver",
+    defaultMode: "fullScreen",
+    transparent: true,
+    backdrop: "none",
+    shadow: false,
+    resizable: false,
+    movable: false,
+    pointerEvents: "auto",
+    focusable: true,
+    activate: true,
+    closeOnEscape: true,
+    defaultPosition: {
+      x: Math.round(originX),
+      y: Math.round(originY),
+    },
+    defaultSize: {
+      width: Math.max(320, Math.round(width)),
+      height: Math.max(200, Math.round(height)),
+    },
+  };
+}
+
+export const REGION_OVERLAY_WINDOW_OPTIONS: WindowOptions = createRegionOverlayWindowOptions(0, 0, 1920, 1080);
+
+export function createMainCapsuleWindowOptions(pos: { x: number; y: number }): WindowOptions {
+  return {
+    id: "main",
+    title: "PixWit",
+    kind: "panel",
+    frame: "none",
+    level: "floating",
+    transparent: true,
+    backdrop: "none",
+    shadow: false,
+    resizable: false,
+    movable: true,
+    defaultSize: { width: 48, height: 92 },
+    defaultPosition: pos,
+  };
+}
 
 export function createStickyWindowOptions(
   x: number,
@@ -26,11 +65,14 @@ export function createStickyWindowOptions(
     frame: "none",
     level: "floating",
     transparent: true,
-    shadow: true,
+    backdrop: "none",
+    shadow: false,
     resizable: true,
     movable: true,
+    maximizable: false,
     focusable: true,
     activate: true,
+    closeOnEscape: true,
     defaultSize: {
       width: Math.max(80, Math.round(width)),
       height: Math.max(60, Math.round(height)),
@@ -99,7 +141,8 @@ export function createRecordingBarWindowOptions(): WindowOptions {
     frame: "none",
     level: "floating",
     transparent: true,
-    shadow: true,
+    backdrop: "none",
+    shadow: false,
     resizable: false,
     movable: true,
     focusable: true,
@@ -135,13 +178,37 @@ export function createSettingsWindowOptions(): WindowOptions {
     id: "settings-window",
     title: "PixWit · 偏好设置",
     kind: "normal",
-    frame: "default",
+    frame: "none",
     level: "normal",
-    resizable: false,
+    transparent: true,
+    backdrop: "none",
+    shadow: false,
+    resizable: true,
     movable: true,
     minimizable: false,
     maximizable: false,
     closable: true,
+    focusable: true,
+    activate: true,
+    closeOnEscape: true,
+    defaultSize: { width: 560, height: 640 },
+    minSize: { width: 520, height: 540 },
+    defaultPosition: "center",
+  };
+}
+
+export function createFolderPickerWindowOptions(): WindowOptions {
+  return {
+    id: "folder-picker",
+    title: "选择文件夹",
+    kind: "dialog",
+    frame: "none",
+    level: "floating",
+    transparent: true,
+    backdrop: "none",
+    shadow: false,
+    resizable: false,
+    movable: true,
     focusable: true,
     activate: true,
     closeOnEscape: true,
