@@ -5,14 +5,18 @@ use chrono::Local;
 use crc32fast::Hasher as Crc32;
 use flate2::{Compression, write::ZlibEncoder};
 use nsh_core::prelude::*;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
+
+mod gallery;
+mod media;
+mod ocr;
 
 /// Exports `PixWitCore` to `App.tsx` via `import { PixWitCore } from "pixwit-native"`.
 #[native_module("pixwit-native")]
@@ -122,13 +126,77 @@ struct SaveResult {
     message: String,
 }
 
-fn history_dir() -> PathBuf {
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AppSettings {
+    #[serde(default)]
+    pub history_dir: String,
+    #[serde(default = "default_auto_copy")]
+    pub auto_copy_on_capture: bool,
+    #[serde(default = "default_record_fps")]
+    pub record_fps: i32,
+}
+
+fn default_auto_copy() -> bool {
+    true
+}
+
+fn default_record_fps() -> i32 {
+    30
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            history_dir: String::new(),
+            auto_copy_on_capture: true,
+            record_fps: 30,
+        }
+    }
+}
+
+fn settings_file_path() -> PathBuf {
+    gallery::app_data_dir().join("settings.json")
+}
+
+fn default_history_dir() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
     base.join("PixWit")
         .join("ScreenshotHistory")
         .join("images")
+}
+
+pub fn load_app_settings_from_path(path: &Path) -> AppSettings {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return AppSettings::default();
+    };
+    let mut s = serde_json::from_str::<AppSettings>(&raw).unwrap_or_default();
+    s.history_dir = s.history_dir.trim().to_owned();
+    s.record_fps = s.record_fps.clamp(10, 60);
+    s
+}
+
+pub fn save_app_settings_to_path(path: &Path, settings: &AppSettings) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建设置目录失败: {e}"))?;
+    }
+    let normalized = AppSettings {
+        history_dir: settings.history_dir.trim().to_owned(),
+        auto_copy_on_capture: settings.auto_copy_on_capture,
+        record_fps: settings.record_fps.clamp(10, 60),
+    };
+    let json = serde_json::to_string_pretty(&normalized).map_err(|e| format!("序列化设置失败: {e}"))?;
+    fs::write(path, json).map_err(|e| format!("写入设置失败: {e}"))
+}
+
+fn history_dir() -> PathBuf {
+    let s = load_app_settings_from_path(&settings_file_path());
+    if !s.history_dir.is_empty() {
+        return PathBuf::from(s.history_dir);
+    }
+    default_history_dir()
 }
 
 fn saved_pictures_dir() -> PathBuf {
@@ -569,6 +637,12 @@ fn save_png_async_to_path(
         }
         let png_bytes = encode_bgra_bottom_up_to_png(width as u32, height as u32, &bgra_bottom_up)?;
         fs::write(&file_path, png_bytes).map_err(|e| format!("write png failed: {e}"))?;
+        let _ = gallery::upsert_single_image(
+            &gallery::default_history_db_path(),
+            &file_path,
+            width,
+            height,
+        );
         Ok(())
     })
 }
@@ -587,11 +661,16 @@ fn commit_capture_to_state(
     let _bg_handle = save_png_async_to_path(width, height, bgra.clone(), file_path);
 
     let preview_url = encode_preview_data_url(width, height, &bgra).unwrap_or_default();
+    let settings = load_app_settings_from_path(&settings_file_path());
 
     let t_clip = Instant::now();
-    let (clip_seq, clip_err) = match win32::write_dib_to_clipboard(width, height, &bgra) {
-        Ok(seq) => (seq, None),
-        Err(e) => (0, Some(e)),
+    let (clip_seq, clip_err, modified_flag) = if settings.auto_copy_on_capture {
+        match win32::write_dib_to_clipboard(width, height, &bgra) {
+            Ok(seq) => (seq, None, false),
+            Err(e) => (0, Some(e), false),
+        }
+    } else {
+        (0, None, true)
     };
     let clipboard_ms = t_clip.elapsed().as_secs_f64() * 1000.0;
 
@@ -604,7 +683,7 @@ fn commit_capture_to_state(
             height,
             bgra_bottom_up: bgra,
             clipboard_seq: clip_seq,
-            modified: false,
+            modified: modified_flag,
         });
     }
 
@@ -646,6 +725,7 @@ mod win32 {
     };
 
     const CF_DIB_FORMAT: u32 = 8;
+    const CF_UNICODETEXT_FORMAT: u32 = 13;
 
     fn capture_rect_bgra(origin_x: i32, origin_y: i32, width: i32, height: i32) -> Result<(i32, i32, i32, i32, Vec<u8>), String> {
         if width <= 0 || height <= 0 {
@@ -913,6 +993,34 @@ mod win32 {
         }
     }
 
+    pub fn write_text_to_clipboard(text: &str) -> Result<(), String> {
+        let utf16: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        let byte_len = utf16.len() * std::mem::size_of::<u16>();
+        unsafe {
+            let h_mem: HGLOBAL = GlobalAlloc(GMEM_MOVEABLE, byte_len);
+            if h_mem.is_null() {
+                return Err("GlobalAlloc failed".to_owned());
+            }
+            let ptr = GlobalLock(h_mem) as *mut u16;
+            if ptr.is_null() {
+                return Err("GlobalLock failed".to_owned());
+            }
+            std::ptr::copy_nonoverlapping(utf16.as_ptr(), ptr, utf16.len());
+            GlobalUnlock(h_mem);
+
+            if OpenClipboard(null_mut()) == 0 {
+                return Err("OpenClipboard failed".to_owned());
+            }
+            EmptyClipboard();
+            let set_res = SetClipboardData(CF_UNICODETEXT_FORMAT, h_mem);
+            CloseClipboard();
+            if set_res.is_null() {
+                return Err("SetClipboardData(CF_UNICODETEXT) failed".to_owned());
+            }
+            Ok(())
+        }
+    }
+
     pub fn clipboard_sequence() -> u32 {
         unsafe { GetClipboardSequenceNumber() }
     }
@@ -1012,6 +1120,10 @@ mod win32 {
     }
 
     pub fn write_dib_to_clipboard(_width: i32, _height: i32, _bgra_bottom_up: &[u8]) -> Result<u32, String> {
+        Err("Win32 clipboard is only supported on Windows".to_owned())
+    }
+
+    pub fn write_text_to_clipboard(_text: &str) -> Result<(), String> {
         Err("Win32 clipboard is only supported on Windows".to_owned())
     }
 
@@ -1534,6 +1646,361 @@ impl PixWitCore {
             .spawn()
             .is_ok()
     }
+
+    /// Syncs a folder into SQLite WAL index and returns paginated gallery metadata as JSON.
+    pub fn list_gallery_images(folder: String, query: String, limit: i32, offset: i32) -> String {
+        let target_dir = if folder.trim().is_empty() {
+            let d = history_dir();
+            let _ = fs::create_dir_all(&d);
+            d
+        } else {
+            PathBuf::from(folder.trim())
+        };
+        let db_path = gallery::default_history_db_path();
+        if let Err(err) = gallery::sync_folder(&db_path, &target_dir) {
+            return serde_json::to_string(&gallery::GalleryListResult {
+                ok: false,
+                total: 0,
+                folder: target_dir.to_string_lossy().into_owned(),
+                items: Vec::new(),
+                elapsed_ms: 0.0,
+                error: Some(err),
+            })
+            .unwrap_or_default();
+        }
+        match gallery::query_images(&db_path, Some(&target_dir), &query, limit, offset) {
+            Ok(res) => serde_json::to_string(&res).unwrap_or_default(),
+            Err(err) => serde_json::to_string(&gallery::GalleryListResult {
+                ok: false,
+                total: 0,
+                folder: target_dir.to_string_lossy().into_owned(),
+                items: Vec::new(),
+                elapsed_ms: 0.0,
+                error: Some(err),
+            })
+            .unwrap_or_default(),
+        }
+    }
+
+    /// Generates or loads a cached JPEG thumbnail `data:image/jpeg;base64,...` URL.
+    pub fn get_thumbnail(path: String, max_dim: i32) -> String {
+        let res = gallery::get_thumbnail_data_url(
+            std::path::Path::new(path.trim()),
+            &gallery::default_thumb_cache_dir(),
+            max_dim.max(64) as u32,
+        );
+        serde_json::to_string(&res).unwrap_or_default()
+    }
+
+    /// Checks memory LRU and enqueues missing thumbnails onto the background worker thread.
+    pub fn request_thumbnails(paths_json: String, max_dim: i32) -> String {
+        let paths = serde_json::from_str::<Vec<String>>(&paths_json).unwrap_or_default();
+        let res = gallery::request_thumbnails(
+            paths,
+            gallery::default_thumb_cache_dir(),
+            max_dim.max(64) as u32,
+        );
+        serde_json::to_string(&res).unwrap_or_default()
+    }
+
+    /// Drains ready background-generated thumbnails without blocking the UI thread.
+    pub fn poll_ready_thumbnails() -> String {
+        let res = gallery::poll_ready_thumbnails(16);
+        serde_json::to_string(&res).unwrap_or_default()
+    }
+
+    /// Loads an image for the high-speed viewer (zero-reencode + LRU cache).
+    pub fn load_viewer_image(path: String) -> String {
+        let res = gallery::load_viewer_image(std::path::Path::new(path.trim()));
+        serde_json::to_string(&res).unwrap_or_default()
+    }
+
+    /// Pre-warms the viewer LRU cache in background for adjacent images.
+    pub fn prefetch_viewer_images(paths_json: String) -> bool {
+        let Ok(paths) = serde_json::from_str::<Vec<String>>(&paths_json) else {
+            return false;
+        };
+        gallery::prefetch_viewer_images(paths);
+        true
+    }
+
+    /// Decodes an image file from disk and writes it to the Win32 clipboard.
+    pub fn copy_image_file(path: String) -> String {
+        let t0 = Instant::now();
+        let p = std::path::Path::new(path.trim());
+        let decoded = match gallery::decode_to_bgra_bottom_up(p) {
+            Ok(d) => d,
+            Err(err) => {
+                return serde_json::to_string(&CopyResult {
+                    ok: false,
+                    deduplicated: false,
+                    elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                    message: err,
+                })
+                .unwrap_or_default();
+            }
+        };
+        match win32::write_dib_to_clipboard(decoded.0, decoded.1, &decoded.2) {
+            Ok(_) => serde_json::to_string(&CopyResult {
+                ok: true,
+                deduplicated: false,
+                elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                message: "已复制到剪贴板".to_owned(),
+            })
+            .unwrap_or_default(),
+            Err(err) => serde_json::to_string(&CopyResult {
+                ok: false,
+                deduplicated: false,
+                elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                message: err,
+            })
+            .unwrap_or_default(),
+        }
+    }
+
+    /// Deletes an image file from disk and removes its SQLite gallery index row.
+    pub fn delete_image_file(path: String) -> String {
+        #[derive(Serialize)]
+        struct DeleteResult {
+            ok: bool,
+            message: String,
+        }
+        match gallery::delete_image_file(
+            &gallery::default_history_db_path(),
+            std::path::Path::new(path.trim()),
+        ) {
+            Ok(()) => serde_json::to_string(&DeleteResult {
+                ok: true,
+                message: "已删除图片".to_owned(),
+            })
+            .unwrap_or_default(),
+            Err(err) => serde_json::to_string(&DeleteResult {
+                ok: false,
+                message: err,
+            })
+            .unwrap_or_default(),
+        }
+    }
+
+    /// Reveals a specific image file selected in Windows Explorer.
+    pub fn reveal_image_file(path: String) -> bool {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        Command::new("explorer")
+            .arg(format!("/select,{trimmed}"))
+            .spawn()
+            .is_ok()
+    }
+
+    /// Opens a native Windows folder browser dialog and returns the selected path or empty string.
+    pub fn pick_image_folder() -> String {
+        let script = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description = '选择图片文件夹'; if ($d.ShowDialog() -eq 'OK') { Write-Output $d.SelectedPath }";
+        let Ok(out) = Command::new("powershell")
+            .args(["-NoProfile", "-STA", "-Command", script])
+            .output()
+        else {
+            return String::new();
+        };
+        if !out.status.success() {
+            return String::new();
+        }
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    /// Runs local offline PaddleOCR on the current captured region buffer.
+    pub fn ocr_current_capture() -> String {
+        let (w, h, bgra) = {
+            let Ok(guard) = capture_state().lock() else {
+                return serde_json::to_string(&ocr::OcrResult {
+                    ok: false,
+                    text: String::new(),
+                    blocks: Vec::new(),
+                    elapsed_ms: 0.0,
+                    error: Some("内部状态锁异常".to_owned()),
+                })
+                .unwrap_or_default();
+            };
+            let Some(state) = guard.as_ref() else {
+                return serde_json::to_string(&ocr::OcrResult {
+                    ok: false,
+                    text: String::new(),
+                    blocks: Vec::new(),
+                    elapsed_ms: 0.0,
+                    error: Some("尚无截图".to_owned()),
+                })
+                .unwrap_or_default();
+            };
+            (state.width, state.height, state.bgra_bottom_up.clone())
+        };
+        let res = ocr::ocr_bgra_bottom_up(w, h, &bgra);
+        serde_json::to_string(&res).unwrap_or_default()
+    }
+
+    /// Runs local offline OCR on an image file and persists the recognized text into SQLite.
+    pub fn ocr_image_file(path: String) -> String {
+        let res = ocr::ocr_image_file(
+            &gallery::default_history_db_path(),
+            std::path::Path::new(path.trim()),
+        );
+        serde_json::to_string(&res).unwrap_or_default()
+    }
+
+    /// Copies UTF-8 text into the Win32 clipboard (`CF_UNICODETEXT`).
+    pub fn copy_text(text: String) -> bool {
+        win32::write_text_to_clipboard(&text).is_ok()
+    }
+
+    /// Starts Win32 GDI -> FFmpeg rawvideo MP4 recording for `(x, y, width, height)` at `fps`.
+    pub fn start_recording(x: i32, y: i32, width: i32, height: i32, fps: i32) -> String {
+        let res = media::start_recording(x, y, width, height, fps);
+        serde_json::to_string(&res).unwrap_or_default()
+    }
+
+    /// Toggles pause/resume on the active screen recorder.
+    pub fn toggle_pause_recording() -> String {
+        let res = media::toggle_pause_recording();
+        serde_json::to_string(&res).unwrap_or_default()
+    }
+
+    /// Stops recording and finalizes the output MP4 file.
+    pub fn stop_recording() -> String {
+        let res = media::stop_recording();
+        serde_json::to_string(&res).unwrap_or_default()
+    }
+
+    /// Queries the live recording state and elapsed seconds.
+    pub fn get_recording_status() -> String {
+        let res = media::get_recording_status();
+        serde_json::to_string(&res).unwrap_or_default()
+    }
+
+    /// Probes video duration and dimensions using `ffprobe.exe`.
+    pub fn probe_video(path: String) -> String {
+        let res = media::probe_video(std::path::Path::new(path.trim()));
+        serde_json::to_string(&res).unwrap_or_default()
+    }
+
+    /// Trims head/tail or removes a middle segment from a video file using `ffmpeg.exe`.
+    pub fn trim_video(
+        input_path: String,
+        start_sec: f64,
+        end_sec: f64,
+        cut_middle: bool,
+        cut_start: f64,
+        cut_end: f64,
+    ) -> String {
+        let res = media::trim_video(
+            std::path::Path::new(input_path.trim()),
+            start_sec,
+            end_sec,
+            cut_middle,
+            cut_start,
+            cut_end,
+        );
+        serde_json::to_string(&res).unwrap_or_default()
+    }
+
+    /// Exports a video clip to a two-stage palette GIF (`palettegen` + `paletteuse`).
+    pub fn export_video_to_gif(
+        input_path: String,
+        start_sec: f64,
+        end_sec: f64,
+        fps: i32,
+        max_width: i32,
+    ) -> String {
+        let res = media::export_video_to_gif(
+            std::path::Path::new(input_path.trim()),
+            start_sec,
+            end_sec,
+            fps.max(5) as u32,
+            max_width.max(240) as u32,
+        );
+        serde_json::to_string(&res).unwrap_or_default()
+    }
+
+    /// Opens a native Windows file dialog to pick a video file.
+    pub fn pick_video_file() -> String {
+        let script = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Title = '选择视频文件'; $d.Filter = '视频文件 (*.mp4;*.mkv;*.mov;*.avi;*.webm)|*.mp4;*.mkv;*.mov;*.avi;*.webm|All Files (*.*)|*.*'; if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }";
+        let Ok(out) = Command::new("powershell")
+            .args(["-NoProfile", "-STA", "-Command", script])
+            .output()
+        else {
+            return String::new();
+        };
+        if !out.status.success() {
+            return String::new();
+        }
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    /// Reads persistent user preferences from `%LOCALAPPDATA%/PixWit/settings.json`.
+    pub fn get_settings() -> String {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct SettingsPayload {
+            history_dir: String,
+            effective_history_dir: String,
+            auto_copy_on_capture: bool,
+            record_fps: i32,
+        }
+        let s = load_app_settings_from_path(&settings_file_path());
+        serde_json::to_string(&SettingsPayload {
+            history_dir: s.history_dir,
+            effective_history_dir: history_dir().to_string_lossy().into_owned(),
+            auto_copy_on_capture: s.auto_copy_on_capture,
+            record_fps: s.record_fps,
+        })
+        .unwrap_or_default()
+    }
+
+    /// Validates and persists user preferences into `%LOCALAPPDATA%/PixWit/settings.json`.
+    pub fn save_settings(settings_json: String) -> String {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct SaveSettingsResult {
+            ok: bool,
+            effective_history_dir: String,
+            record_fps: i32,
+            auto_copy_on_capture: bool,
+            message: String,
+        }
+        let parsed = match serde_json::from_str::<AppSettings>(&settings_json) {
+            Ok(p) => p,
+            Err(err) => {
+                return serde_json::to_string(&SaveSettingsResult {
+                    ok: false,
+                    effective_history_dir: history_dir().to_string_lossy().into_owned(),
+                    record_fps: 30,
+                    auto_copy_on_capture: true,
+                    message: format!("设置格式错误: {err}"),
+                })
+                .unwrap_or_default();
+            }
+        };
+        match save_app_settings_to_path(&settings_file_path(), &parsed) {
+            Ok(()) => {
+                let effective = history_dir().to_string_lossy().into_owned();
+                serde_json::to_string(&SaveSettingsResult {
+                    ok: true,
+                    effective_history_dir: effective,
+                    record_fps: parsed.record_fps.clamp(10, 60),
+                    auto_copy_on_capture: parsed.auto_copy_on_capture,
+                    message: "偏好设置已保存".to_owned(),
+                })
+                .unwrap_or_default()
+            }
+            Err(err) => serde_json::to_string(&SaveSettingsResult {
+                ok: false,
+                effective_history_dir: history_dir().to_string_lossy().into_owned(),
+                record_fps: parsed.record_fps.clamp(10, 60),
+                auto_copy_on_capture: parsed.auto_copy_on_capture,
+                message: err,
+            })
+            .unwrap_or_default(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1667,5 +2134,31 @@ mod tests {
         assert_eq!(base64_encode(b"fo"), "Zm8=");
         assert_eq!(base64_encode(b"foo"), "Zm9v");
         assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn test_settings_roundtrip_and_defaults() {
+        let base = std::env::temp_dir().join("pixwit_settings_test");
+        let _ = fs::remove_dir_all(&base);
+        let cfg = base.join("settings.json");
+
+        let defaults = load_app_settings_from_path(&cfg);
+        assert_eq!(defaults, AppSettings::default());
+        assert!(defaults.auto_copy_on_capture);
+        assert_eq!(defaults.record_fps, 30);
+
+        let custom = AppSettings {
+            history_dir: "  D:/CustomShots  ".to_owned(),
+            auto_copy_on_capture: false,
+            record_fps: 120,
+        };
+        save_app_settings_to_path(&cfg, &custom).expect("save settings ok");
+
+        let reloaded = load_app_settings_from_path(&cfg);
+        assert_eq!(reloaded.history_dir, "D:/CustomShots");
+        assert!(!reloaded.auto_copy_on_capture);
+        assert_eq!(reloaded.record_fps, 60);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

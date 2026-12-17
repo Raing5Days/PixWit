@@ -36,7 +36,18 @@ import {
   type DragMode,
   type Rect,
 } from "./selectionGeometry";
-import { CAPTURE_SHORTCUTS, createStickyWindowOptions, REGION_OVERLAY_WINDOW_OPTIONS } from "./windowOptions";
+import {
+  CAPTURE_SHORTCUTS,
+  createMediaStudioWindowOptions,
+  createRecordingBarWindowOptions,
+  createSettingsWindowOptions,
+  createStickyWindowOptions,
+  createViewerWindowOptions,
+  REGION_OVERLAY_WINDOW_OPTIONS,
+} from "./windowOptions";
+import { loadMediaFile, MediaStudioWindow } from "./MediaStudioWindow";
+import { getConfiguredRecordFps, loadPreferences, SettingsWindow } from "./SettingsWindow";
+import { refreshGallery, ViewerWindow } from "./ViewerWindow";
 
 type ToolId = "none" | "rect" | "circle" | "arrow" | "line" | "mosaic" | "text";
 type OverlayStage = "idle" | "dragging" | "selected";
@@ -80,6 +91,22 @@ interface AnnotationResult {
 
 interface SaveResult {
   ok: boolean;
+  filePath: string;
+  message: string;
+}
+
+interface OcrResult {
+  ok: boolean;
+  text: string;
+  elapsedMs: number;
+  error?: string | null;
+}
+
+interface RecordStatusResult {
+  ok: boolean;
+  recording: boolean;
+  paused: boolean;
+  elapsedSec: number;
   filePath: string;
   message: string;
 }
@@ -192,6 +219,15 @@ const stickyZoom = signal<number>(1.0);
 const stickyOpacity = signal<number>(1.0);
 const stickyHover = signal<boolean>(false);
 
+const overlayOcrText = signal<string | null>(null);
+const overlayOcrMs = signal<number>(0);
+const recState = signal<{ recording: boolean; paused: boolean; elapsedSec: number }>({
+  recording: false,
+  paused: false,
+  elapsedSec: 0,
+});
+
+let recPollTimer: number | undefined;
 let suppressCancelRestore = false;
 
 function getCapsuleDefaultPosition(): { x: number; y: number } {
@@ -283,6 +319,7 @@ function executeFreezeAndOpenOverlay(preselectFullScreen = false) {
   activeTool.set("none");
   regionCommitted.set(false);
   annotatedUrl.set("");
+  overlayOcrText.set(null);
   undoDepth.set(0);
   dragMode.set("none");
   isAnnotDragging.set(false);
@@ -486,6 +523,123 @@ function handleOpenHistory() {
   PixWitCore.openHistoryFolder();
 }
 
+function openMediaStudio(path?: string) {
+  if (!isAvailable) return;
+  const win = openWindowSafely(MediaStudioWindow, createMediaStudioWindowOptions(), "视频剪辑窗打开失败");
+  if (win) {
+    win.focus();
+    if (path) {
+      setTimeout(() => loadMediaFile(path), 16);
+    }
+  }
+}
+
+function startRecordingTimer() {
+  if (recPollTimer !== undefined) {
+    clearInterval(recPollTimer);
+  }
+  recPollTimer = setInterval(() => {
+    const st = parseJson<RecordStatusResult>(PixWitCore.getRecordingStatus(), {
+      ok: false,
+      recording: false,
+      paused: false,
+      elapsedSec: 0,
+      filePath: "",
+      message: "",
+    });
+    recState.set({ recording: st.recording, paused: st.paused, elapsedSec: st.elapsedSec });
+    if (!st.recording && recPollTimer !== undefined) {
+      clearInterval(recPollTimer);
+      recPollTimer = undefined;
+    }
+  }, 500);
+}
+
+function startScreenRecording(x: number, y: number, w: number, h: number) {
+  const res = parseJson<RecordStatusResult>(PixWitCore.startRecording(x, y, w, h, getConfiguredRecordFps()), {
+    ok: false,
+    recording: false,
+    paused: false,
+    elapsedSec: 0,
+    filePath: "",
+    message: "启动录屏失败",
+  });
+  if (!res.ok) {
+    statusHint.set(res.message);
+    showCapsule();
+    return;
+  }
+  recState.set({ recording: true, paused: false, elapsedSec: 0 });
+  startRecordingTimer();
+  if (isAvailable) {
+    openWindowSafely(RecordingBarView, createRecordingBarWindowOptions(), "录屏状态条打开失败");
+  }
+}
+
+function startFullscreenRecording() {
+  const list = isAvailable ? displays() : [];
+  const primary = list.find((d) => d.primary) ?? list[0];
+  const scale = primary?.scaleFactor ?? 1;
+  const ox = Math.round((primary?.bounds.origin.x ?? 0) * scale);
+  const oy = Math.round((primary?.bounds.origin.y ?? 0) * scale);
+  const w = Math.round((primary?.bounds.size.width ?? 1920) * scale);
+  const h = Math.round((primary?.bounds.size.height ?? 1080) * scale);
+  hideCapsule();
+  setTimeout(() => startScreenRecording(ox, oy, w, h), 80);
+}
+
+function handleOverlayRecord() {
+  const r = selRect();
+  const ob = overlayBounds();
+  const sx = ob.width > 0 ? frozenWidth() / ob.width : 1;
+  const sy = ob.height > 0 ? frozenHeight() / ob.height : 1;
+  const rx = frozenOriginX() + Math.round(r.x * sx);
+  const ry = frozenOriginY() + Math.round(r.y * sy);
+  const rw = Math.max(32, Math.round(r.w * sx));
+  const rh = Math.max(32, Math.round(r.h * sy));
+  closeOverlaySilently(false);
+  setTimeout(() => startScreenRecording(rx, ry, rw, rh), 80);
+}
+
+function handleOverlayOcr() {
+  if (!ensureRegionCommitted()) {
+    return;
+  }
+  statusHint.set("正在离线识别文字...");
+  setTimeout(() => {
+    const res = parseJson<OcrResult>(PixWitCore.ocrCurrentCapture(), {
+      ok: false,
+      text: "",
+      elapsedMs: 0,
+      error: "OCR 失败",
+    });
+    if (res.ok) {
+      overlayOcrMs.set(res.elapsedMs);
+      overlayOcrText.set(res.text || "(未检测到文字)");
+      statusHint.set(`OCR 完成 (${Math.round(res.elapsedMs)}ms)`);
+    } else {
+      overlayOcrText.set(res.error ?? "OCR 失败");
+      statusHint.set(res.error ?? "OCR 失败");
+    }
+  }, 16);
+}
+
+function openGalleryViewer() {
+  if (!isAvailable) return;
+  const win = openWindowSafely(ViewerWindow, createViewerWindowOptions(), "图片查看器打开失败");
+  if (win) {
+    win.focus();
+    setTimeout(() => refreshGallery(), 16);
+  }
+}
+
+function openSettingsWindow() {
+  if (!isAvailable) return;
+  loadPreferences();
+  const win = openWindowSafely(SettingsWindow, createSettingsWindowOptions(), "设置窗口打开失败");
+  win?.focus();
+}
+
 let desktopInitialized = false;
 function initDesktopIntegrations() {
   if (!isAvailable || desktopInitialized) {
@@ -493,12 +647,17 @@ function initDesktopIntegrations() {
   }
   desktopInitialized = true;
   Application.setQuitMode("explicit");
+  loadPreferences();
 
   Tray.set({
     tooltip: "PixWit · Alt+W 截图",
     menu: [
       { label: "区域截图 (Alt+W)", onSelect: () => startCaptureFlow(false) },
       { label: "全屏截图", onSelect: () => startCaptureFlow(true) },
+      { label: "开始全屏录屏", onSelect: startFullscreenRecording },
+      { label: "视频剪辑 / GIF 导出", onSelect: () => openMediaStudio() },
+      { label: "历史画廊 / 图片查看器", onSelect: openGalleryViewer },
+      { label: "偏好设置", onSelect: openSettingsWindow },
       { label: "显示悬浮胶囊", onSelect: showCapsule },
       { label: "打开历史目录", onSelect: handleOpenHistory },
       { type: "separator" },
@@ -779,7 +938,7 @@ function RegionSelectorOverlay() {
       r(),
       ob().width,
       ob().height,
-      396,
+      476,
       38,
       subBarW(),
       34,
@@ -1155,8 +1314,48 @@ function RegionSelectorOverlay() {
 
             <View style={{ width: 1, height: 18, backgroundColor: "rgba(255, 255, 255, 0.12)" }} />
 
-            {/* 贴图 / 保存 / 取消 / 复制 */}
+            {/* 贴图 / OCR / 录屏 / 保存 / 取消 / 复制 */}
             <View style={{ flexDirection: "row", alignItems: "center", gap: 2 }}>
+              <Button
+                onPress={handleOverlayOcr}
+                tooltip="离线 OCR 识别文字"
+                accessibilityLabel="OCR识字"
+                hoverStyle={{ backgroundColor: T.ghostHover }}
+                activeStyle={{ transform: [{ scale: 0.94 }] }}
+                style={{
+                  height: 28,
+                  paddingLeft: 6,
+                  paddingRight: 6,
+                  borderRadius: 6,
+                  backgroundColor: "transparent",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  ...BTN_TRANSITION,
+                }}
+              >
+                <Text style={{ color: T.violetTint, fontSize: 11, fontWeight: "700" }}>OCR</Text>
+              </Button>
+
+              <Button
+                onPress={handleOverlayRecord}
+                tooltip="录制当前选区为 MP4"
+                accessibilityLabel="录制选区"
+                hoverStyle={{ backgroundColor: T.dangerHoverBg }}
+                activeStyle={{ transform: [{ scale: 0.94 }] }}
+                style={{
+                  height: 28,
+                  paddingLeft: 6,
+                  paddingRight: 6,
+                  borderRadius: 6,
+                  backgroundColor: "transparent",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  ...BTN_TRANSITION,
+                }}
+              >
+                <Text style={{ color: "#FB7185", fontSize: 11, fontWeight: "600" }}>录屏</Text>
+              </Button>
+
               <Button
                 onPress={handleOverlayPin}
                 tooltip="贴图到桌面"
@@ -1237,6 +1436,61 @@ function RegionSelectorOverlay() {
               </Button>
             </View>
           </View>
+
+          {/* 离线 OCR 浮层卡片 */}
+          {overlayOcrText() !== null ? (
+            <View
+              style={{
+                position: "absolute",
+                left: Math.max(16, Math.min(ob().width - 356, r().x)),
+                top: Math.max(16, Math.min(ob().height - 220, r().y + 8)),
+                width: 340,
+                maxHeight: 280,
+                backgroundColor: T.glassToolbar,
+                borderRadius: 10,
+                borderWidth: 1,
+                borderColor: T.borderActiveViolet,
+                padding: 12,
+                gap: 8,
+                boxShadow: [{ x: 0, y: 8, blur: 24, color: "rgba(0, 0, 0, 0.55)" }],
+              }}
+            >
+              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+                <Text style={{ color: T.violetTint, fontSize: 12, fontWeight: "600" }}>
+                  {`离线 OCR · ${Math.round(overlayOcrMs())}ms`}
+                </Text>
+                <View style={{ flexDirection: "row", gap: 6 }}>
+                  <Button
+                    onPress={() => {
+                      const txt = overlayOcrText() ?? "";
+                      PixWitCore.copyText(txt);
+                      statusHint.set("已复制 OCR 文本");
+                      closeOverlaySilently(true);
+                    }}
+                    hoverStyle={{ backgroundColor: T.accentHover }}
+                    style={{
+                      height: 24,
+                      paddingLeft: 9,
+                      paddingRight: 9,
+                      borderRadius: 5,
+                      backgroundColor: T.accentSolid,
+                      justifyContent: "center",
+                    }}
+                  >
+                    <Text style={{ color: "#FFFFFF", fontSize: 11, fontWeight: "600" }}>复制并完成</Text>
+                  </Button>
+                  <Button
+                    onPress={() => overlayOcrText.set(null)}
+                    hoverStyle={{ backgroundColor: T.ghostHover }}
+                    style={{ width: 24, height: 24, borderRadius: 5, alignItems: "center", justifyContent: "center" }}
+                  >
+                    <Image src={closeIcon} style={{ width: 10, height: 10, tintColor: T.textSecondary }} />
+                  </Button>
+                </View>
+              </View>
+              <Text style={{ color: T.textPrimary, fontSize: 12 }}>{overlayOcrText()}</Text>
+            </View>
+          ) : null}
 
           {/* 渐进式样式二级浮条（选中标注工具后出现） */}
           {activeTool() !== "none" ? (
@@ -1476,6 +1730,116 @@ function StickyNoteView() {
           </View>
         </View>
       ) : null}
+    </View>
+  );
+}
+
+// 4. 紧凑录屏控制悬浮胶囊（时间 + 暂停 + 停止剪辑）
+function RecordingBarView() {
+  const formatClock = (sec: number) => {
+    const m = Math.floor(sec / 60);
+    const s = sec % 60;
+    return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+  };
+
+  return (
+    <View
+      desktop={{ windowDrag: true }}
+      style={{
+        flex: 1,
+        backgroundColor: T.glassToolbar,
+        borderRadius: 999,
+        borderWidth: 1,
+        borderColor: T.borderActiveViolet,
+        paddingLeft: 12,
+        paddingRight: 10,
+        flexDirection: "row",
+        alignItems: "center",
+        justifyContent: "space-between",
+        gap: 8,
+      }}
+    >
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+        <View
+          style={{
+            width: 8,
+            height: 8,
+            borderRadius: 999,
+            backgroundColor: recState().paused ? "#F59E0B" : "#F43F5E",
+          }}
+        />
+        <Text style={{ color: T.textPrimary, fontSize: 12, fontWeight: "600", fontVariant: ["tabular-nums"] }}>
+          {formatClock(recState().elapsedSec)}
+        </Text>
+      </View>
+
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+        <Button
+          onPress={() => {
+            const res = parseJson<RecordStatusResult>(PixWitCore.togglePauseRecording(), {
+              ok: false,
+              recording: false,
+              paused: false,
+              elapsedSec: 0,
+              filePath: "",
+              message: "",
+            });
+            if (res.ok) {
+              recState.set({ recording: res.recording, paused: res.paused, elapsedSec: res.elapsedSec });
+            }
+          }}
+          hoverStyle={{ backgroundColor: T.ghostHover }}
+          style={{
+            height: 26,
+            paddingLeft: 8,
+            paddingRight: 8,
+            borderRadius: 6,
+            backgroundColor: "rgba(255,255,255,0.08)",
+            justifyContent: "center",
+          }}
+        >
+          <Text style={{ color: T.textPrimary, fontSize: 11 }}>{recState().paused ? "继续" : "暂停"}</Text>
+        </Button>
+
+        <Button
+          onPress={() => {
+            if (recPollTimer !== undefined) {
+              clearInterval(recPollTimer);
+              recPollTimer = undefined;
+            }
+            const res = parseJson<RecordStatusResult>(PixWitCore.stopRecording(), {
+              ok: false,
+              recording: false,
+              paused: false,
+              elapsedSec: 0,
+              filePath: "",
+              message: "停止失败",
+            });
+            recState.set({ recording: false, paused: false, elapsedSec: 0 });
+            if (isAvailable) {
+              Window.get("recording-bar")?.close();
+            }
+            showCapsule();
+            if (res.ok && res.filePath) {
+              statusHint.set("录屏已保存");
+              openMediaStudio(res.filePath);
+            } else {
+              statusHint.set(res.message);
+            }
+          }}
+          hoverStyle={{ backgroundColor: "#E11D48" }}
+          style={{
+            height: 26,
+            paddingLeft: 10,
+            paddingRight: 10,
+            borderRadius: 6,
+            backgroundColor: "#F43F5E",
+            justifyContent: "center",
+          }}
+        >
+          <Text style={{ color: "#FFFFFF", fontSize: 11, fontWeight: "600" }}>停止</Text>
+        </Button>
+      </View>
     </View>
   );
 }

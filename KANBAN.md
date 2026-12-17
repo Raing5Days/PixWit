@@ -5,29 +5,19 @@
 
 ---
 
-## Next Up（马上要做）
+## In Progress（正在做）
 
-- [ ] **归档或移除旧版 Qt6/C++ 代码**
-  - 确认 `v2.0.0-nsh.1` 独立便携包在桌面端稳定运行后，清理或归档根目录旧版 `src/` 与 `CMakeLists.txt` 构建残留。
-- [ ] **启动 Phase 3：本地 OCR 文字识别（对标闭源版）**
-  - 接入 `ort`（`onnxruntime`）并复用/适配检测与识别模型，实现选区一键 OCR 识字与自动复制。
-- [ ] **二选一跟进：二维码 / 条形码扫描**
-  - 接入 `rxing` 或 `zbar`，在就地工具条增加一键解码按钮。
+- [ ] **桌面实测验收 (`nsh run`)**
+  - 在 `v2.1.0-nsh.1` 发版后启动 `nsh run`，人工实测超高速图片查看器、离线 OCR、全屏/区域录屏、视频裁剪/GIF 导出及偏好设置窗口。
 
 ---
 
-## Backlog（对齐本地闭源版 Target 能力）
+## Backlog（扩展能力）
 
-- [ ] **全屏与区域录屏**
-  - 基于 Windows Graphics Capture (WGC) / DXGI + `ffmpeg` 实现低开销区域/全屏录制、暂停恢复、系统音频/麦克风采集与鼠标高亮。
-- [ ] **简易视频剪辑与 GIF 导出**
-  - 视频时间轴缩略图 + 音频波形展示、头尾裁剪、中间段删除拼接、`palettegen`/`paletteuse` 高质量 GIF 转换。
-- [ ] **历史截图画廊（SQLite）**
-  - 为 `%LOCALAPPDATA%\PixWit\ScreenshotHistory` 建立 SQLite 索引，提供缩略图瀑布流浏览、关键词/时间筛选、二次标注与快捷复制。
-- [ ] **偏好设置面板**
-  - 开机自启动（`Application.setLaunchAtLogin`）、历史保存路径与自动复制策略配置。
+- [ ] **WGC 硬件帧捕获 & 系统音频混音录屏**
+  - 在当前 GDI→`ffmpeg` rawvideo 管道基础上扩展 Windows Graphics Capture + WASAPI 系统/麦克风双轨混音。
 - [ ] **冷启动与内存占用基准对比**
-  - 对比 `v2.0.0-nsh.1` 独立包与旧版 `v1.22.3-perf.1` 的包体积、启动耗时及抓图峰值内存。
+  - 对比 `v2.1.0-nsh.1` 独立包与旧版 `v1.22.3-perf.1` 的包体积、启动耗时及抓图/看图/OCR 峰值内存。
 
 ---
 
@@ -35,5 +25,9 @@
 
 - [x] **Fork 与 Qt6/C++ 性能优化发版 (`v1.22.3-perf.1`)**：建立 `Raing5Days/PixWit` (`perf/optimization`) 并完成首批性能优化。
 - [x] **紫色视觉品牌与 SVG 资产迁移**：生成紫色取景框图标并完成 13 枚工具栏 SVG 归一化。
-- [x] **NSH Mixed 核心闭环与 Snipaste 一体化重构**：完成 Win32 GDI/DWM 抓图、剪贴板去重、悬停窗口吸附、8 手柄精调、`Alt+W` 唯一热键、`<Canvas>` 实时标注预览与 1:1 原地贴图，通过 `nsh check` 与 `nsh test` (16/16)。
-- [x] **NSH v2.0.0-nsh.1 便携版打包与发版**：完成 `nsh package --target windows` 构建（便携包 `23.1 MB`）并发布 Release `v2.0.0-nsh.1`。
+- [x] **NSH Mixed 核心闭环与 Snipaste 一体化重构 (`v2.0.0-nsh.1`)**：完成 Win32 GDI/DWM 抓图、剪贴板去重、悬停窗口吸附、8 手柄精调、`Alt+W` 唯一热键、`<Canvas>` 实时标注预览与 1:1 原地贴图并发布 GitHub Release。
+- [x] **清理旧版 Qt6/C++ 源码**：移除根目录 `src/`、`CMakeLists.txt`、`CMakeLists.txt.user`、`resources.qrc`。
+- [x] **超高效图片查看器 + SQLite 历史画廊**：实现 SQLite WAL 索引、零重编码原图 LRU + 后台邻图预取、mpsc 后台缩略图队列及响应式 `<List>` 虚拟化网格/60fps 看图器。
+- [x] **本地离线 OCR 文字识别**：集成 `ort`（动态加载 `onnxruntime.dll` 1.23 + PP-OCR 模型），打通选区遮罩就地 OCR 与看图器 OCR 写库检索。
+- [x] **屏幕录制 + 视频剪辑与高清 GIF 导出**：实现 GDI `rawvideo` 管道无窗录屏（悬浮时间/暂停/停止条）及 `ffprobe` + 头尾裁剪/中间删段/`palettegen`+`paletteuse` 高清 GIF 导出。
+- [x] **偏好设置面板 + `v2.1.0-nsh.1` 发版**：实现开机自启动、自动复制开关、默认录屏帧率与自定义历史目录持久化，完成便携包打包、分支推送与 GitHub Release 发布。

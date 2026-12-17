@@ -12,9 +12,14 @@ import {
 import {
   CAPTURE_SHORTCUTS,
   createEditWindowOptions,
+  createMediaStudioWindowOptions,
+  createRecordingBarWindowOptions,
+  createSettingsWindowOptions,
   createStickyWindowOptions,
+  createViewerWindowOptions,
   REGION_OVERLAY_WINDOW_OPTIONS,
 } from "./windowOptions";
+import { computeGridColumns, groupItemsIntoRows, type GalleryItem } from "./ViewerWindow";
 
 test("renders obsidian-glass floating capsule with accessible icon buttons", async () => {
   const app = await open("./App.tsx");
@@ -49,6 +54,27 @@ test("region overlay, sticky note, and edit window options allow input, focus, a
   expect(editSmall.focusable).toBe(true);
   expect(editSmall.activate).toBe(true);
   expect(editSmall.defaultSize?.width).toBeGreaterThanOrEqual(440);
+
+  const viewer = createViewerWindowOptions();
+  expect(viewer.id).toBe("gallery-viewer");
+  expect(viewer.kind).toBe("normal");
+  expect(viewer.defaultSize).toEqual({ width: 1080, height: 720 });
+  expect(viewer.closeOnEscape).toBe(true);
+
+  const recBar = createRecordingBarWindowOptions();
+  expect(recBar.id).toBe("recording-bar");
+  expect(recBar.level).toBe("floating");
+  expect(recBar.defaultSize).toEqual({ width: 280, height: 42 });
+
+  const studio = createMediaStudioWindowOptions();
+  expect(studio.id).toBe("media-studio");
+  expect(studio.kind).toBe("normal");
+  expect(studio.closeOnEscape).toBe(true);
+
+  const settings = createSettingsWindowOptions();
+  expect(settings.id).toBe("settings-window");
+  expect(settings.defaultSize).toEqual({ width: 560, height: 420 });
+  expect(settings.closeOnEscape).toBe(true);
 });
 
 test("nsh.json grants overlay, screenSaver, and desktop capabilities", () => {
@@ -143,6 +169,32 @@ test("findWindowRectAtPoint maps DWM physical coords to overlay coords and skips
 
   const miss = findWindowRectAtPoint(windows, 10, 10, 0, 0, 1280, 720, 2560, 1440);
   expect(miss).toBeNull();
+});
+
+test("groupItemsIntoRows chunks gallery items into 4-column rows with stable indices", () => {
+  const mk = (i: number): GalleryItem => ({
+    path: `C:/shots/img_${i}.png`,
+    folder: "C:/shots",
+    filename: `img_${i}.png`,
+    width: 1920,
+    height: 1080,
+    fileSize: 102400,
+    modifiedTs: 1700000000 + i,
+    ocrText: "",
+  });
+  const rows = groupItemsIntoRows([0, 1, 2, 3, 4].map(mk), 4);
+  expect(rows.length).toBe(2);
+  expect(rows[0].cells.length).toBe(4);
+  expect(rows[1].cells.length).toBe(1);
+  expect(rows[1].cells[0].index).toBe(4);
+});
+
+test("computeGridColumns adapts responsively across viewport widths", () => {
+  expect(computeGridColumns(0)).toBe(4);
+  expect(computeGridColumns(600)).toBe(2);
+  expect(computeGridColumns(760)).toBe(3);
+  expect(computeGridColumns(1080)).toBe(4);
+  expect(computeGridColumns(1500)).toBe(6);
 });
 
 test("computeArrowWings returns null for tiny drags and symmetric wings for directional arrows", () => {
