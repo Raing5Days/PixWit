@@ -1,12 +1,12 @@
 import { signal, type ImageAsset } from "nsh";
 import { PixWitCore } from "pixwit-native";
 
-import iconAmber from "./assets/themes/icon-amber.svg";
-import iconCobalt from "./assets/themes/icon-cobalt.svg";
-import iconEmerald from "./assets/themes/icon-emerald.svg";
-import iconRose from "./assets/themes/icon-rose.svg";
-import iconSlate from "./assets/themes/icon-slate.svg";
-import iconViolet from "./assets/themes/icon-violet.svg";
+import iconAmber from "./assets/themes/icon-amber.png";
+import iconCobalt from "./assets/themes/icon-cobalt.png";
+import iconEmerald from "./assets/themes/icon-emerald.png";
+import iconRose from "./assets/themes/icon-rose.png";
+import iconSlate from "./assets/themes/icon-slate.png";
+import iconViolet from "./assets/themes/icon-violet.png";
 
 export type ThemeId = "violet" | "cobalt" | "emerald" | "amber" | "rose" | "slate";
 

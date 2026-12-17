@@ -39,6 +39,7 @@ interface ExtAssocEntry {
   registered: boolean;
   activeProgId: string;
   isSystemDefault: boolean;
+  pointsToOtherPixwit?: boolean;
 }
 
 interface FileAssocStatus {
@@ -815,30 +816,59 @@ export function SettingsWindow() {
             </View>
 
             {(() => {
-              const overridden = assocEntries().filter((e) => e.activeProgId && !e.isSystemDefault);
-              if (overridden.length === 0) return null;
-              const sample = overridden
-                .slice(0, 3)
-                .map((e) => `${e.ext}(${e.activeProgId})`)
-                .join("、");
-              return (
-                <View
-                  style={{
-                    backgroundColor: "rgba(245, 158, 11, 0.10)",
-                    borderWidth: 1,
-                    borderColor: "rgba(245, 158, 11, 0.28)",
-                    borderRadius: 7,
-                    paddingLeft: 10,
-                    paddingRight: 10,
-                    paddingTop: 7,
-                    paddingBottom: 7,
-                  }}
-                >
-                  <Text style={{ color: "#FCD34D", fontSize: 11, lineHeight: 16 }}>
-                    {`检测到当前系统默认仍被其他/残留程序占用：${sample}。点击上方「系统默认应用...」将 PixWit 设为默认，或右键图片「打开方式 → 选择 PixWit → 始终」即可双击直开。`}
-                  </Text>
-                </View>
+              const stalePixwit = assocEntries().filter((e) => e.pointsToOtherPixwit);
+              const otherApps = assocEntries().filter(
+                (e) => e.activeProgId && !e.isSystemDefault && !e.pointsToOtherPixwit,
               );
+              if (stalePixwit.length > 0) {
+                const staleSample = stalePixwit
+                  .slice(0, 3)
+                  .map((e) => `${e.ext}(${e.activeProgId})`)
+                  .join("、");
+                return (
+                  <View
+                    style={{
+                      backgroundColor: "rgba(245, 158, 11, 0.10)",
+                      borderWidth: 1,
+                      borderColor: "rgba(245, 158, 11, 0.28)",
+                      borderRadius: 7,
+                      paddingLeft: 10,
+                      paddingRight: 10,
+                      paddingTop: 7,
+                      paddingBottom: 7,
+                    }}
+                  >
+                    <Text style={{ color: "#FCD34D", fontSize: 11, lineHeight: 16 }}>
+                      {`检测到系统图片关联当前指向旧目录的 PixWit（${staleSample}）。因为你从新目录启动了本程序，点击上方「全选并应用」即可一键更新为当前版本路径。`}
+                    </Text>
+                  </View>
+                );
+              }
+              if (otherApps.length > 0) {
+                const sample = otherApps
+                  .slice(0, 3)
+                  .map((e) => `${e.ext}(${e.activeProgId})`)
+                  .join("、");
+                return (
+                  <View
+                    style={{
+                      backgroundColor: "rgba(245, 158, 11, 0.10)",
+                      borderWidth: 1,
+                      borderColor: "rgba(245, 158, 11, 0.28)",
+                      borderRadius: 7,
+                      paddingLeft: 10,
+                      paddingRight: 10,
+                      paddingTop: 7,
+                      paddingBottom: 7,
+                    }}
+                  >
+                    <Text style={{ color: "#FCD34D", fontSize: 11, lineHeight: 16 }}>
+                      {`检测到当前系统默认仍被其他/残留程序占用：${sample}。点击上方「系统默认应用...」将 PixWit 设为默认，或右键图片「打开方式 → 选择 PixWit → 始终」即可双击直开。`}
+                    </Text>
+                  </View>
+                );
+              }
+              return null;
             })()}
           </View>
         </View>

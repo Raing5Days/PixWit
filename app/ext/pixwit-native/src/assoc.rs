@@ -15,6 +15,7 @@ pub struct ExtAssocEntry {
     pub registered: bool,
     pub active_prog_id: String,
     pub is_system_default: bool,
+    pub points_to_other_pixwit: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -201,6 +202,9 @@ mod win_reg {
                     .or_else(|| reg_get_sz(&user_choice_key, Some("ProgId")).filter(|s| !s.is_empty()))
                     .or_else(|| reg_get_sz(&ext_key, None))
                     .unwrap_or_default();
+                let is_pixwit_prog = active_prog_id.eq_ignore_ascii_case(PROG_ID)
+                    || active_prog_id.eq_ignore_ascii_case("Applications\\PixWit.exe")
+                    || active_prog_id.eq_ignore_ascii_case("PixWit.exe");
                 let is_system_default = (active_prog_id.eq_ignore_ascii_case(PROG_ID) && prog_cmd_ok)
                     || ((active_prog_id.eq_ignore_ascii_case("Applications\\PixWit.exe")
                         || active_prog_id.eq_ignore_ascii_case("PixWit.exe"))
@@ -210,6 +214,7 @@ mod win_reg {
                     registered: cap_matches,
                     active_prog_id,
                     is_system_default,
+                    points_to_other_pixwit: is_pixwit_prog && !is_system_default,
                 }
             })
             .collect();
@@ -363,6 +368,7 @@ mod win_reg {
                     registered: false,
                     active_prog_id: String::new(),
                     is_system_default: false,
+                    points_to_other_pixwit: false,
                 })
                 .collect(),
             message: "Windows file associations are only supported on Windows".to_owned(),
