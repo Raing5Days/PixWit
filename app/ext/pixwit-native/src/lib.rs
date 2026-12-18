@@ -24,8 +24,10 @@ use std::time::Instant;
 
 mod assoc;
 mod gallery;
+mod gdiplus_jpeg;
 mod media;
 mod ocr;
+mod scroll_capture;
 mod theme_icon;
 
 /// Exports `PixWitCore` to `App.tsx` via `import { PixWitCore } from "pixwit-native"`.
@@ -268,7 +270,7 @@ pub fn base64_encode(input: &[u8]) -> String {
     out
 }
 
-fn encode_preview_data_url(width: i32, height: i32, bgra_bottom_up: &[u8]) -> Result<String, String> {
+pub(crate) fn encode_preview_data_url(width: i32, height: i32, bgra_bottom_up: &[u8]) -> Result<String, String> {
     let png_bytes = encode_bgra_bottom_up_to_png(width as u32, height as u32, bgra_bottom_up)?;
     Ok(format!("data:image/png;base64,{}", base64_encode(&png_bytes)))
 }
@@ -288,6 +290,12 @@ pub fn encode_fast_jpeg_preview_data_url(
     if bgra_bottom_up.len() < row_bgra * h {
         return Err("Insufficient BGRA buffer length".to_owned());
     }
+    // Fast path: native Windows GDI+ SIMD JPEG encoder directly over bottom-up BGRA (negative stride,
+    // zero BGRA->RGB copy, strict 1:1 resolution, ~20ms for 2560x1600 even in debug builds).
+    if let Ok(jpg) = gdiplus_jpeg::encode_bgra_bottom_up_to_jpeg(width, height, bgra_bottom_up, quality) {
+        return Ok(format!("data:image/jpeg;base64,{}", base64_encode(&jpg)));
+    }
+    // Fallback: pure-Rust JPEG encoder (strict 1:1 native physical resolution).
     let row_rgb = w * 3;
     let mut rgb = vec![0u8; row_rgb * h];
     for top_y in 0..h {
@@ -892,6 +900,164 @@ fn apply_blur_rect(
     }
 }
 
+#[inline]
+fn get_pixel_top_left(buf: &[u8], w: i32, h: i32, x: i32, y: i32) -> [u8; 4] {
+    let cx = x.clamp(0, w - 1);
+    let cy = y.clamp(0, h - 1);
+    let dib_y = (h - 1 - cy) as usize;
+    let idx = (dib_y * (w as usize) + (cx as usize)) * 4;
+    if idx + 3 < buf.len() {
+        [buf[idx], buf[idx + 1], buf[idx + 2], buf[idx + 3]]
+    } else {
+        [0, 0, 0, 255]
+    }
+}
+
+fn inpaint_smudge_bgra(
+    buf: &mut [u8],
+    w: i32,
+    h: i32,
+    x: i32,
+    y: i32,
+    rw_in: i32,
+    rh_in: i32,
+) -> Result<(), String> {
+    if w <= 2 || h <= 2 || buf.len() < (w as usize) * (h as usize) * 4 {
+        return Err("无效图像尺寸".to_owned());
+    }
+    let left = x.clamp(0, w - 1);
+    let top = y.clamp(0, h - 1);
+    let right = (left + rw_in.max(2) - 1).clamp(left, w - 1);
+    let bottom = (top + rh_in.max(2) - 1).clamp(top, h - 1);
+    let rw = (right - left + 1) as usize;
+    let rh = (bottom - top + 1) as usize;
+
+    let mut work = vec![[0f32; 3]; rw * rh];
+    let outer_left = (left - 1).max(0);
+    let outer_right = (right + 1).min(w - 1);
+    let outer_top = (top - 1).max(0);
+    let outer_bottom = (bottom + 1).min(h - 1);
+
+    for ry in 0..rh {
+        let py = top + ry as i32;
+        let ty = if rh > 1 { ry as f32 / (rh - 1) as f32 } else { 0.5 };
+        let pl = get_pixel_top_left(buf, w, h, outer_left, py);
+        let pr = get_pixel_top_left(buf, w, h, outer_right, py);
+        for rx in 0..rw {
+            let px = left + rx as i32;
+            let tx = if rw > 1 { rx as f32 / (rw - 1) as f32 } else { 0.5 };
+            let pt = get_pixel_top_left(buf, w, h, px, outer_top);
+            let pb = get_pixel_top_left(buf, w, h, px, outer_bottom);
+            for ch in 0..3 {
+                let horiz = pl[ch] as f32 * (1.0 - tx) + pr[ch] as f32 * tx;
+                let vert = pt[ch] as f32 * (1.0 - ty) + pb[ch] as f32 * ty;
+                work[ry * rw + rx][ch] = (horiz + vert) * 0.5;
+            }
+        }
+    }
+
+    for _iter in 0..14 {
+        for ry in 0..rh {
+            let py = top + ry as i32;
+            for rx in 0..rw {
+                let px = left + rx as i32;
+                for ch in 0..3 {
+                    let up = if ry > 0 {
+                        work[(ry - 1) * rw + rx][ch]
+                    } else {
+                        get_pixel_top_left(buf, w, h, px, (py - 1).max(0))[ch] as f32
+                    };
+                    let down = if ry + 1 < rh {
+                        work[(ry + 1) * rw + rx][ch]
+                    } else {
+                        get_pixel_top_left(buf, w, h, px, (py + 1).min(h - 1))[ch] as f32
+                    };
+                    let l_val = if rx > 0 {
+                        work[ry * rw + (rx - 1)][ch]
+                    } else {
+                        get_pixel_top_left(buf, w, h, (px - 1).max(0), py)[ch] as f32
+                    };
+                    let r_val = if rx + 1 < rw {
+                        work[ry * rw + (rx + 1)][ch]
+                    } else {
+                        get_pixel_top_left(buf, w, h, (px + 1).min(w - 1), py)[ch] as f32
+                    };
+                    work[ry * rw + rx][ch] = (up + down + l_val + r_val) * 0.25;
+                }
+            }
+        }
+    }
+
+    for ry in 0..rh {
+        let py = top + ry as i32;
+        for rx in 0..rw {
+            let px = left + rx as i32;
+            let p = work[ry * rw + rx];
+            set_pixel_top_left(
+                buf,
+                w,
+                h,
+                px,
+                py,
+                [
+                    p[0].round().clamp(0.0, 255.0) as u8,
+                    p[1].round().clamp(0.0, 255.0) as u8,
+                    p[2].round().clamp(0.0, 255.0) as u8,
+                    255,
+                ],
+            );
+        }
+    }
+    Ok(())
+}
+
+fn apply_watermark_bgra(
+    buf: &mut [u8],
+    w: i32,
+    h: i32,
+    text: &str,
+    color_hex: &str,
+    opacity_pct: i32,
+    spacing: i32,
+) -> Result<(), String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("水印文字不能为空".to_owned());
+    }
+    let bgra = parse_hex_bgra(color_hex);
+    let step_x = spacing.clamp(120, 480);
+    let step_y = ((spacing * 2) / 3).clamp(80, 360);
+    let font_sz = (w.min(h) / 14).clamp(16, 36);
+    let mut layer = buf.to_vec();
+
+    let mut stamps = 0usize;
+    let mut row_idx = 0i32;
+    let mut y = 18i32;
+    while y < h && stamps < 28 {
+        let x_offset = if row_idx % 2 == 1 { step_x / 2 } else { 18 };
+        let mut x = x_offset;
+        while x < w && stamps < 28 {
+            win32::draw_text_on_bgra(&mut layer, w, h, x, y, trimmed, bgra, font_sz)?;
+            stamps += 1;
+            x += step_x;
+        }
+        y += step_y;
+        row_idx += 1;
+    }
+
+    let alpha = (opacity_pct.clamp(8, 80) as f32) / 100.0;
+    let inv = 1.0 - alpha;
+    for (dst, src) in buf.chunks_exact_mut(4).zip(layer.chunks_exact(4)) {
+        if dst[0] != src[0] || dst[1] != src[1] || dst[2] != src[2] {
+            dst[0] = (dst[0] as f32 * inv + src[0] as f32 * alpha).round().clamp(0.0, 255.0) as u8;
+            dst[1] = (dst[1] as f32 * inv + src[1] as f32 * alpha).round().clamp(0.0, 255.0) as u8;
+            dst[2] = (dst[2] as f32 * inv + src[2] as f32 * alpha).round().clamp(0.0, 255.0) as u8;
+            dst[3] = 255;
+        }
+    }
+    Ok(())
+}
+
 fn draw_step_badge(
     buf: &mut [u8],
     w: i32,
@@ -1077,6 +1243,10 @@ fn commit_capture_to_state(
     }
 }
 
+pub(crate) fn commit_external_capture_bgra(width: i32, height: i32, bgra: Vec<u8>) -> String {
+    commit_capture_to_state(width, height, bgra, 0.0).preview_url
+}
+
 #[cfg(windows)]
 mod win32 {
     use super::WindowInfo;
@@ -1108,7 +1278,7 @@ mod win32 {
     const CF_DIB_FORMAT: u32 = 8;
     const CF_UNICODETEXT_FORMAT: u32 = 13;
 
-    fn capture_rect_bgra(origin_x: i32, origin_y: i32, width: i32, height: i32) -> Result<(i32, i32, i32, i32, Vec<u8>), String> {
+    pub(crate) fn capture_rect_bgra(origin_x: i32, origin_y: i32, width: i32, height: i32) -> Result<(i32, i32, i32, i32, Vec<u8>), String> {
         if width <= 0 || height <= 0 {
             return Err("Invalid screen dimensions".to_owned());
         }
@@ -1202,6 +1372,16 @@ mod win32 {
             let width = GetSystemMetrics(SM_CXSCREEN).max(640);
             let height = GetSystemMetrics(SM_CYSCREEN).max(480);
             (0, 0, width, height)
+        }
+    }
+
+    pub fn get_cursor_screen_pos() -> (i32, i32) {
+        unsafe {
+            let mut pt = POINT { x: 0, y: 0 };
+            if GetCursorPos(&mut pt) != 0 {
+                return (pt.x, pt.y);
+            }
+            (0, 0)
         }
     }
 
@@ -1675,6 +1855,16 @@ mod win32 {
         }
     }
 
+    pub fn get_cursor_screen_pos() -> (i32, i32) {
+        unsafe {
+            let mut pt = POINT { x: 0, y: 0 };
+            if GetCursorPos(&mut pt) != 0 {
+                return (pt.x, pt.y);
+            }
+            (0, 0)
+        }
+    }
+
     pub fn get_virtual_screen_rect() -> (i32, i32, i32, i32) {
         unsafe {
             let ox = GetSystemMetrics(SM_XVIRTUALSCREEN);
@@ -1688,6 +1878,10 @@ mod win32 {
             let height = GetSystemMetrics(SM_CYSCREEN).max(480);
             (0, 0, width, height)
         }
+    }
+
+    pub(crate) fn capture_rect_bgra(_ox: i32, _oy: i32, _w: i32, _h: i32) -> Result<(i32, i32, i32, i32, Vec<u8>), String> {
+        Err("Win32 screen capture is only supported on Windows".to_owned())
     }
 
     pub fn capture_virtual_screen_bgra() -> Result<(i32, i32, i32, i32, Vec<u8>), String> {
@@ -1733,6 +1927,10 @@ mod win32 {
 
     pub fn get_virtual_screen_rect() -> (i32, i32, i32, i32) {
         (0, 0, 1920, 1080)
+    }
+
+    pub fn get_cursor_screen_pos() -> (i32, i32) {
+        (0, 0)
     }
 
     pub fn read_clipboard_image_or_text() -> Result<(String, i32, i32, Vec<u8>), String> {
@@ -2157,10 +2355,24 @@ impl PixWitCore {
             }
         };
 
+        let t_cap = t0.elapsed().as_secs_f64() * 1000.0;
+        let t_jpg_start = Instant::now();
         let preview_url = encode_fast_jpeg_preview_data_url(width, height, &bgra, 90)
             .or_else(|_| encode_preview_data_url(width, height, &bgra))
             .unwrap_or_default();
+        let t_jpg = t_jpg_start.elapsed().as_secs_f64() * 1000.0;
+        let t_win_start = Instant::now();
         let windows = win32::list_visible_windows();
+        let t_win = t_win_start.elapsed().as_secs_f64() * 1000.0;
+        Self::log_viewer_event(format!(
+            "freeze_screen {}x{}: cap={:.1}ms jpeg={:.1}ms wins={:.1}ms total={:.1}ms",
+            width,
+            height,
+            t_cap,
+            t_jpg,
+            t_win,
+            t0.elapsed().as_secs_f64() * 1000.0
+        ));
         if let Ok(mut frozen) = frozen_state().lock() {
             *frozen = Some(FrozenFrame {
                 origin_x,
@@ -2450,45 +2662,48 @@ impl PixWitCore {
         .unwrap_or_default()
     }
 
-    /// Draws a smooth connected freehand stroke from `points_json` (`[[x,y], ...]`) onto `LAST_CAPTURE`.
-    pub fn add_freehand_stroke(points_json: String, color_hex: String, thickness: i32) -> String {
+    /// Draws connected line segments along `pts` (`[[x,y], ...]`) onto `LAST_CAPTURE`.
+    fn apply_stroke_points(
+        points_json: &str,
+        color_hex: &str,
+        thickness: i32,
+        empty_msg: &str,
+        ok_msg: &str,
+    ) -> AnnotationResult {
         let t0 = Instant::now();
-        let pts: Vec<[i32; 2]> = serde_json::from_str(&points_json).unwrap_or_default();
+        let pts: Vec<[i32; 2]> = serde_json::from_str(points_json).unwrap_or_default();
         if pts.is_empty() {
-            return serde_json::to_string(&AnnotationResult {
+            return AnnotationResult {
                 ok: false,
                 preview_url: String::new(),
                 undo_depth: 0,
                 elapsed_ms: 0.0,
-                message: "画笔路径为空".to_owned(),
-            })
-            .unwrap_or_default();
+                message: empty_msg.to_owned(),
+            };
         }
         let mut guard = match capture_state().lock() {
             Ok(g) => g,
             Err(_) => {
-                return serde_json::to_string(&AnnotationResult {
+                return AnnotationResult {
                     ok: false,
                     preview_url: String::new(),
                     undo_depth: 0,
                     elapsed_ms: 0.0,
                     message: "内部状态锁异常".to_owned(),
-                })
-                .unwrap_or_default();
+                };
             }
         };
         let Some(state) = guard.as_mut() else {
-            return serde_json::to_string(&AnnotationResult {
+            return AnnotationResult {
                 ok: false,
                 preview_url: String::new(),
                 undo_depth: 0,
                 elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
                 message: "尚无最近截图，请先截图".to_owned(),
-            })
-            .unwrap_or_default();
+            };
         };
         let snapshot = state.bgra_bottom_up.clone();
-        let bgra = parse_hex_bgra(&color_hex);
+        let bgra = parse_hex_bgra(color_hex);
         let thick = thickness.clamp(1, 48);
         if pts.len() == 1 {
             draw_thick_line(
@@ -2529,12 +2744,148 @@ impl PixWitCore {
         state.modified = true;
         let preview_url =
             encode_preview_data_url(state.width, state.height, &state.bgra_bottom_up).unwrap_or_default();
+        AnnotationResult {
+            ok: true,
+            preview_url,
+            undo_depth,
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            message: ok_msg.to_owned(),
+        }
+    }
+
+    /// Draws a smooth connected freehand stroke from `points_json` (`[[x,y], ...]`) onto `LAST_CAPTURE`.
+    pub fn add_freehand_stroke(points_json: String, color_hex: String, thickness: i32) -> String {
+        let res = Self::apply_stroke_points(&points_json, &color_hex, thickness, "画笔路径为空", "已添加手绘标注");
+        serde_json::to_string(&res).unwrap_or_default()
+    }
+
+    /// Draws a connected multi-vertex polyline annotation onto `LAST_CAPTURE`.
+    pub fn add_polyline_annotation(points_json: String, color_hex: String, thickness: i32) -> String {
+        let res = Self::apply_stroke_points(&points_json, &color_hex, thickness, "折线顶点为空", "已添加折线标注");
+        serde_json::to_string(&res).unwrap_or_default()
+    }
+
+    /// Blends a rectangular region smoothly into surrounding pixels (harmonic inpaint smudge).
+    pub fn add_inpaint_smudge(x: i32, y: i32, w: i32, h: i32) -> String {
+        let t0 = Instant::now();
+        let Ok(mut guard) = capture_state().lock() else {
+            return serde_json::to_string(&AnnotationResult {
+                ok: false,
+                preview_url: String::new(),
+                undo_depth: 0,
+                elapsed_ms: 0.0,
+                message: "内部状态锁异常".to_owned(),
+            })
+            .unwrap_or_default();
+        };
+        let Some(state) = guard.as_mut() else {
+            return serde_json::to_string(&AnnotationResult {
+                ok: false,
+                preview_url: String::new(),
+                undo_depth: 0,
+                elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                message: "尚无最近截图，请先截图".to_owned(),
+            })
+            .unwrap_or_default();
+        };
+        let snapshot = state.bgra_bottom_up.clone();
+        if let Err(err) = inpaint_smudge_bgra(&mut state.bgra_bottom_up, state.width, state.height, x, y, w, h) {
+            return serde_json::to_string(&AnnotationResult {
+                ok: false,
+                preview_url: String::new(),
+                undo_depth: 0,
+                elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                message: err,
+            })
+            .unwrap_or_default();
+        }
+        let undo_depth = if let Ok(mut stack) = undo_stack().lock() {
+            if stack.len() >= MAX_UNDO_DEPTH {
+                stack.remove(0);
+            }
+            stack.push(snapshot);
+            stack.len()
+        } else {
+            0
+        };
+        state.modified = true;
+        let preview_url =
+            encode_preview_data_url(state.width, state.height, &state.bgra_bottom_up).unwrap_or_default();
         serde_json::to_string(&AnnotationResult {
             ok: true,
             preview_url,
             undo_depth,
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
-            message: "已添加手绘标注".to_owned(),
+            message: "已智能涂抹去除".to_owned(),
+        })
+        .unwrap_or_default()
+    }
+
+    /// Tiles a semi-transparent custom watermark across `LAST_CAPTURE`.
+    pub fn add_watermark_annotation(
+        text: String,
+        color_hex: String,
+        opacity_pct: i32,
+        spacing: i32,
+    ) -> String {
+        let t0 = Instant::now();
+        let Ok(mut guard) = capture_state().lock() else {
+            return serde_json::to_string(&AnnotationResult {
+                ok: false,
+                preview_url: String::new(),
+                undo_depth: 0,
+                elapsed_ms: 0.0,
+                message: "内部状态锁异常".to_owned(),
+            })
+            .unwrap_or_default();
+        };
+        let Some(state) = guard.as_mut() else {
+            return serde_json::to_string(&AnnotationResult {
+                ok: false,
+                preview_url: String::new(),
+                undo_depth: 0,
+                elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                message: "尚无最近截图，请先截图".to_owned(),
+            })
+            .unwrap_or_default();
+        };
+        let snapshot = state.bgra_bottom_up.clone();
+        if let Err(err) = apply_watermark_bgra(
+            &mut state.bgra_bottom_up,
+            state.width,
+            state.height,
+            &text,
+            &color_hex,
+            opacity_pct,
+            spacing,
+        ) {
+            return serde_json::to_string(&AnnotationResult {
+                ok: false,
+                preview_url: String::new(),
+                undo_depth: 0,
+                elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                message: err,
+            })
+            .unwrap_or_default();
+        }
+        let undo_depth = if let Ok(mut stack) = undo_stack().lock() {
+            if stack.len() >= MAX_UNDO_DEPTH {
+                stack.remove(0);
+            }
+            stack.push(snapshot);
+            stack.len()
+        } else {
+            0
+        };
+        state.modified = true;
+        let preview_url =
+            encode_preview_data_url(state.width, state.height, &state.bgra_bottom_up).unwrap_or_default();
+        serde_json::to_string(&AnnotationResult {
+            ok: true,
+            preview_url,
+            undo_depth,
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            message: "已铺设自定义水印".to_owned(),
         })
         .unwrap_or_default()
     }
@@ -2962,10 +3313,76 @@ impl PixWitCore {
         }
     }
 
-    /// Exports an image file into `jpg`, `webp`, `bmp`, `ico`, or `png` beside the source image.
+    /// Exports an image file into `jpg`, `webp`, `bmp`, `ico`, `pdf`, or `png` beside the source image.
     pub fn export_image_format(path: String, format: String) -> String {
         let res = gallery::export_image_as_format(std::path::Path::new(path.trim()), &format, 92);
         serde_json::to_string(&res).unwrap_or_default()
+    }
+
+    /// Resizes an image proportionally down to `max_width` and saves compressed output beside source.
+    pub fn resize_and_compress_image(path: String, max_width: i32, quality: i32) -> String {
+        let res = gallery::resize_and_compress_image(
+            std::path::Path::new(path.trim()),
+            max_width.max(64) as u32,
+            quality.clamp(45, 98) as u8,
+        );
+        serde_json::to_string(&res).unwrap_or_default()
+    }
+
+    /// Crops an image using normalized percentage bounds `(x_pct, y_pct, w_pct, h_pct)`.
+    pub fn crop_image_file(
+        path: String,
+        x_pct: f64,
+        y_pct: f64,
+        w_pct: f64,
+        h_pct: f64,
+    ) -> String {
+        let res = gallery::crop_image_file(
+            std::path::Path::new(path.trim()),
+            x_pct,
+            y_pct,
+            w_pct,
+            h_pct,
+        );
+        serde_json::to_string(&res).unwrap_or_default()
+    }
+
+    /// Starts a vertical or horizontal rolling screenshot session over virtual screen rect `(x, y, w, h)`.
+    pub fn start_scroll_capture(x: i32, y: i32, w: i32, h: i32, direction: String) -> String {
+        serde_json::to_string(&scroll_capture::start_scroll_capture(x, y, w, h, &direction))
+            .unwrap_or_default()
+    }
+
+    /// Returns the latest non-blocking rolling screenshot status snapshot.
+    pub fn get_scroll_capture_status() -> String {
+        serde_json::to_string(&scroll_capture::get_scroll_capture_status()).unwrap_or_default()
+    }
+
+    /// Enables or disables triple-safety automatic scrolling inside the Rust background worker.
+    pub fn set_scroll_auto_mode(enabled: bool) -> String {
+        serde_json::to_string(&scroll_capture::set_scroll_auto_mode(enabled)).unwrap_or_default()
+    }
+
+    /// Switches rolling screenshot direction (`"vertical"` or `"horizontal"`).
+    pub fn set_scroll_direction(direction: String) -> String {
+        serde_json::to_string(&scroll_capture::set_scroll_direction(&direction))
+            .unwrap_or_default()
+    }
+
+    /// Captures and stitches the next rolling frame (optionally sending Win32 wheel scroll first).
+    pub fn step_scroll_capture(auto_wheel: bool, direction: String) -> String {
+        serde_json::to_string(&scroll_capture::step_scroll_capture(auto_wheel, &direction))
+            .unwrap_or_default()
+    }
+
+    /// Commits the stitched long screenshot into `LAST_CAPTURE` and clears the scroll session.
+    pub fn finish_scroll_capture() -> String {
+        serde_json::to_string(&scroll_capture::finish_scroll_capture()).unwrap_or_default()
+    }
+
+    /// Discards the active rolling screenshot session.
+    pub fn cancel_scroll_capture() {
+        scroll_capture::cancel_scroll_capture();
     }
 
     /// Generates or loads a cached JPEG thumbnail `data:image/jpeg;base64,...` URL.
@@ -3219,6 +3636,21 @@ impl PixWitCore {
         serde_json::to_string(&res).unwrap_or_default()
     }
 
+    /// Queues a non-blocking single-frame preview decode (latest request wins).
+    pub fn request_video_preview_async(path: String, time_sec: f64, max_width: i32) -> String {
+        let res = media::request_video_preview_async(
+            std::path::Path::new(path.trim()),
+            time_sec,
+            max_width.max(120) as u32,
+        );
+        serde_json::to_string(&res).unwrap_or_default()
+    }
+
+    /// Polls the latest decoded video preview frame without blocking the UI thread.
+    pub fn poll_video_preview() -> String {
+        serde_json::to_string(&media::poll_video_preview()).unwrap_or_default()
+    }
+
     /// Extracts evenly spaced JPEG thumbnails across the video for the timeline filmstrip.
     pub fn extract_video_filmstrip(path: String, duration_sec: f64, count: i32) -> String {
         let res = media::extract_video_filmstrip(
@@ -3227,6 +3659,27 @@ impl PixWitCore {
             count.clamp(4, 10) as u32,
         );
         serde_json::to_string(&res).unwrap_or_default()
+    }
+
+    /// Queues non-blocking background extraction of timeline filmstrip thumbnails.
+    pub fn request_video_filmstrip_async(path: String, duration_sec: f64, count: i32) -> String {
+        let res = media::request_video_filmstrip_async(
+            std::path::Path::new(path.trim()),
+            duration_sec,
+            count.clamp(4, 10) as u32,
+        );
+        serde_json::to_string(&res).unwrap_or_default()
+    }
+
+    /// Polls background timeline filmstrip extraction status and frames.
+    pub fn poll_video_filmstrip() -> String {
+        serde_json::to_string(&media::poll_video_filmstrip()).unwrap_or_default()
+    }
+
+    /// Returns current global Win32 cursor position in physical screen coordinates.
+    pub fn get_cursor_screen_pos() -> String {
+        let (x, y) = win32::get_cursor_screen_pos();
+        serde_json::json!({ "x": x, "y": y }).to_string()
     }
 
     /// Starts an asynchronous FFmpeg export job (MP4 or GIF) with progress reporting.
@@ -3698,13 +4151,64 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
+    fn decode_base64_for_test(input: &str) -> Vec<u8> {
+        let mut lut = [255u8; 256];
+        for (i, &c) in b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+            .iter()
+            .enumerate()
+        {
+            lut[c as usize] = i as u8;
+        }
+        let mut out = Vec::with_capacity(input.len() * 3 / 4);
+        let bytes = input.as_bytes();
+        let mut i = 0;
+        while i + 3 < bytes.len() {
+            let a = lut[bytes[i] as usize] as u32;
+            let b = lut[bytes[i + 1] as usize] as u32;
+            let c = if bytes[i + 2] == b'=' { 0 } else { lut[bytes[i + 2] as usize] as u32 };
+            let d = if bytes[i + 3] == b'=' { 0 } else { lut[bytes[i + 3] as usize] as u32 };
+            let n = (a << 18) | (b << 12) | (c << 6) | d;
+            out.push(((n >> 16) & 0xFF) as u8);
+            if bytes[i + 2] != b'=' {
+                out.push(((n >> 8) & 0xFF) as u8);
+            }
+            if bytes[i + 3] != b'=' {
+                out.push((n & 0xFF) as u8);
+            }
+            i += 4;
+        }
+        out
+    }
+
     #[test]
     fn test_fast_jpeg_freeze_preview_header() {
-        let w = 64;
-        let h = 48;
-        let bgra = vec![140u8; (w * h * 4) as usize];
+        // Hard 1:1 clarity gate: HiDPI frame (>= 1920x1080) must decode to exact 1:1 native dimensions.
+        let w = 1920;
+        let h = 1080;
+        let mut bgra = vec![140u8; (w * h * 4) as usize];
+        for y in 0..h {
+            let row = (y * w * 4) as usize;
+            bgra[row] = (y % 251) as u8;
+            bgra[row + 1] = ((y * 3) % 251) as u8;
+            bgra[row + 2] = ((y * 7) % 251) as u8;
+            bgra[row + 3] = 255;
+        }
+        // Warm up GDI+ once, then measure hot 1:1 encode latency
+        let _ = encode_fast_jpeg_preview_data_url(w, h, &bgra, 90).expect("warmup jpeg encode ok");
+        let t0 = Instant::now();
         let url = encode_fast_jpeg_preview_data_url(w, h, &bgra, 90).expect("jpeg encode ok");
-        assert!(url.starts_with("data:image/jpeg;base64,"));
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        eprintln!("[bench] 1920x1080 1:1 fast JPEG data URL: {:.2}ms (len={})", elapsed_ms, url.len());
+        let b64 = url
+            .strip_prefix("data:image/jpeg;base64,")
+            .expect("must return jpeg data url");
+        let jpg_bytes = decode_base64_for_test(b64);
+        let decoded = image::load_from_memory(&jpg_bytes).expect("decode jpeg preview");
+        assert_eq!(
+            (decoded.width(), decoded.height()),
+            (w as u32, h as u32),
+            "freeze preview must preserve 1:1 native resolution (no downsampling)"
+        );
     }
 
     #[test]
@@ -3804,5 +4308,43 @@ mod tests {
         assert!(cleared > 100);
         let top_left_alpha = work[((h - 1) as usize) * (w as usize) * 4 + 3];
         assert_eq!(top_left_alpha, 0);
+    }
+
+    #[test]
+    fn test_polyline_inpaint_and_watermark_annotations() {
+        let w = 220;
+        let h = 160;
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                set_pixel_top_left(&mut buf, w, h, x, y, [40, 20, 180, 255]);
+            }
+        }
+
+        // 1. Polyline vertices along L-shape
+        let pts = [[20, 20], [80, 20], [80, 90]];
+        for win in pts.windows(2) {
+            draw_thick_line(&mut buf, w, h, win[0][0], win[0][1], win[1][0], win[1][1], 4, [255, 255, 255, 255]);
+        }
+        let dib_y = (h - 1 - 20) as usize;
+        let idx = (dib_y * (w as usize) + 50) * 4;
+        assert_eq!(&buf[idx..idx + 4], &[255, 255, 255, 255]);
+
+        // 2. Inpaint smudge restores a bright dot inside a solid region
+        let mut smudge_buf = vec![0u8; (60 * 60 * 4) as usize];
+        for y in 0..60 {
+            for x in 0..60 {
+                set_pixel_top_left(&mut smudge_buf, 60, 60, x, y, [180, 40, 20, 255]);
+            }
+        }
+        set_pixel_top_left(&mut smudge_buf, 60, 60, 30, 30, [255, 255, 255, 255]);
+        inpaint_smudge_bgra(&mut smudge_buf, 60, 60, 22, 22, 16, 16).unwrap();
+        let px = get_pixel_top_left(&smudge_buf, 60, 60, 30, 30);
+        assert!(px[0].abs_diff(180) < 10 && px[1].abs_diff(40) < 10 && px[2].abs_diff(20) < 10);
+
+        // 3. Watermark modifies background pixels with translucent tint
+        let before = buf.clone();
+        apply_watermark_bgra(&mut buf, w, h, "PIXWIT", "#FFFFFF", 35, 160).unwrap();
+        assert_ne!(buf, before);
     }
 }

@@ -29,19 +29,29 @@ interface VideoProbeResult {
   error?: string | null;
 }
 
-interface FramePreviewResult {
+interface FilmstripFrame {
+  timeSec: number;
+  dataUrl: string;
+}
+
+interface AsyncRequestToken {
+  requestId: number;
+}
+
+interface AsyncFramePreviewResult {
+  ready: boolean;
+  inFlight: boolean;
+  requestId: number;
   ok: boolean;
   timeSec: number;
   dataUrl: string;
   error?: string | null;
 }
 
-interface FilmstripFrame {
-  timeSec: number;
-  dataUrl: string;
-}
-
-interface FilmstripResult {
+interface AsyncFilmstripResult {
+  ready: boolean;
+  inFlight: boolean;
+  requestId: number;
   ok: boolean;
   frames: FilmstripFrame[];
   error?: string | null;
@@ -106,9 +116,14 @@ const undoHistory = signal<RangeSnapshot[]>([]);
 const redoHistory = signal<RangeSnapshot[]>([]);
 
 let frameSeekTimer: number | undefined;
+let previewPollTimer: number | undefined;
+let filmstripPollTimer: number | undefined;
 let playbackTimer: number | undefined;
 let exportPollTimer: number | undefined;
 let activeDragTarget: "playhead" | "in" | "out" = "playhead";
+let activePreviewReqId = 0;
+let activeFilmstripReqId = 0;
+let previewBusy = false;
 
 function parseJson<T>(raw: string, fallback: T): T {
   try {
@@ -188,29 +203,107 @@ function syncAutoOutputName() {
   outputName.set(buildDefaultOutputName(videoPath(), clipMode(), s, e, cs, ce));
 }
 
+function stopPreviewPollTimer() {
+  if (previewPollTimer !== undefined) {
+    clearInterval(previewPollTimer);
+    previewPollTimer = undefined;
+  }
+}
+
+function stopFilmstripPollTimer() {
+  if (filmstripPollTimer !== undefined) {
+    clearInterval(filmstripPollTimer);
+    filmstripPollTimer = undefined;
+  }
+}
+
+function stopMediaBackgroundPollers() {
+  if (frameSeekTimer !== undefined) {
+    clearTimeout(frameSeekTimer);
+    frameSeekTimer = undefined;
+  }
+  stopPreviewPollTimer();
+  stopFilmstripPollTimer();
+  previewBusy = false;
+}
+
 function stopPlayback() {
   isPlaying.set(false);
   if (playbackTimer !== undefined) {
     clearInterval(playbackTimer);
     playbackTimer = undefined;
   }
+  previewBusy = false;
 }
 
 function requestPreviewFrameNow(tSec: number) {
   const path = videoPath();
   if (!path) return;
-  const res = parseJson<FramePreviewResult>(PixWitCore.extractVideoFrame(path, tSec, 720), {
-    ok: false,
-    timeSec: tSec,
-    dataUrl: "",
-    error: "预览抽帧失败",
+  const tok = parseJson<AsyncRequestToken>(PixWitCore.requestVideoPreviewAsync(path, tSec, 720), {
+    requestId: 0,
   });
-  if (res.ok && res.dataUrl) {
-    previewFrameUrl.set(res.dataUrl);
-    previewError.set(null);
-  } else {
-    previewError.set(res.error ?? "无法预览该时间点");
+  if (tok.requestId <= 0) {
+    previewError.set("无法请求预览抽帧");
+    return;
   }
+  activePreviewReqId = tok.requestId;
+  previewBusy = true;
+
+  if (previewPollTimer === undefined) {
+    previewPollTimer = setInterval(() => {
+      const res = parseJson<AsyncFramePreviewResult>(PixWitCore.pollVideoPreview(), {
+        ready: false,
+        inFlight: false,
+        requestId: 0,
+        ok: false,
+        timeSec: tSec,
+        dataUrl: "",
+        error: null,
+      });
+      if (res.requestId >= activePreviewReqId) {
+        if (res.ok && res.dataUrl) {
+          previewFrameUrl.set(res.dataUrl);
+          previewError.set(null);
+        } else if (res.ready && !res.ok) {
+          previewError.set(res.error ?? "无法预览该时间点");
+        }
+        if (res.ready && !res.inFlight) {
+          stopPreviewPollTimer();
+          previewBusy = false;
+        }
+      } else if (!res.inFlight && res.ready) {
+        stopPreviewPollTimer();
+        previewBusy = false;
+      }
+    }, 60);
+  }
+}
+
+function requestFilmstripAsync(path: string, durationSec: number) {
+  const tok = parseJson<AsyncRequestToken>(PixWitCore.requestVideoFilmstripAsync(path, durationSec, 8), {
+    requestId: 0,
+  });
+  if (tok.requestId <= 0) return;
+  activeFilmstripReqId = tok.requestId;
+  stopFilmstripPollTimer();
+  filmstripPollTimer = setInterval(() => {
+    const strip = parseJson<AsyncFilmstripResult>(PixWitCore.pollVideoFilmstrip(), {
+      ready: false,
+      inFlight: false,
+      requestId: 0,
+      ok: false,
+      frames: [],
+      error: null,
+    });
+    if (strip.requestId >= activeFilmstripReqId && strip.ready && !strip.inFlight) {
+      if (strip.ok) {
+        filmstripFrames.set(strip.frames);
+      }
+      stopFilmstripPollTimer();
+    } else if (!strip.inFlight && strip.requestId === 0) {
+      stopFilmstripPollTimer();
+    }
+  }, 100);
 }
 
 function seekPlayhead(nextSec: number, immediate = false) {
@@ -241,6 +334,9 @@ function togglePlayback() {
   }
   isPlaying.set(true);
   playbackTimer = setInterval(() => {
+    if (previewBusy) {
+      return;
+    }
     const val = validateClipRange({
       mode: clipMode(),
       durationSec: dur,
@@ -282,6 +378,7 @@ export function loadMediaFile(path: string) {
   const trimmed = path.trim();
   if (!trimmed) return;
   stopPlayback();
+  stopMediaBackgroundPollers();
   videoPath.set(trimmed);
   exportJob.set(null);
   studioError.set(false);
@@ -330,13 +427,7 @@ export function loadMediaFile(path: string) {
 
     setTimeout(() => {
       requestPreviewFrameNow(0);
-      const strip = parseJson<FilmstripResult>(PixWitCore.extractVideoFilmstrip(trimmed, probe.durationSec, 8), {
-        ok: false,
-        frames: [],
-      });
-      if (strip.ok) {
-        filmstripFrames.set(strip.frames);
-      }
+      requestFilmstripAsync(trimmed, probe.durationSec);
     }, 10);
   } else {
     studioError.set(true);
@@ -454,7 +545,6 @@ function formatFileSize(bytes: number): string {
 }
 
 export function MediaStudioWindow() {
-  const M = getTheme();
   const p = () => probeInfo();
   const dur = () => (p()?.ok ? p()!.durationSec : 0);
   const split = () => splitFilePath(videoPath());
@@ -558,14 +648,16 @@ export function MediaStudioWindow() {
     },
   });
 
-  const pctRatio = (sec: number) => {
+  const pxFromSec = (sec: number) => {
     const total = dur();
+    const w = Math.max(120, timelineWidth());
     if (total <= 0) return 0;
-    return Math.max(0, Math.min(100, (sec / total) * 100));
+    return Math.round(Math.max(0, Math.min(w, (sec / total) * w)));
   };
 
   const closeStudio = () => {
     stopPlayback();
+    stopMediaBackgroundPollers();
     if (isBusy()) {
       handleCancelExport();
       return;
@@ -574,8 +666,12 @@ export function MediaStudioWindow() {
   };
 
   return (
-    <View
-      focusable
+    <View style={{ flex: 1 }}>
+      {(() => {
+        const M = getTheme();
+        return (
+          <View
+            focusable
       onFileDragEnter={() => isVideoDragOver.set(true)}
       onFileDragLeave={() => isVideoDragOver.set(false)}
       onFileDrop={(e) => {
@@ -590,6 +686,7 @@ export function MediaStudioWindow() {
             handleCancelExport();
           } else {
             stopPlayback();
+            stopMediaBackgroundPollers();
             if (isAvailable) Window.get("media-studio")?.close();
           }
           return;
@@ -993,19 +1090,21 @@ export function MediaStudioWindow() {
 
             {/* 保留 / 删段可视化遮罩 */}
             {dur() > 0 ? (() => {
-              const leftPct = pctRatio(activeStartSec());
-              const rightPct = pctRatio(activeEndSec());
-              const spanPct = Math.max(0.5, rightPct - leftPct);
+              const totalW = Math.max(120, timelineWidth());
+              const leftPx = pxFromSec(activeStartSec());
+              const rightPx = pxFromSec(activeEndSec());
+              const spanPx = Math.max(4, rightPx - leftPx);
+              const rightOverlayW = Math.max(0, totalW - rightPx);
               if (clipMode() === "keep") {
                 return (
                   <>
-                    <View style={{ position: "absolute", left: 0, top: 0, bottom: 0, width: `${leftPct}%`, backgroundColor: "rgba(0,0,0,0.62)", pointerEvents: "none" }} />
-                    <View style={{ position: "absolute", left: `${rightPct}%`, top: 0, bottom: 0, right: 0, backgroundColor: "rgba(0,0,0,0.62)", pointerEvents: "none" }} />
+                    <View style={{ position: "absolute", left: 0, top: 0, bottom: 0, width: leftPx, backgroundColor: "rgba(0,0,0,0.62)", pointerEvents: "none" }} />
+                    <View style={{ position: "absolute", left: rightPx, top: 0, bottom: 0, width: rightOverlayW, backgroundColor: "rgba(0,0,0,0.62)", pointerEvents: "none" }} />
                     <View
                       style={{
                         position: "absolute",
-                        left: `${leftPct}%`,
-                        width: `${spanPct}%`,
+                        left: leftPx,
+                        width: spanPx,
                         top: 0,
                         bottom: 0,
                         borderTopWidth: 2,
@@ -1022,13 +1121,13 @@ export function MediaStudioWindow() {
               }
               return (
                 <>
-                  <View style={{ position: "absolute", left: 0, top: 0, bottom: 0, width: `${leftPct}%`, borderTopWidth: 2, borderBottomWidth: 2, borderColor: M.accentHover, pointerEvents: "none" }} />
-                  <View style={{ position: "absolute", left: `${rightPct}%`, top: 0, bottom: 0, right: 0, borderTopWidth: 2, borderBottomWidth: 2, borderColor: M.accentHover, pointerEvents: "none" }} />
+                  <View style={{ position: "absolute", left: 0, top: 0, bottom: 0, width: leftPx, borderTopWidth: 2, borderBottomWidth: 2, borderColor: M.accentHover, pointerEvents: "none" }} />
+                  <View style={{ position: "absolute", left: rightPx, top: 0, bottom: 0, width: rightOverlayW, borderTopWidth: 2, borderBottomWidth: 2, borderColor: M.accentHover, pointerEvents: "none" }} />
                   <View
                     style={{
                       position: "absolute",
-                      left: `${leftPct}%`,
-                      width: `${spanPct}%`,
+                      left: leftPx,
+                      width: spanPx,
                       top: 0,
                       bottom: 0,
                       backgroundColor: "rgba(244, 63, 94, 0.42)",
@@ -1051,7 +1150,7 @@ export function MediaStudioWindow() {
               <View
                 style={{
                   position: "absolute",
-                  left: `${pctRatio(playheadSec())}%`,
+                  left: Math.max(0, Math.min(Math.max(120, timelineWidth()) - 2, pxFromSec(playheadSec()))),
                   top: 0,
                   bottom: 0,
                   width: 2,
@@ -1534,6 +1633,9 @@ export function MediaStudioWindow() {
           </View>
         ) : null}
       </Scroll>
+    </View>
+        );
+      })()}
     </View>
   );
 }

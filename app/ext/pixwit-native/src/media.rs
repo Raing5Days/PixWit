@@ -7,7 +7,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -69,6 +69,35 @@ pub struct FilmstripFrame {
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FilmstripResult {
+    pub ok: bool,
+    pub frames: Vec<FilmstripFrame>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AsyncRequestToken {
+    pub request_id: u64,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AsyncFramePreviewResult {
+    pub ready: bool,
+    pub in_flight: bool,
+    pub request_id: u64,
+    pub ok: bool,
+    pub time_sec: f64,
+    pub data_url: String,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AsyncFilmstripResult {
+    pub ready: bool,
+    pub in_flight: bool,
+    pub request_id: u64,
     pub ok: bool,
     pub frames: Vec<FilmstripFrame>,
     pub error: Option<String>,
@@ -956,6 +985,237 @@ pub fn extract_video_filmstrip(input: &Path, duration_sec: f64, count: u32) -> F
         FilmstripResult {
             ok: true,
             frames,
+            error: None,
+        }
+    }
+}
+
+struct PreviewWorkerState {
+    latest_seq: u64,
+    busy: bool,
+    pending: Option<(u64, PathBuf, f64, u32)>,
+    latest_done: Option<AsyncFramePreviewResult>,
+}
+
+struct PreviewWorker {
+    pair: Arc<(Mutex<PreviewWorkerState>, Condvar)>,
+}
+
+static PREVIEW_WORKER: OnceLock<PreviewWorker> = OnceLock::new();
+
+fn preview_worker() -> &'static PreviewWorker {
+    PREVIEW_WORKER.get_or_init(|| {
+        let pair = Arc::new((
+            Mutex::new(PreviewWorkerState {
+                latest_seq: 0,
+                busy: false,
+                pending: None,
+                latest_done: None,
+            }),
+            Condvar::new(),
+        ));
+        let worker_pair = Arc::clone(&pair);
+        thread::spawn(move || {
+            let (lock, cvar) = &*worker_pair;
+            loop {
+                let task = {
+                    let Ok(mut st) = lock.lock() else {
+                        return;
+                    };
+                    while st.pending.is_none() {
+                        st = match cvar.wait(st) {
+                            Ok(guard) => guard,
+                            Err(_) => return,
+                        };
+                    }
+                    st.busy = true;
+                    st.pending.take()
+                };
+                if let Some((req_id, path, time_sec, max_width)) = task {
+                    let res = extract_video_frame(&path, time_sec, max_width);
+                    if let Ok(mut st) = lock.lock() {
+                        st.busy = st.pending.is_some();
+                        let should_store = st
+                            .latest_done
+                            .as_ref()
+                            .is_none_or(|prev| req_id >= prev.request_id);
+                        if should_store {
+                            st.latest_done = Some(AsyncFramePreviewResult {
+                                ready: req_id >= st.latest_seq && !st.busy,
+                                in_flight: st.busy || req_id < st.latest_seq,
+                                request_id: req_id,
+                                ok: res.ok,
+                                time_sec: res.time_sec,
+                                data_url: res.data_url,
+                                error: res.error,
+                            });
+                        }
+                    }
+                }
+            }
+        });
+        PreviewWorker { pair }
+    })
+}
+
+pub fn request_video_preview_async(input: &Path, time_sec: f64, max_width: u32) -> AsyncRequestToken {
+    let worker = preview_worker();
+    let (lock, cvar) = &*worker.pair;
+    let Ok(mut st) = lock.lock() else {
+        return AsyncRequestToken { request_id: 0 };
+    };
+    st.latest_seq = st.latest_seq.saturating_add(1);
+    let seq = st.latest_seq;
+    st.busy = true;
+    st.pending = Some((seq, input.to_path_buf(), time_sec, max_width));
+    cvar.notify_one();
+    AsyncRequestToken { request_id: seq }
+}
+
+pub fn poll_video_preview() -> AsyncFramePreviewResult {
+    let worker = preview_worker();
+    let (lock, _) = &*worker.pair;
+    let Ok(st) = lock.lock() else {
+        return AsyncFramePreviewResult {
+            ready: false,
+            in_flight: false,
+            request_id: 0,
+            ok: false,
+            time_sec: 0.0,
+            data_url: String::new(),
+            error: Some("预览工作线程锁异常".to_owned()),
+        };
+    };
+    let in_flight = st.busy || st.pending.is_some();
+    if let Some(ref done) = st.latest_done {
+        let mut out = done.clone();
+        out.in_flight = in_flight || out.request_id < st.latest_seq;
+        out.ready = out.request_id >= st.latest_seq && !in_flight;
+        out
+    } else {
+        AsyncFramePreviewResult {
+            ready: false,
+            in_flight,
+            request_id: 0,
+            ok: false,
+            time_sec: 0.0,
+            data_url: String::new(),
+            error: None,
+        }
+    }
+}
+
+struct FilmstripWorkerState {
+    latest_seq: u64,
+    busy: bool,
+    pending: Option<(u64, PathBuf, f64, u32)>,
+    latest_done: Option<AsyncFilmstripResult>,
+}
+
+struct FilmstripWorker {
+    pair: Arc<(Mutex<FilmstripWorkerState>, Condvar)>,
+}
+
+static FILMSTRIP_WORKER: OnceLock<FilmstripWorker> = OnceLock::new();
+
+fn filmstrip_worker() -> &'static FilmstripWorker {
+    FILMSTRIP_WORKER.get_or_init(|| {
+        let pair = Arc::new((
+            Mutex::new(FilmstripWorkerState {
+                latest_seq: 0,
+                busy: false,
+                pending: None,
+                latest_done: None,
+            }),
+            Condvar::new(),
+        ));
+        let worker_pair = Arc::clone(&pair);
+        thread::spawn(move || {
+            let (lock, cvar) = &*worker_pair;
+            loop {
+                let task = {
+                    let Ok(mut st) = lock.lock() else {
+                        return;
+                    };
+                    while st.pending.is_none() {
+                        st = match cvar.wait(st) {
+                            Ok(guard) => guard,
+                            Err(_) => return,
+                        };
+                    }
+                    st.busy = true;
+                    st.pending.take()
+                };
+                if let Some((req_id, path, duration_sec, count)) = task {
+                    let res = extract_video_filmstrip(&path, duration_sec, count);
+                    if let Ok(mut st) = lock.lock() {
+                        st.busy = st.pending.is_some();
+                        let should_store = st
+                            .latest_done
+                            .as_ref()
+                            .is_none_or(|prev| req_id >= prev.request_id);
+                        if should_store {
+                            st.latest_done = Some(AsyncFilmstripResult {
+                                ready: req_id >= st.latest_seq && !st.busy,
+                                in_flight: st.busy || req_id < st.latest_seq,
+                                request_id: req_id,
+                                ok: res.ok,
+                                frames: res.frames,
+                                error: res.error,
+                            });
+                        }
+                    }
+                }
+            }
+        });
+        FilmstripWorker { pair }
+    })
+}
+
+pub fn request_video_filmstrip_async(
+    input: &Path,
+    duration_sec: f64,
+    count: u32,
+) -> AsyncRequestToken {
+    let worker = filmstrip_worker();
+    let (lock, cvar) = &*worker.pair;
+    let Ok(mut st) = lock.lock() else {
+        return AsyncRequestToken { request_id: 0 };
+    };
+    st.latest_seq = st.latest_seq.saturating_add(1);
+    let seq = st.latest_seq;
+    st.busy = true;
+    st.pending = Some((seq, input.to_path_buf(), duration_sec, count));
+    cvar.notify_one();
+    AsyncRequestToken { request_id: seq }
+}
+
+pub fn poll_video_filmstrip() -> AsyncFilmstripResult {
+    let worker = filmstrip_worker();
+    let (lock, _) = &*worker.pair;
+    let Ok(st) = lock.lock() else {
+        return AsyncFilmstripResult {
+            ready: false,
+            in_flight: false,
+            request_id: 0,
+            ok: false,
+            frames: Vec::new(),
+            error: Some("缩略图工作线程锁异常".to_owned()),
+        };
+    };
+    let in_flight = st.busy || st.pending.is_some();
+    if let Some(ref done) = st.latest_done {
+        let mut out = done.clone();
+        out.in_flight = in_flight || out.request_id < st.latest_seq;
+        out.ready = out.request_id >= st.latest_seq && !in_flight;
+        out
+    } else {
+        AsyncFilmstripResult {
+            ready: false,
+            in_flight,
+            request_id: 0,
+            ok: false,
+            frames: Vec::new(),
             error: None,
         }
     }

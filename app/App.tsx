@@ -31,6 +31,7 @@ import {
   clampRectToBounds,
   computeArrowWings,
   computeFloatingBarLayout,
+  computeStickyDragOrigin,
   extractImagePathFromArgs,
   findWindowRectAtPoint,
   getSelectionHandles,
@@ -45,6 +46,8 @@ import {
   createMediaStudioWindowOptions,
   createRecordingBarWindowOptions,
   createRegionOverlayWindowOptions,
+  createScrollCaptureBarWindowOptions,
+  createScrollFrameOverlayWindowOptions,
   createSettingsWindowOptions,
   createStickyWindowOptions,
   createViewerWindowOptions,
@@ -59,8 +62,34 @@ import {
 import { activeThemeId, getTheme, registerThemeChangedHandler } from "./theme";
 import { openDirectImageFile, refreshGallery, setPinImageHandler, ViewerWindow } from "./ViewerWindow";
 
-type ToolId = "none" | "rect" | "circle" | "arrow" | "line" | "pen" | "step" | "mosaic" | "blur" | "text";
+type ToolId =
+  | "none"
+  | "rect"
+  | "circle"
+  | "arrow"
+  | "line"
+  | "pen"
+  | "polyline"
+  | "step"
+  | "mosaic"
+  | "blur"
+  | "inpaint"
+  | "watermark"
+  | "text";
 type OverlayStage = "idle" | "dragging" | "selected";
+
+interface ScrollCaptureStatus {
+  ok: boolean;
+  active: boolean;
+  autoRunning: boolean;
+  direction: "vertical" | "horizontal";
+  width: number;
+  height: number;
+  framesCount: number;
+  reachedEnd: boolean;
+  previewUrl: string;
+  message: string;
+}
 
 interface ColorSampleResult {
   ok: boolean;
@@ -155,16 +184,19 @@ function clampNum(v: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, v));
 }
 
-// Snipaste-style standard tool ordering + Pen / Step / Blur
+// Snipaste-style standard tool ordering + Pen / Polyline / Step / Mosaic / Blur / Inpaint / Watermark / Text
 const TOOL_ITEMS: ReadonlyArray<{ id: ToolId; label: string; icon?: typeof rectIcon; badge?: string }> = [
   { id: "rect", label: "矩形", icon: rectIcon },
   { id: "circle", label: "椭圆", icon: circleIcon },
   { id: "arrow", label: "箭头", icon: arrowIcon },
   { id: "line", label: "直线", icon: lineIcon },
   { id: "pen", label: "画笔", icon: penIcon },
+  { id: "polyline", label: "折线（右键/回车完成）", badge: "折" },
   { id: "step", label: "序号步标", badge: "①" },
   { id: "mosaic", label: "马赛克", icon: mosaicIcon },
   { id: "blur", label: "模糊", badge: "雾" },
+  { id: "inpaint", label: "智能涂抹", badge: "抹" },
+  { id: "watermark", label: "自定义水印", badge: "印" },
   { id: "text", label: "文字", icon: textIcon },
 ];
 
@@ -219,6 +251,8 @@ const hoverZone = signal<DragMode>("new");
 const annotStart = signal<{ x: number; y: number }>({ x: 0, y: 0 });
 const annotCurrent = signal<{ x: number; y: number }>({ x: 0, y: 0 });
 const freehandPoints = signal<Array<{ x: number; y: number }>>([]);
+const polylinePoints = signal<Array<{ x: number; y: number }>>([]);
+const watermarkText = signal<string>("PixWit 内部资料");
 const stepCounter = signal<number>(1);
 const isAnnotDragging = signal<boolean>(false);
 const colorSample = signal<ColorSampleResult | null>(null);
@@ -238,9 +272,23 @@ const recState = signal<{ recording: boolean; paused: boolean; elapsedSec: numbe
   paused: false,
   elapsedSec: 0,
 });
+const lastRecordedVideoPath = signal<string>("");
+const scrollState = signal<ScrollCaptureStatus>({
+  ok: false,
+  active: false,
+  autoRunning: false,
+  direction: "vertical",
+  width: 0,
+  height: 0,
+  framesCount: 0,
+  reachedEnd: false,
+  previewUrl: "",
+  message: "就绪",
+});
 const toastMessage = signal<string | null>(null);
 
 let recPollTimer: number | undefined;
+let scrollStatusPollTimer: number | undefined;
 let toastTimer: number | undefined;
 let suppressCancelRestore = false;
 
@@ -321,13 +369,15 @@ function openWindowSafely(
 ): WindowRef | null {
   try {
     const win = Window.open(component, options);
-    setTimeout(() => {
-      try {
-        PixWitCore.applyThemeIcon(activeThemeId());
-      } catch {
-        // Ignore outside native runtime
-      }
-    }, 120);
+    if (options.kind === "normal" || options.kind === "dialog") {
+      setTimeout(() => {
+        try {
+          PixWitCore.applyThemeIcon(activeThemeId());
+        } catch {
+          // Ignore outside native runtime
+        }
+      }, 120);
+    }
     return win;
   } catch (err) {
     statusHint.set(errorHint);
@@ -352,7 +402,14 @@ function closeOverlaySilently(restoreCapsule: boolean) {
   }
 }
 
+let altWStartTs = 0;
+let altWFreezeEndTs = 0;
+let altWOpenEndTs = 0;
+let altWLayoutLogged = false;
+
 function executeFreezeAndOpenOverlay(preselectFullScreen = false) {
+  altWStartTs = Date.now();
+  altWLayoutLogged = false;
   const res = parseJson<FreezeResult>(PixWitCore.freezeScreen(), {
     ok: false,
     originX: 0,
@@ -363,6 +420,7 @@ function executeFreezeAndOpenOverlay(preselectFullScreen = false) {
     elapsedMs: 0,
     error: "冻结屏幕失败",
   });
+  altWFreezeEndTs = Date.now();
   if (!res.ok) {
     statusHint.set(res.error ?? "冻结失败");
     showCapsule();
@@ -388,6 +446,7 @@ function executeFreezeAndOpenOverlay(preselectFullScreen = false) {
   undoDepth.set(0);
   stepCounter.set(1);
   freehandPoints.set([]);
+  polylinePoints.set([]);
   colorSample.set(null);
   dragMode.set("none");
   isAnnotDragging.set(false);
@@ -414,6 +473,7 @@ function executeFreezeAndOpenOverlay(preselectFullScreen = false) {
       "选区窗口打开失败",
     );
     if (overlayWin) {
+      altWOpenEndTs = Date.now();
       overlayScreenOrigin.set({ x: mb.origin.x, y: mb.origin.y });
       overlayWin.focus();
       overlayWin.on("close", () => {
@@ -480,6 +540,10 @@ function ensureRegionCommitted(): boolean {
 }
 
 function handleToggleTool(tool: ToolId) {
+  if (activeTool() === "polyline" && tool !== "polyline" && polylinePoints().length >= 2) {
+    commitPolyline();
+  }
+  polylinePoints.set([]);
   if (activeTool() === tool) {
     activeTool.set("none");
     return;
@@ -488,6 +552,52 @@ function handleToggleTool(tool: ToolId) {
     return;
   }
   activeTool.set(tool);
+}
+
+function commitPolyline() {
+  const pts = polylinePoints();
+  if (pts.length < 2) {
+    polylinePoints.set([]);
+    return;
+  }
+  if (!ensureRegionCommitted()) return;
+  const r = selRect();
+  if (r.w <= 0 || r.h <= 0 || imgWidth() <= 0 || imgHeight() <= 0) return;
+  const physPts = pts.map((pt) => [
+    clampNum(Math.round(((pt.x - r.x) / r.w) * imgWidth()), 0, imgWidth() - 1),
+    clampNum(Math.round(((pt.y - r.y) / r.h) * imgHeight()), 0, imgHeight() - 1),
+  ]);
+  const dpiScale = r.w > 0 ? imgWidth() / r.w : 1;
+  const physThickness = Math.max(1, Math.round(activeThickness() * dpiScale));
+  polylinePoints.set([]);
+  const res = parseJson<AnnotationResult>(
+    PixWitCore.addPolylineAnnotation(JSON.stringify(physPts), activeColor(), physThickness),
+    { ok: false, previewUrl: "", undoDepth: 0, elapsedMs: 0, message: "折线标注失败" },
+  );
+  if (res.ok) {
+    previewUrl.set(res.previewUrl);
+    annotatedUrl.set(res.previewUrl);
+    undoDepth.set(res.undoDepth);
+    statusHint.set(res.message);
+  } else {
+    statusHint.set(res.message);
+  }
+}
+
+function applyWatermarkNow() {
+  if (!ensureRegionCommitted()) return;
+  const res = parseJson<AnnotationResult>(
+    PixWitCore.addWatermarkAnnotation(watermarkText(), activeColor(), 26, 220),
+    { ok: false, previewUrl: "", undoDepth: 0, elapsedMs: 0, message: "水印失败" },
+  );
+  if (res.ok) {
+    previewUrl.set(res.previewUrl);
+    annotatedUrl.set(res.previewUrl);
+    undoDepth.set(res.undoDepth);
+    statusHint.set(res.message);
+  } else {
+    statusHint.set(res.message);
+  }
 }
 
 function handleUndo() {
@@ -672,6 +782,122 @@ function handleOverlayRecord() {
   setTimeout(() => startScreenRecording(rx, ry, rw, rh), 80);
 }
 
+function stopScrollStatusPoller() {
+  if (scrollStatusPollTimer !== undefined) {
+    clearInterval(scrollStatusPollTimer);
+    scrollStatusPollTimer = undefined;
+  }
+}
+
+function startScrollStatusPoller() {
+  stopScrollStatusPoller();
+  scrollStatusPollTimer = setInterval(() => {
+    const prev = scrollState();
+    const res = parseJson<ScrollCaptureStatus>(PixWitCore.getScrollCaptureStatus(), {
+      ...prev,
+      ok: false,
+      active: false,
+      autoRunning: false,
+    });
+    scrollState.set(res);
+    if (!res.active) {
+      stopScrollStatusPoller();
+    }
+  }, 150);
+}
+
+function stepScrollFrame(autoWheel: boolean) {
+  const curDir = scrollState().direction;
+  const res = parseJson<ScrollCaptureStatus>(PixWitCore.stepScrollCapture(autoWheel, curDir), {
+    ok: false,
+    active: false,
+    autoRunning: false,
+    direction: curDir,
+    width: scrollState().width,
+    height: scrollState().height,
+    framesCount: scrollState().framesCount,
+    reachedEnd: false,
+    previewUrl: "",
+    message: "采集滚动帧失败",
+  });
+  scrollState.set(res);
+  if (!res.active) {
+    stopScrollStatusPoller();
+  }
+}
+
+function toggleAutoScroll() {
+  const next = !scrollState().autoRunning;
+  const res = parseJson<ScrollCaptureStatus>(PixWitCore.setScrollAutoMode(next), {
+    ...scrollState(),
+    autoRunning: false,
+  });
+  scrollState.set(res);
+}
+
+function startScrollCaptureFlow(
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  logicalBox: { x: number; y: number; w: number; h: number },
+) {
+  stopScrollStatusPoller();
+  const res = parseJson<ScrollCaptureStatus>(PixWitCore.startScrollCapture(x, y, w, h, "vertical"), {
+    ok: false,
+    active: false,
+    autoRunning: false,
+    direction: "vertical",
+    width: 0,
+    height: 0,
+    framesCount: 0,
+    reachedEnd: false,
+    previewUrl: "",
+    message: "长截图启动失败",
+  });
+  if (!res.ok) {
+    statusHint.set(res.message);
+    showCapsule();
+    return;
+  }
+  scrollState.set(res);
+  startScrollStatusPoller();
+  if (isAvailable) {
+    openWindowSafely(
+      ScrollFrameOverlay,
+      createScrollFrameOverlayWindowOptions(logicalBox.x, logicalBox.y, logicalBox.w, logicalBox.h),
+      "长截图范围框打开失败",
+    );
+    const primary = displays().find((d) => d.primary) ?? displays()[0];
+    const vb = primary?.visibleBounds ?? { origin: { x: 0, y: 0 }, size: { width: 1280, height: 720 } };
+    const barW = 568;
+    const barH = 58;
+    const barX = Math.max(vb.origin.x + 12, Math.min(vb.origin.x + vb.size.width - barW - 12, Math.round(logicalBox.x + (logicalBox.w - barW) / 2)));
+    const belowY = Math.round(logicalBox.y + logicalBox.h + 14);
+    const aboveY = Math.round(logicalBox.y - barH - 14);
+    const barY =
+      belowY + barH <= vb.origin.y + vb.size.height - 8
+        ? belowY
+        : Math.max(vb.origin.y + 12, aboveY);
+    openWindowSafely(ScrollCaptureBarView, createScrollCaptureBarWindowOptions({ x: barX, y: barY }), "长截图控制条打开失败");
+  }
+}
+
+function handleOverlayScroll() {
+  const r = selRect();
+  const ob = overlayBounds();
+  const origin = overlayScreenOrigin();
+  const sx = ob.width > 0 ? frozenWidth() / ob.width : 1;
+  const sy = ob.height > 0 ? frozenHeight() / ob.height : 1;
+  const rx = frozenOriginX() + Math.round(r.x * sx);
+  const ry = frozenOriginY() + Math.round(r.y * sy);
+  const rw = Math.max(48, Math.round(r.w * sx));
+  const rh = Math.max(48, Math.round(r.h * sy));
+  const logicalBox = { x: origin.x + r.x, y: origin.y + r.y, w: r.w, h: r.h };
+  closeOverlaySilently(false);
+  setTimeout(() => startScrollCaptureFlow(rx, ry, rw, rh, logicalBox), 80);
+}
+
 function handleOverlayOcr() {
   if (!ensureRegionCommitted()) {
     return;
@@ -828,6 +1054,7 @@ function openSettingsWindow() {
 function syncTrayMenu() {
   if (!isAvailable) return;
   const theme = getTheme();
+  const latestRec = lastRecordedVideoPath();
   Tray.set({
     icon: theme.brandIcon,
     tooltip: "PixWit · Alt+W 截图",
@@ -837,6 +1064,7 @@ function syncTrayMenu() {
       { label: "剪贴板直贴为贴图", onSelect: pinClipboardToSticky },
       { label: "录屏：当前显示器", onSelect: () => startFullscreenRecording("cursor") },
       { label: "录屏：全跨屏虚拟桌面", onSelect: () => startFullscreenRecording("virtual") },
+      ...(latestRec ? [{ label: "定位最近录屏", onSelect: () => PixWitCore.revealImageFile(latestRec) }] : []),
       { label: "视频剪辑 / GIF 导出", onSelect: () => openMediaStudio() },
       { label: "历史画廊 / 图片查看器", onSelect: openGalleryViewer },
       { label: "偏好设置", onSelect: openSettingsWindow },
@@ -924,6 +1152,8 @@ function initDesktopIntegrations() {
     if (recState().recording) {
       PixWitCore.stopRecording();
     }
+    stopScrollStatusPoller();
+    PixWitCore.cancelScrollCapture();
     if (pendingOpenTimer !== undefined) {
       clearInterval(pendingOpenTimer);
       pendingOpenTimer = undefined;
@@ -935,10 +1165,13 @@ function initDesktopIntegrations() {
 // 1. 迷你悬浮胶囊（48×92 烟熏玻璃入口，无 DWM 矩形毛玻璃底角）
 function MainCapsuleView() {
   initDesktopIntegrations();
-  const T = getTheme();
 
   return (
-    <View
+    <View style={{ flex: 1 }}>
+      {(() => {
+        const T = getTheme();
+        return (
+          <View
       style={{
         flex: 1,
         backgroundColor: T.glassSurface,
@@ -1016,6 +1249,9 @@ function MainCapsuleView() {
         <Image src={closeIcon} style={{ width: 10, height: 10, tintColor: T.textSecondary }} />
       </Button>
     </View>
+        );
+      })()}
+    </View>
   );
 }
 
@@ -1052,7 +1288,15 @@ function RegionSelectorOverlay() {
       const tool = activeTool();
 
       if (overlayStage() === "selected" && tool !== "none") {
+        if (tool === "watermark") {
+          return;
+        }
         if (e.locationX >= r.x && e.locationX <= r.x + r.w && e.locationY >= r.y && e.locationY <= r.y + r.h) {
+          if (tool === "polyline") {
+            polylinePoints.update((pts) => [...pts, { x: e.locationX, y: e.locationY }]);
+            annotCurrent.set({ x: e.locationX, y: e.locationY });
+            return;
+          }
           dragMode.set("annotate");
           annotStart.set({ x: e.locationX, y: e.locationY });
           annotCurrent.set({ x: e.locationX, y: e.locationY });
@@ -1158,6 +1402,12 @@ function RegionSelectorOverlay() {
           const stepNum = stepCounter();
           rawResult = PixWitCore.applyAnnotation("step", p2x, p2y, p2x, p2y, activeColor(), stepNum);
           stepCounter.set(stepNum + 1);
+        } else if (tool === "inpaint") {
+          const ix = Math.min(p1x, p2x);
+          const iy = Math.min(p1y, p2y);
+          const iw = Math.max(4, Math.abs(p2x - p1x));
+          const ih = Math.max(4, Math.abs(p2y - p1y));
+          rawResult = PixWitCore.addInpaintSmudge(ix, iy, iw, ih);
         } else if (tool === "text") {
           rawResult = PixWitCore.applyTextAnnotation(p2x, p2y, annotationText(), activeColor(), physFontSize);
         } else {
@@ -1221,13 +1471,18 @@ function RegionSelectorOverlay() {
   const r = () => selRect();
   const ob = () => overlayBounds();
   const showToolbar = () => stage() === "selected" && r().w >= 12 && r().h >= 12;
-  const subBarW = () => (activeTool() === "text" ? 420 : 252);
+  const subBarW = () => {
+    const t = activeTool();
+    if (t === "text" || t === "watermark") return 420;
+    if (t === "polyline") return 340;
+    return 252;
+  };
   const barLayout = () =>
     computeFloatingBarLayout(
       r(),
       ob().width,
       ob().height,
-      658,
+      820,
       40,
       subBarW(),
       34,
@@ -1251,16 +1506,22 @@ function RegionSelectorOverlay() {
           if (overlayOcrText() !== null) {
             overlayOcrText.set(null);
           } else if (activeTool() !== "none") {
+            polylinePoints.set([]);
             activeTool.set("none");
           } else if (stage() === "selected") {
             selRect.set({ x: 0, y: 0, w: 0, h: 0 });
             regionCommitted.set(false);
             annotatedUrl.set("");
             undoDepth.set(0);
+            polylinePoints.set([]);
             overlayStage.set("idle");
           } else {
             handleCancelRegion();
           }
+          return;
+        }
+        if (activeTool() === "polyline" && polylinePoints().length >= 2 && e.key === "Enter") {
+          commitPolyline();
           return;
         }
         if (mod && (e.key === "z" || e.key === "Z") && undoDepth() > 0) {
@@ -1289,6 +1550,13 @@ function RegionSelectorOverlay() {
         }
       }}
       onLayout={(e) => {
+        if (!altWLayoutLogged && altWStartTs > 0) {
+          altWLayoutLogged = true;
+          const now = Date.now();
+          PixWitCore.logViewerEvent(
+            `alt_w_e2e: freeze_ffi=${altWFreezeEndTs - altWStartTs}ms open_win=${Math.max(0, altWOpenEndTs - altWFreezeEndTs)}ms first_layout=${Math.max(0, now - altWOpenEndTs)}ms total=${now - altWStartTs}ms`,
+          );
+        }
         overlayBounds.set({ width: e.bounds.size.width, height: e.bounds.size.height });
         const origin = Window.get("region-selector")?.state()?.bounds.origin;
         if (origin) {
@@ -1300,6 +1568,7 @@ function RegionSelectorOverlay() {
       {frozenUrl() ? (
         <Image
           src={frozenUrl()}
+          fadeDuration={0}
           onError={(e) => statusHint.set(`冻结画面加载失败: ${e.message}`)}
           style={{ position: "absolute", left: 0, top: 0, width: "100%", height: "100%", objectFit: "fill" }}
         />
@@ -1341,13 +1610,19 @@ function RegionSelectorOverlay() {
         }}
         onAuxClick={(e) => {
           if (e.button !== "right") return;
+          if (activeTool() === "polyline" && polylinePoints().length >= 2) {
+            commitPolyline();
+            return;
+          }
           if (activeTool() !== "none") {
+            polylinePoints.set([]);
             activeTool.set("none");
           } else if (stage() === "selected") {
             selRect.set({ x: 0, y: 0, w: 0, h: 0 });
             regionCommitted.set(false);
             annotatedUrl.set("");
             undoDepth.set(0);
+            polylinePoints.set([]);
             overlayStage.set("idle");
           } else {
             handleCancelRegion();
@@ -1457,8 +1732,11 @@ function RegionSelectorOverlay() {
           );
         })()}
 
-        {/* 所见即所得实时标注预览层（支持箭头/直线/椭圆/矩形/马赛克/文字） */}
-        {isAnnotDragging() && activeTool() !== "none" && r().w > 0 && r().h > 0 ? (
+        {/* 所见即所得实时标注预览层（支持箭头/直线/椭圆/矩形/画笔/折线/涂抹/马赛克/文字） */}
+        {(isAnnotDragging() || (activeTool() === "polyline" && polylinePoints().length > 0)) &&
+        activeTool() !== "none" &&
+        r().w > 0 &&
+        r().h > 0 ? (
           <View
             style={{
               position: "absolute",
@@ -1536,6 +1814,32 @@ function RegionSelectorOverlay() {
                     }
                     cx.stroke();
                   }
+                } else if (tool === "polyline") {
+                  const pts = polylinePoints();
+                  if (pts.length > 0) {
+                    cx.beginPath();
+                    cx.moveTo(pts[0].x - box.x, pts[0].y - box.y);
+                    for (let i = 1; i < pts.length; i += 1) {
+                      cx.lineTo(pts[i].x - box.x, pts[i].y - box.y);
+                    }
+                    cx.stroke();
+                    for (const pt of pts) {
+                      cx.beginPath();
+                      cx.arc(pt.x - box.x, pt.y - box.y, 4, 0, Math.PI * 2);
+                      cx.fill();
+                    }
+                  }
+                } else if (tool === "inpaint") {
+                  const left = Math.min(x1, x2);
+                  const top = Math.min(y1, y2);
+                  const mw = Math.max(1, Math.abs(x2 - x1));
+                  const mh = Math.max(1, Math.abs(y2 - y1));
+                  cx.fillStyle = "rgba(52, 211, 153, 0.22)";
+                  cx.fillRect(left, top, mw, mh);
+                  cx.setLineDash([4, 3]);
+                  cx.strokeStyle = "#34D399";
+                  cx.lineWidth = 1.5;
+                  cx.strokeRect(left, top, mw, mh);
                 } else if (tool === "step") {
                   const rBadge = 14;
                   cx.beginPath();
@@ -1854,6 +2158,28 @@ function RegionSelectorOverlay() {
                 </View>
                 <Text style={{ color: "#FDA4AF", fontSize: 11.5, fontWeight: "600" }}>录屏</Text>
               </Button>
+
+              <Button
+                onPress={handleOverlayScroll}
+                tooltip="沿选区滚动采集长截图（纵/横）"
+                accessibilityLabel="滚动长截图"
+                hoverStyle={{ backgroundColor: "rgba(52, 211, 153, 0.22)" }}
+                activeStyle={{ transform: [{ scale: 0.94 }] }}
+                style={{
+                  height: 28,
+                  paddingLeft: 8,
+                  paddingRight: 9,
+                  borderRadius: 7,
+                  backgroundColor: "rgba(52, 211, 153, 0.12)",
+                  borderWidth: 1,
+                  borderColor: "rgba(52, 211, 153, 0.30)",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  ...BTN_TRANSITION,
+                }}
+              >
+                <Text style={{ color: "#6EE7B7", fontSize: 11.5, fontWeight: "600" }}>长截图</Text>
+              </Button>
             </View>
 
             {/* 贴图 / 保存 / 关闭 */}
@@ -2024,7 +2350,7 @@ function RegionSelectorOverlay() {
                 boxShadow: [{ x: 0, y: 6, blur: 16, color: "rgba(0, 0, 0, 0.42)" }],
               }}
             >
-              {activeTool() !== "text" && activeTool() !== "step" ? (
+              {activeTool() !== "text" && activeTool() !== "step" && activeTool() !== "inpaint" && activeTool() !== "watermark" ? (
                 <>
                   {THICKNESS_DOTS.map((opt) => {
                     const selected = activeThickness() === opt.value;
@@ -2079,6 +2405,67 @@ function RegionSelectorOverlay() {
                   />
                 );
               })}
+
+              {activeTool() === "polyline" ? (
+                <>
+                  <View style={{ width: 1, height: 15, backgroundColor: "rgba(255, 255, 255, 0.12)" }} />
+                  <Text style={{ color: T.textSecondary, fontSize: 10.5 }}>
+                    {`顶点 ${polylinePoints().length}`}
+                  </Text>
+                  <Button
+                    onPress={commitPolyline}
+                    disabled={polylinePoints().length < 2}
+                    hoverStyle={{ backgroundColor: T.accentHover }}
+                    style={{
+                      height: 22,
+                      paddingLeft: 8,
+                      paddingRight: 8,
+                      borderRadius: 5,
+                      backgroundColor: polylinePoints().length >= 2 ? T.accentSolid : T.bgSubtle,
+                      justifyContent: "center",
+                    }}
+                  >
+                    <Text style={{ color: "#FFFFFF", fontSize: 10.5, fontWeight: "600" }}>完成折线</Text>
+                  </Button>
+                </>
+              ) : null}
+
+              {activeTool() === "watermark" ? (
+                <>
+                  <View style={{ width: 1, height: 15, backgroundColor: "rgba(255, 255, 255, 0.12)" }} />
+                  <Input
+                    value={watermarkText()}
+                    placeholder="输入平铺水印文字"
+                    onChange={(e) => watermarkText.set(e.value)}
+                    style={{
+                      width: 136,
+                      height: 24,
+                      backgroundColor: "rgba(255, 255, 255, 0.08)",
+                      borderRadius: 5,
+                      borderWidth: 1,
+                      borderColor: T.borderHairline,
+                      paddingLeft: 7,
+                      paddingRight: 7,
+                      fontSize: 11,
+                      color: T.textPrimary,
+                    }}
+                  />
+                  <Button
+                    onPress={applyWatermarkNow}
+                    hoverStyle={{ backgroundColor: T.accentHover }}
+                    style={{
+                      height: 24,
+                      paddingLeft: 8,
+                      paddingRight: 8,
+                      borderRadius: 5,
+                      backgroundColor: T.accentSolid,
+                      justifyContent: "center",
+                    }}
+                  >
+                    <Text style={{ color: "#FFFFFF", fontSize: 10.5, fontWeight: "600" }}>铺设水印</Text>
+                  </Button>
+                </>
+              ) : null}
 
               {activeTool() === "text" ? (
                 <>
@@ -2152,7 +2539,32 @@ function RegionSelectorOverlay() {
 // 3. 桌面置顶贴图：与原截屏位置 1:1 衔接的无边框浮图 + 滚轮缩放窗口 + 双击关闭
 let lastStickyTapTs = 0;
 let lastStickyTapPos = { x: 0, y: 0 };
-let stickyDragAnchor = { x: 0, y: 0 };
+let stickyDragStart: {
+  winX: number;
+  winY: number;
+  cursorX: number;
+  cursorY: number;
+  scale: number;
+  lastSentX: number;
+  lastSentY: number;
+} | null = null;
+
+function findDisplayScaleAtLogicalOrigin(x: number, y: number): number {
+  if (!isAvailable) return 1;
+  const list = displays();
+  if (list.length === 0) return 1;
+  const matched =
+    list.find(
+      (d) =>
+        x >= d.bounds.origin.x - 40 &&
+        x <= d.bounds.origin.x + d.bounds.size.width + 40 &&
+        y >= d.bounds.origin.y - 40 &&
+        y <= d.bounds.origin.y + d.bounds.size.height + 40,
+    ) ??
+    list.find((d) => d.primary) ??
+    list[0];
+  return matched?.scaleFactor || 1;
+}
 
 function applyStickyZoom(nextZoom: number) {
   const clamped = Math.round(clampNum(nextZoom, 0.25, 3.0) * 100) / 100;
@@ -2166,7 +2578,6 @@ function applyStickyZoom(nextZoom: number) {
 }
 
 function StickyNoteView() {
-  const T = getTheme();
   const cycleOpacity = () => {
     const cur = stickyOpacity();
     if (cur > 0.9) stickyOpacity.set(0.85);
@@ -2182,6 +2593,7 @@ function StickyNoteView() {
       const dist = Math.hypot(e.locationX - lastStickyTapPos.x, e.locationY - lastStickyTapPos.y);
       if (now - lastStickyTapTs <= 320 && dist <= 12) {
         lastStickyTapTs = 0;
+        stickyDragStart = null;
         if (isAvailable) {
           Window.get("sticky-note")?.close();
         }
@@ -2189,24 +2601,57 @@ function StickyNoteView() {
       }
       lastStickyTapTs = now;
       lastStickyTapPos = { x: e.locationX, y: e.locationY };
-      stickyDragAnchor = { x: e.locationX, y: e.locationY };
-    },
-    onPanResponderMove: (e) => {
       if (!isAvailable) return;
       const win = Window.get("sticky-note");
       const origin = win?.state()?.bounds.origin;
       if (!origin) return;
-      const dx = Math.round(e.locationX - stickyDragAnchor.x);
-      const dy = Math.round(e.locationY - stickyDragAnchor.y);
-      if (dx !== 0 || dy !== 0) {
-        win.setBounds({ origin: { x: origin.x + dx, y: origin.y + dy } });
+      const cursor = parseJson<{ x: number; y: number }>(PixWitCore.getCursorScreenPos(), { x: 0, y: 0 });
+      const scale = findDisplayScaleAtLogicalOrigin(origin.x, origin.y);
+      stickyDragStart = {
+        winX: origin.x,
+        winY: origin.y,
+        cursorX: cursor.x,
+        cursorY: cursor.y,
+        scale,
+        lastSentX: origin.x,
+        lastSentY: origin.y,
+      };
+    },
+    onPanResponderMove: () => {
+      if (!stickyDragStart || !isAvailable) return;
+      const win = Window.get("sticky-note");
+      if (!win) return;
+      const cur = parseJson<{ x: number; y: number }>(PixWitCore.getCursorScreenPos(), {
+        x: stickyDragStart.cursorX,
+        y: stickyDragStart.cursorY,
+      });
+      const next = computeStickyDragOrigin(
+        { x: stickyDragStart.winX, y: stickyDragStart.winY },
+        { x: stickyDragStart.cursorX, y: stickyDragStart.cursorY },
+        cur,
+        stickyDragStart.scale,
+      );
+      if (next.x !== stickyDragStart.lastSentX || next.y !== stickyDragStart.lastSentY) {
+        stickyDragStart.lastSentX = next.x;
+        stickyDragStart.lastSentY = next.y;
+        win.setBounds({ origin: next });
       }
+    },
+    onPanResponderRelease: () => {
+      stickyDragStart = null;
+    },
+    onPanResponderTerminate: () => {
+      stickyDragStart = null;
     },
   });
 
   return (
-    <View
-      onMouseEnter={() => stickyHover.set(true)}
+    <View style={{ flex: 1 }}>
+      {(() => {
+        const T = getTheme();
+        return (
+          <View
+            onMouseEnter={() => stickyHover.set(true)}
       onMouseLeave={() => stickyHover.set(false)}
       onWheel={(e) => {
         const step = e.delta.y < 0 ? 0.1 : -0.1;
@@ -2353,12 +2798,14 @@ function StickyNoteView() {
         </View>
       ) : null}
     </View>
+        );
+      })()}
+    </View>
   );
 }
 
 // 4. 紧凑录屏控制悬浮胶囊（时间 + 暂停 + 停止剪辑）
 function RecordingBarView() {
-  const T = getTheme();
   const formatClock = (sec: number) => {
     const m = Math.floor(sec / 60);
     const s = sec % 60;
@@ -2366,8 +2813,12 @@ function RecordingBarView() {
   };
 
   return (
-    <View
-      desktop={{ windowDrag: true }}
+    <View style={{ flex: 1 }}>
+      {(() => {
+        const T = getTheme();
+        return (
+          <View
+            desktop={{ windowDrag: true }}
       style={{
         flex: 1,
         backgroundColor: T.glassToolbar,
@@ -2444,8 +2895,10 @@ function RecordingBarView() {
             }
             showCapsule();
             if (res.ok && res.filePath) {
+              lastRecordedVideoPath.set(res.filePath);
               statusHint.set("录屏已保存");
-              openMediaStudio(res.filePath);
+              PixWitCore.revealImageFile(res.filePath);
+              syncTrayMenu();
             } else {
               statusHint.set(res.message);
             }
@@ -2463,6 +2916,239 @@ function RecordingBarView() {
           <Text style={{ color: "#FFFFFF", fontSize: 11, fontWeight: "600" }}>停止</Text>
         </Button>
       </View>
+    </View>
+        );
+      })()}
+    </View>
+  );
+}
+
+// 5a. 滚动长截图四角范围框（点击/滚轮完全穿透，位于截屏选区外侧 6px 不污染画面）
+function ScrollFrameOverlay() {
+  return (
+    <View style={{ flex: 1, pointerEvents: "none" }}>
+      {(() => {
+        const T = getTheme();
+        const arm = 22;
+        const thick = 3;
+        const accent = T.accentHover;
+        return (
+          <View
+            style={{
+              flex: 1,
+              position: "relative",
+              borderWidth: 1,
+              borderColor: T.borderActiveViolet,
+              borderRadius: 4,
+              pointerEvents: "none",
+            }}
+          >
+            {/* 左上 L 角 */}
+            <View style={{ position: "absolute", left: 0, top: 0, width: arm, height: thick, backgroundColor: accent }} />
+            <View style={{ position: "absolute", left: 0, top: 0, width: thick, height: arm, backgroundColor: accent }} />
+            {/* 右上 L 角 */}
+            <View style={{ position: "absolute", right: 0, top: 0, width: arm, height: thick, backgroundColor: accent }} />
+            <View style={{ position: "absolute", right: 0, top: 0, width: thick, height: arm, backgroundColor: accent }} />
+            {/* 左下 L 角 */}
+            <View style={{ position: "absolute", left: 0, bottom: 0, width: arm, height: thick, backgroundColor: accent }} />
+            <View style={{ position: "absolute", left: 0, bottom: 0, width: thick, height: arm, backgroundColor: accent }} />
+            {/* 右下 L 角 */}
+            <View style={{ position: "absolute", right: 0, bottom: 0, width: arm, height: thick, backgroundColor: accent }} />
+            <View style={{ position: "absolute", right: 0, bottom: 0, width: thick, height: arm, backgroundColor: accent }} />
+          </View>
+        );
+      })()}
+    </View>
+  );
+}
+
+// 5b. 滚动长截图控制条（后台自动监听手动滚屏 + 三重安全自动滚 + 实时拼接尺寸 + 完成贴图/复制）
+function ScrollCaptureBarView() {
+  const closeScrollBar = (restore: boolean) => {
+    stopScrollStatusPoller();
+    if (isAvailable) {
+      Window.get("scroll-frame")?.close();
+      Window.get("scroll-bar")?.close();
+    }
+    if (restore) {
+      showCapsule();
+    }
+  };
+
+  const completeAndOutput = (asSticky: boolean) => {
+    stopScrollStatusPoller();
+    const res = parseJson<ScrollCaptureStatus>(PixWitCore.finishScrollCapture(), {
+      ok: false,
+      active: false,
+      autoRunning: false,
+      direction: scrollState().direction,
+      width: 0,
+      height: 0,
+      framesCount: 0,
+      reachedEnd: true,
+      previewUrl: "",
+      message: "完成长截图失败",
+    });
+    closeScrollBar(!asSticky);
+    if (!res.ok) {
+      statusHint.set(res.message);
+      showCapsule();
+      return;
+    }
+    if (asSticky) {
+      const displayScale = findDisplayScaleAtLogicalOrigin(0, 0);
+      const disp = isAvailable ? displays().find((d) => d.primary) ?? displays()[0] : undefined;
+      const maxW = Math.max(320, (disp?.visibleBounds.size.width ?? 1280) - 80);
+      const maxH = Math.max(240, (disp?.visibleBounds.size.height ?? 720) - 80);
+      const rawW = Math.max(80, Math.round(res.width / displayScale));
+      const rawH = Math.max(60, Math.round(res.height / displayScale));
+      const fitScale = Math.min(1, maxW / rawW, maxH / rawH);
+      const sw = Math.max(100, Math.round(rawW * fitScale));
+      const sh = Math.max(80, Math.round(rawH * fitScale));
+
+      imgWidth.set(res.width);
+      imgHeight.set(res.height);
+      previewUrl.set(res.previewUrl);
+      annotatedUrl.set(res.previewUrl);
+      stickyBaseSize.set({ width: sw, height: sh });
+      stickyZoom.set(1.0);
+      stickyOpacity.set(1.0);
+      stickyHover.set(false);
+      if (isAvailable) {
+        openWindowSafely(StickyNoteView, createStickyWindowOptions(180, 100, sw, sh), "长截图贴图失败");
+      }
+      statusHint.set(res.message);
+    } else {
+      PixWitCore.copyLastCapture();
+      statusHint.set(`已复制长截图 ${res.width}×${res.height}`);
+    }
+  };
+
+  return (
+    <View
+      style={{ flex: 1 }}
+      onKeyDown={(e) => {
+        if (e.key === "Escape") {
+          if (scrollState().autoRunning) {
+            toggleAutoScroll();
+          } else {
+            PixWitCore.cancelScrollCapture();
+            closeScrollBar(true);
+          }
+        }
+      }}
+    >
+      {(() => {
+        const T = getTheme();
+        const st = scrollState();
+        const modeTag = st.autoRunning ? "自动滚中 · ESC停" : st.reachedEnd ? "已到底部" : "手动滚自动拼";
+        return (
+          <View
+            desktop={{ windowDrag: true }}
+            style={{
+              flex: 1,
+              backgroundColor: T.glassToolbar,
+              borderRadius: 12,
+              borderWidth: 1,
+              borderColor: st.autoRunning ? "#F59E0B" : T.borderActiveViolet,
+              paddingLeft: 10,
+              paddingRight: 10,
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 8,
+            }}
+          >
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 7, flex: 1, minWidth: 0 }}>
+              <Button
+                onPress={() => {
+                  const nextDir = st.direction === "vertical" ? "horizontal" : "vertical";
+                  const updated = parseJson<ScrollCaptureStatus>(
+                    PixWitCore.setScrollDirection(nextDir),
+                    { ...st, direction: nextDir },
+                  );
+                  scrollState.set(updated);
+                }}
+                hoverStyle={{ backgroundColor: T.ghostHover }}
+                style={{
+                  height: 28,
+                  paddingLeft: 8,
+                  paddingRight: 8,
+                  borderRadius: 6,
+                  backgroundColor: T.bgSubtle,
+                  justifyContent: "center",
+                }}
+              >
+                <Text style={{ color: T.violetTint, fontSize: 11, fontWeight: "600" }}>
+                  {st.direction === "vertical" ? "纵向" : "横向"}
+                </Text>
+              </Button>
+              <View style={{ flexDirection: "column", flex: 1, minWidth: 0, gap: 1 }}>
+                <Text
+                  style={{ color: T.textPrimary, fontSize: 11.5, fontWeight: "600", fontVariant: ["tabular-nums"] }}
+                >
+                  {`${st.width}×${st.height} · ${st.framesCount}帧`}
+                </Text>
+                <Text
+                  style={{ color: st.autoRunning ? "#FCD34D" : T.textMuted, fontSize: 10 }}
+                >
+                  {modeTag}
+                </Text>
+              </View>
+            </View>
+
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
+              <Button
+                onPress={toggleAutoScroll}
+                hoverStyle={{ backgroundColor: T.ghostHover }}
+                style={{
+                  height: 28,
+                  paddingLeft: 8,
+                  paddingRight: 8,
+                  borderRadius: 6,
+                  backgroundColor: st.autoRunning ? "rgba(245, 158, 11, 0.28)" : T.bgSubtle,
+                  justifyContent: "center",
+                }}
+              >
+                <Text style={{ color: st.autoRunning ? "#FCD34D" : T.textPrimary, fontSize: 11, fontWeight: st.autoRunning ? "600" : "400" }}>
+                  {st.autoRunning ? "停止滚" : "自动滚"}
+                </Text>
+              </Button>
+              <Button
+                onPress={() => stepScrollFrame(false)}
+                hoverStyle={{ backgroundColor: T.ghostHover }}
+                style={{ height: 28, paddingLeft: 7, paddingRight: 7, borderRadius: 6, backgroundColor: T.bgSubtle, justifyContent: "center" }}
+              >
+                <Text style={{ color: T.textSecondary, fontSize: 11 }}>+1帧</Text>
+              </Button>
+              <Button
+                onPress={() => completeAndOutput(true)}
+                hoverStyle={{ backgroundColor: T.ghostHover }}
+                style={{ height: 28, paddingLeft: 8, paddingRight: 8, borderRadius: 6, backgroundColor: T.accentSoftBg, justifyContent: "center" }}
+              >
+                <Text style={{ color: T.textPrimary, fontSize: 11 }}>贴图</Text>
+              </Button>
+              <Button
+                onPress={() => completeAndOutput(false)}
+                hoverStyle={{ backgroundColor: T.accentHover }}
+                style={{ height: 28, paddingLeft: 9, paddingRight: 9, borderRadius: 6, backgroundColor: T.accentSolid, justifyContent: "center" }}
+              >
+                <Text style={{ color: "#FFFFFF", fontSize: 11, fontWeight: "600" }}>完成复制</Text>
+              </Button>
+              <Button
+                onPress={() => {
+                  PixWitCore.cancelScrollCapture();
+                  closeScrollBar(true);
+                }}
+                hoverStyle={{ backgroundColor: T.dangerHover }}
+                style={{ height: 28, paddingLeft: 7, paddingRight: 7, borderRadius: 6, justifyContent: "center" }}
+              >
+                <Text style={{ color: T.dangerText, fontSize: 11 }}>取消</Text>
+              </Button>
+            </View>
+          </View>
+        );
+      })()}
     </View>
   );
 }

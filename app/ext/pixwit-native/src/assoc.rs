@@ -174,13 +174,42 @@ mod win_reg {
         }
     }
 
+    fn is_dev_host_exe(exe_path: &str) -> bool {
+        let lower = exe_path.trim().to_ascii_lowercase();
+        lower.contains("\\.nsh\\")
+            || lower.ends_with("nsh-host.exe")
+            || lower.contains("\\target\\debug\\")
+    }
+
+    pub(crate) fn command_target_is_existing_pixwit(cmd: &str) -> bool {
+        let trimmed = cmd.trim();
+        let exe_part = if let Some(rest) = trimmed.strip_prefix('"') {
+            rest.split('"').next().unwrap_or("")
+        } else {
+            trimmed.split_whitespace().next().unwrap_or("")
+        };
+        let path = std::path::Path::new(exe_part);
+        let is_pixwit_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("pixwit.exe"));
+        is_pixwit_name && path.is_file()
+    }
+
     pub fn get_file_associations() -> FileAssocStatus {
         let exe_path = current_exe_path_string();
+        let dev_mode = is_dev_host_exe(&exe_path);
         let prog_cmd_ok = reg_get_sz(&format!("Software\\Classes\\{PROG_ID}\\shell\\open\\command"), None)
-            .map(|cmd| command_matches_current_exe(&cmd, &exe_path))
+            .map(|cmd| {
+                command_matches_current_exe(&cmd, &exe_path)
+                    || (dev_mode && command_target_is_existing_pixwit(&cmd))
+            })
             .unwrap_or(false);
         let app_cmd_ok = reg_get_sz("Software\\Classes\\Applications\\PixWit.exe\\shell\\open\\command", None)
-            .map(|cmd| command_matches_current_exe(&cmd, &exe_path))
+            .map(|cmd| {
+                command_matches_current_exe(&cmd, &exe_path)
+                    || (dev_mode && command_target_is_existing_pixwit(&cmd))
+            })
             .unwrap_or(false);
 
         let entries = SUPPORTED_IMAGE_EXTS
@@ -391,9 +420,21 @@ mod win_reg {
 }
 
 pub fn extract_image_arg_from_list(args: &[String], cwd: Option<&Path>) -> Option<String> {
-    for raw in args {
-        let candidate = raw.trim().trim_matches(|c| c == '"' || c == '\'');
-        if candidate.is_empty() || candidate.starts_with('-') {
+    let mut i = 0;
+    while i < args.len() {
+        let candidate = args[i].trim().trim_matches(|c| c == '"' || c == '\'');
+        i += 1;
+        if candidate.is_empty() {
+            continue;
+        }
+        if candidate.starts_with('-') {
+            let lower_flag = candidate.to_ascii_lowercase();
+            if matches!(
+                lower_flag.as_str(),
+                "--icon" | "--dev-server" | "--app-id" | "--name" | "-i"
+            ) {
+                i += 1;
+            }
             continue;
         }
         let lower = candidate.to_ascii_lowercase();
@@ -544,5 +585,31 @@ mod tests {
             "\"C:\\Other\\PixWit.exe\" \"%1\"",
             "D:\\Proj\\PixWit_2开\\app\\.nsh\\out\\PixWit\\PixWit.exe"
         ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_command_target_is_existing_pixwit() {
+        let base = std::env::temp_dir().join("pixwit_assoc_target_test");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let real_pixwit = base.join("PixWit.exe");
+        let other_app = base.join("OtherViewer.exe");
+        fs::write(&real_pixwit, b"stub").unwrap();
+        fs::write(&other_app, b"stub").unwrap();
+
+        assert!(win_reg::command_target_is_existing_pixwit(&format!(
+            "\"{}\" \"%1\"",
+            real_pixwit.to_string_lossy()
+        )));
+        assert!(!win_reg::command_target_is_existing_pixwit(&format!(
+            "\"{}\" \"%1\"",
+            other_app.to_string_lossy()
+        )));
+        assert!(!win_reg::command_target_is_existing_pixwit(
+            "\"C:\\NonExistent\\PixWit.exe\" \"%1\""
+        ));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -155,6 +155,53 @@ export function createRecordingBarWindowOptions(): WindowOptions {
   };
 }
 
+export function createScrollCaptureBarWindowOptions(pos?: { x: number; y: number }): WindowOptions {
+  return {
+    id: "scroll-bar",
+    title: "PixWit · 长截图控制条",
+    kind: "panel",
+    frame: "none",
+    level: "floating",
+    transparent: true,
+    backdrop: "none",
+    shadow: false,
+    resizable: false,
+    movable: true,
+    focusable: true,
+    activate: false,
+    closeOnEscape: false,
+    defaultSize: { width: 568, height: 58 },
+    defaultPosition: pos ?? { x: 380, y: 20 },
+  };
+}
+
+export function createScrollFrameOverlayWindowOptions(
+  x: number,
+  y: number,
+  width: number,
+  height: number,
+): WindowOptions {
+  const pad = 6;
+  return {
+    id: "scroll-frame",
+    title: "PixWit · 长截图范围框",
+    kind: "overlay",
+    frame: "none",
+    level: "floating",
+    transparent: true,
+    backdrop: "none",
+    shadow: false,
+    resizable: false,
+    movable: false,
+    focusable: false,
+    activate: false,
+    pointerEvents: "none",
+    closeOnEscape: false,
+    defaultPosition: { x: Math.round(x - pad), y: Math.round(y - pad) },
+    defaultSize: { width: Math.max(48, Math.round(width + pad * 2)), height: Math.max(48, Math.round(height + pad * 2)) },
+  };
+}
+
 export function createMediaStudioWindowOptions(): WindowOptions {
   return {
     id: "media-studio",

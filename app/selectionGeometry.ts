@@ -263,11 +263,18 @@ export function computeArrowWings(
 
 const SUPPORTED_IMAGE_ARG_RE = /\.(png|jpe?g|webp|bmp|gif|ico)$/i;
 
+const VALUE_TAKING_FLAGS = new Set(["--icon", "--dev-server", "--app-id", "--name", "-i"]);
+
 export function extractImagePathFromArgs(args: ReadonlyArray<string>): string | null {
-  for (const raw of args) {
+  for (let i = 0; i < args.length; i += 1) {
+    const raw = args[i];
     if (!raw) continue;
     let candidate = raw.trim().replace(/^["']|["']$/g, "");
-    if (!candidate || candidate.startsWith("-")) {
+    if (!candidate) continue;
+    if (candidate.startsWith("-")) {
+      if (VALUE_TAKING_FLAGS.has(candidate.toLowerCase())) {
+        i += 1;
+      }
       continue;
     }
     if (/^file:\/\//i.test(candidate)) {
@@ -288,4 +295,17 @@ export function extractImagePathFromArgs(args: ReadonlyArray<string>): string | 
     }
   }
   return null;
+}
+
+export function computeStickyDragOrigin(
+  startWin: { x: number; y: number },
+  startCursor: { x: number; y: number },
+  currentCursor: { x: number; y: number },
+  scaleFactor: number,
+): { x: number; y: number } {
+  const sf = Number.isFinite(scaleFactor) && scaleFactor > 0 ? scaleFactor : 1;
+  return {
+    x: Math.round(startWin.x + (currentCursor.x - startCursor.x) / sf),
+    y: Math.round(startWin.y + (currentCursor.y - startCursor.y) / sf),
+  };
 }

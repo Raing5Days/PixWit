@@ -4,6 +4,7 @@ import {
   applySelectionDrag,
   computeArrowWings,
   computeFloatingBarLayout,
+  computeStickyDragOrigin,
   extractImagePathFromArgs,
   findWindowRectAtPoint,
   hitTestSelection,
@@ -286,6 +287,19 @@ test("extractImagePathFromArgs parses quoted paths, file:// drop URIs, and skips
   expect(extractImagePathFromArgs(["file:///D:/my%20pics/preview.webp"])).toBe("D:\\my pics\\preview.webp");
   expect(extractImagePathFromArgs(["C:\\icons\\app.ico"])).toBe("C:\\icons\\app.ico");
   expect(extractImagePathFromArgs(["C:\\bin\\tool.exe"])).toBeNull();
+  expect(
+    extractImagePathFromArgs([
+      "--dev-server",
+      "ws://127.0.0.1:8790/ws",
+      "--app-id",
+      "io.github.raing5days.pixwit",
+      "--name",
+      "PixWit",
+      "--icon",
+      "D:\\Proj\\PixWit_2开\\app\\.nsh\\windows\\icon.ico",
+      "--",
+    ]),
+  ).toBeNull();
 });
 
 test("theme registry supports 6 presets, normalization, and reactive switching", () => {
@@ -366,4 +380,18 @@ test("mediaStudioLogic validates ranges explicitly without silent fallback and e
 
   expect(buildDefaultOutputName("C:\\Videos\\clip.mp4", "keep", 1.2, 4.8, 0, 0)).toBe("clip_1.2-4.8");
   expect(buildDefaultOutputName("C:\\Videos\\clip.mp4", "cut_middle", 0, 10, 2.0, 5.0)).toBe("clip_cut_2.0-5.0");
+});
+
+test("computeStickyDragOrigin computes drift-free coordinates across DPI scales", () => {
+  const startWin = { x: 240, y: 180 };
+  const startCursor = { x: 500, y: 400 };
+
+  // Repeated steps referencing the fixed drag-start snapshot never drift or oscillate
+  expect(computeStickyDragOrigin(startWin, startCursor, { x: 525, y: 430 }, 1.0)).toEqual({ x: 265, y: 210 });
+  expect(computeStickyDragOrigin(startWin, startCursor, { x: 525, y: 430 }, 1.0)).toEqual({ x: 265, y: 210 });
+
+  // Fractional HiDPI scales (125%, 150%, 200%) map physical cursor delta to logical bounds cleanly
+  expect(computeStickyDragOrigin(startWin, startCursor, { x: 625, y: 525 }, 1.25)).toEqual({ x: 340, y: 280 });
+  expect(computeStickyDragOrigin(startWin, startCursor, { x: 650, y: 550 }, 1.5)).toEqual({ x: 340, y: 280 });
+  expect(computeStickyDragOrigin(startWin, startCursor, { x: 700, y: 600 }, 2.0)).toEqual({ x: 340, y: 280 });
 });

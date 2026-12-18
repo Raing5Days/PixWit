@@ -7,6 +7,17 @@
 
 ## P0 — 优先修复（UI/UX 与 Windows 兼容性阻塞项）
 
+- [x] **修复 Alt+W 冻结遮罩模糊与启动速度慢**
+  - 已彻底移除 2× 预览降采样并新增 [gdiplus_jpeg.rs](file:///D:/Proj/PixWit_2开/app/ext/pixwit-native/src/gdiplus_jpeg.rs)（直接对 bottom-up BGRA 负步长调用 Windows 原生 `gdiplus.dll` SIMD Q90 JPEG 编码），保留严格 **1:1 原生像素清晰度**；
+  - 实机 `2560×1600` 日志实测（`viewer_launch.log`）：JPEG 编码从 `1,052.7ms` 降至 **`36.8–44.2ms`**，`Alt+W` 端到端总耗时从 `1,143ms` 降至 **`137–150ms`**（提速 **8.3×**），同步修复 `--icon` 启动参数误弹看图器；已通过实机验收。
+- [x] **滚动长截图彻底重做（修复自动滚停不住 & 手动滚无效果）**
+  - 已重写 [scroll_capture.rs](file:///D:/Proj/PixWit_2开/app/ext/pixwit-native/src/scroll_capture.rs) 为独立 Rust 后台工作线程 + 非阻塞原子状态轮询，默认开启 **手动滚动自动监听拼接**（`150ms` 轮询变化 + `140ms` 惯性稳定后自动两阶段拼接）；
+  - 自动滚移入后台线程并配备 **三重安全停机**（`ESC`、点击鼠标、鼠标移出选区中心 `>140px`、到达底部或连续 2 帧无进展/失配立即停机）；已通过状态机单测、拼图 PNG 视觉核查与实机验收。
+- [x] **视频剪辑与视频录制解耦（排查剪辑模块问题）**
+  - 已将录制主链路与 [MediaStudioWindow.tsx](file:///D:/Proj/PixWit_2开/app/MediaStudioWindow.tsx) 彻底解耦：`RecordingBarView` 停止录屏后直接保存 `.mp4` 并定位文件、同步托盘「定位最近录屏」菜单项，不再强行弹出剪辑窗；
+  - 已在 [media.rs](file:///D:/Proj/PixWit_2开/app/ext/pixwit-native/src/media.rs) 新增后台抽帧与胶片队列（`request_video_preview_async` / `poll_video_preview` / `request_video_filmstrip_async` / `poll_video_filmstrip`），最新请求合并覆盖，消除拖动时间轴与加载视频时的 UI 阻塞并加入播放防堆积保护；时间轴遮罩与播放头改用基于 `timelineWidth()` 的像素坐标定位以与 `PanResponder` 1:1 对齐。
+- [x] **修复贴图拖动时来回晃动（窗口坐标抖动）**
+  - 已在 [lib.rs](file:///D:/Proj/PixWit_2开/app/ext/pixwit-native/src/lib.rs) 新增 `get_cursor_screen_pos` 读取全局 Win32 鼠标物理坐标，并在 [selectionGeometry.ts](file:///D:/Proj/PixWit_2开/app/selectionGeometry.ts) 抽离 `computeStickyDragOrigin`；`StickyNoteView` 在按下时记录固定起拖窗口位置、鼠标全局坐标与所在显示器 `scaleFactor`，拖动期间基于固定起点增量算坐标并仅在变化时调用 `setBounds`，彻底消除异步坐标反馈回路与来回晃动。
 - [x] **便携包外部依赖兜底（干净机器可运行）**
   - 已在 `lib.rs` 新增 `collect_runtime_diagnostics` / `get_runtime_diagnostics`（检测 FFmpeg/FFprobe、ONNX Runtime + PP-OCR 模型与 VC++ 运行库）及 `open_app_data_dir`；在 [SettingsWindow.tsx](file:///D:/Proj/PixWit_2开/app/SettingsWindow.tsx) 新增「运行环境与离线依赖」卡片与一键打开目录；并新增 `app/scripts/finalize-release.ps1` 支持 `-IncludeDeps` 自动随包拷贝外部依赖。
 - [x] **跨屏区域与副屏直接录屏**
@@ -61,12 +72,12 @@
 
 ## 未对齐闭源 PixWit 功能清单（不含扫码）
 
-- [ ] **滚动长截图（纵 / 横）**：自动滚屏与手动滚动拼接、尾部微调与 1:1 贴图。
+- [x] **滚动长截图（纵 / 横）**：已完成后台自动监听手动滚屏拼接、三重安全停机自动滚、两阶段纹素加权 + 2D 像素对齐拼接与四角穿透范围框，并已通过实机验收。
 - [x] **屏幕拾色器**：已完成选区空闲态 8× 像素放大镜（88×88 网格 + 中心高亮）、方向键逐像素微调、`C` 复制 `#HEX` / `Shift+C` 复制 `RGB`。
-- [ ] **标注与选区元素探测补全**：已完成自由画笔（`pen.svg`）、序号步标与 2-pass 局部模糊；待补折线、智能涂抹（Inpaint）、自定义水印与 MSAA/UIA 控件边界探测。
+- [ ] **标注与选区元素探测补全**：已完成自由画笔（`pen.svg`）、折线（多顶点交互）、序号步标、2-pass 局部模糊、谐波智能涂抹（`add_inpaint_smudge`）与自定义平铺水印（`add_watermark_annotation`）；待补 MSAA/UIA 控件边界探测。
 - [ ] **贴图增强**：已完成托盘「剪贴板图文直贴为贴图」与悬浮条「去底」纯色背景一键透明；待补 `Ctrl+Shift+V` 全局快捷键（需先核准热键规则）与贴图局部裁剪。
 - [ ] **WGC 硬件帧捕获 & WASAPI 双轨混音录屏**：WGC 捕获 + 硬件编码、系统声/麦克风混音、录制红框闪烁、鼠标点击/按键高亮特效与录制实时标注。
-- [ ] **看图编辑与格式转换**：已完成收藏筛选（SQLite `favorite` 列 + `★ 收藏`）与多格式导出（JPG / WebP / BMP / ICO）；待补 PDF 导出、无损压缩调尺寸、看图裁剪/透视矫正/打印。
+- [ ] **看图编辑与格式转换**：已完成收藏筛选（SQLite `favorite` 列 + `★ 收藏`）、JPG / WebP / BMP / ICO / 单页 PDF 导出（`encode_image_as_pdf`）、比例压缩调尺寸（`resize_and_compress_image`）与快速裁剪（`crop_image_file`）；待补透视矫正与打印。
 - [ ] **专业音视频 / GIF 剪辑**：已完成单段/中间删段 + 胶片时间轴 + 异步进度/取消（见上文专项重构）；待补多段删减、音频波形与关键帧吸附、倍速调速、GIF 逐帧编辑。
 - [ ] **扩展与效率工具**：表格识别导出、数学公式识别、多语言翻译、AI 图像解读、多语言 i18n 与明暗主题切换。
 - [x] **冷启动与内存占用基准对比**：已完成对比实测与原生 Release 基准，详见 [BENCHMARK_V2.md](file:///D:/Proj/PixWit_2开/docs/BENCHMARK_V2.md)（NSH 空载 `~10.1 MB` vs 闭源 `~141.4 MB`，内存降低约 93%；31 项 Release 原生测试耗时 `1.18s`）。

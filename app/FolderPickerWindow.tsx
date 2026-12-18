@@ -172,7 +172,6 @@ export function openFolderPicker(options: {
 }
 
 export function FolderPickerWindow() {
-  const F = getTheme();
   const segments = () => buildBreadcrumbs(currentPath());
   const visibleSegments = () => {
     const all = segments();
@@ -183,48 +182,52 @@ export function FolderPickerWindow() {
   const specialFolders = () => quickFolders().filter((q) => q.kind !== "drive");
   const driveFolders = () => quickFolders().filter((q) => q.kind === "drive");
 
-  const renderQuickRow = (item: QuickFolderItem) => {
-    const active = normalizePathCompare(currentPath()) === normalizePathCompare(item.path);
-    return (
-      <Button
-        onPress={() => navigateTo(item.path)}
-        hoverStyle={{ backgroundColor: active ? F.accentSoft : "rgba(255, 255, 255, 0.05)" }}
-        style={{
-          height: 30,
-          borderRadius: 6,
-          paddingLeft: 8,
-          paddingRight: 8,
-          flexDirection: "row",
-          alignItems: "center",
-          gap: 8,
-          backgroundColor: active ? F.accentSoft : "transparent",
-          borderWidth: active ? 1 : 0,
-          borderColor: active ? F.borderViolet : "transparent",
-        }}
-      >
-        <Image
-          src={folderIcon}
-          style={{ width: 14, height: 14, tintColor: active ? F.violetTint : F.textSecondary }}
-        />
-        <Text
-          style={{
-            flex: 1,
-            flexShrink: 1,
-            color: active ? F.textPrimary : "#D4D4D8",
-            fontSize: 12,
-            fontWeight: active ? "600" : "500",
-            numberOfLines: 1,
-            textOverflow: "ellipsis",
-          }}
-        >
-          {item.label}
-        </Text>
-      </Button>
-    );
-  };
-
   return (
-    <View
+    <View style={{ flex: 1 }}>
+      {(() => {
+        const F = getTheme();
+        const renderQuickRow = (item: QuickFolderItem) => {
+          const active = normalizePathCompare(currentPath()) === normalizePathCompare(item.path);
+          return (
+            <Button
+              onPress={() => navigateTo(item.path)}
+              hoverStyle={{ backgroundColor: active ? F.accentSoft : "rgba(255, 255, 255, 0.05)" }}
+              style={{
+                height: 30,
+                borderRadius: 6,
+                paddingLeft: 8,
+                paddingRight: 8,
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 8,
+                backgroundColor: active ? F.accentSoft : "transparent",
+                borderWidth: active ? 1 : 0,
+                borderColor: active ? F.borderViolet : "transparent",
+              }}
+            >
+              <Image
+                src={folderIcon}
+                style={{ width: 14, height: 14, tintColor: active ? F.violetTint : F.textSecondary }}
+              />
+              <Text
+                style={{
+                  flex: 1,
+                  flexShrink: 1,
+                  color: active ? F.textPrimary : "#D4D4D8",
+                  fontSize: 12,
+                  fontWeight: active ? "600" : "500",
+                  numberOfLines: 1,
+                  textOverflow: "ellipsis",
+                }}
+              >
+                {item.label}
+              </Text>
+            </Button>
+          );
+        };
+
+        return (
+          <View
       style={{
         flex: 1,
         backgroundColor: F.bgDialog,
@@ -637,6 +640,9 @@ export function FolderPickerWindow() {
           </Button>
         </View>
       </View>
+    </View>
+        );
+      })()}
     </View>
   );
 }

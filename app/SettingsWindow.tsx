@@ -232,9 +232,12 @@ function SettingRow(props: { title: string; desc: string; right: JSX.Element }) 
 }
 
 export function SettingsWindow() {
-  const S = getTheme();
   return (
-    <View
+    <View style={{ flex: 1 }}>
+      {(() => {
+        const S = getTheme();
+        return (
+          <View
       style={{
         flex: 1,
         backgroundColor: S.bgCanvas,
@@ -1031,6 +1034,9 @@ export function SettingsWindow() {
           <Text style={{ color: S.textPrimary, fontSize: 11 }}>关闭</Text>
         </Button>
       </View>
+    </View>
+        );
+      })()}
     </View>
   );
 }

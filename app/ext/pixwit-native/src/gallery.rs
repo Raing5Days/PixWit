@@ -517,6 +517,85 @@ pub struct ExportImageResult {
     pub message: String,
 }
 
+fn unique_sibling_path(src_path: &Path, suffix: &str, ext: &str) -> PathBuf {
+    let parent = src_path.parent().unwrap_or_else(|| Path::new("."));
+    let stem = src_path.file_stem().and_then(|s| s.to_str()).unwrap_or("image");
+    let mut out_path = parent.join(format!("{stem}_{suffix}.{ext}"));
+    if out_path.exists() {
+        for idx in 1..1000 {
+            let cand = parent.join(format!("{stem}_{suffix}_{idx}.{ext}"));
+            if !cand.exists() {
+                out_path = cand;
+                break;
+            }
+        }
+    }
+    out_path
+}
+
+fn encode_image_as_pdf(img: &image::DynamicImage, quality: u8) -> Result<Vec<u8>, String> {
+    let rgb = img.to_rgb8();
+    let w = rgb.width().max(1);
+    let h = rgb.height().max(1);
+    let mut jpg_bytes = Vec::new();
+    let q = quality.clamp(50, 98);
+    JpegEncoder::new_with_quality(&mut jpg_bytes, q)
+        .write_image(rgb.as_raw(), w, h, ColorType::Rgb8.into())
+        .map_err(|e| format!("PDF JPEG 编码失败: {e}"))?;
+
+    let pt_w = (w as f64) * 72.0 / 96.0;
+    let pt_h = (h as f64) * 72.0 / 96.0;
+    let content_stream = format!("q {pt_w:.2} 0 0 {pt_h:.2} 0 0 cm /Im0 Do Q");
+
+    let mut pdf = Vec::with_capacity(jpg_bytes.len() + 1024);
+    pdf.extend_from_slice(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
+
+    let mut offsets: Vec<usize> = Vec::with_capacity(5);
+    offsets.push(pdf.len());
+    pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+
+    offsets.push(pdf.len());
+    pdf.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+
+    offsets.push(pdf.len());
+    pdf.extend_from_slice(
+        format!(
+            "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {pt_w:.2} {pt_h:.2}] /Resources << /XObject << /Im0 4 0 R >> >> /Contents 5 0 R >>\nendobj\n"
+        )
+        .as_bytes(),
+    );
+
+    offsets.push(pdf.len());
+    pdf.extend_from_slice(
+        format!(
+            "4 0 obj\n<< /Type /XObject /Subtype /Image /Width {w} /Height {h} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length {} >>\nstream\n",
+            jpg_bytes.len()
+        )
+        .as_bytes(),
+    );
+    pdf.extend_from_slice(&jpg_bytes);
+    pdf.extend_from_slice(b"\nendstream\nendobj\n");
+
+    offsets.push(pdf.len());
+    pdf.extend_from_slice(
+        format!(
+            "5 0 obj\n<< /Length {} >>\nstream\n{content_stream}\nendstream\nendobj\n",
+            content_stream.len()
+        )
+        .as_bytes(),
+    );
+
+    let xref_offset = pdf.len();
+    pdf.extend_from_slice(b"xref\n0 6\n0000000000 65535 f \n");
+    for off in offsets {
+        pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(
+        format!("trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n").as_bytes(),
+    );
+    Ok(pdf)
+}
+
 pub fn export_image_as_format(src_path: &Path, format: &str, quality: u8) -> ExportImageResult {
     let norm = format.trim().to_ascii_lowercase();
     let ext = match norm.as_str() {
@@ -524,6 +603,7 @@ pub fn export_image_as_format(src_path: &Path, format: &str, quality: u8) -> Exp
         "webp" => "webp",
         "bmp" => "bmp",
         "ico" => "ico",
+        "pdf" => "pdf",
         "png" => "png",
         _ => {
             return ExportImageResult {
@@ -549,18 +629,7 @@ pub fn export_image_as_format(src_path: &Path, format: &str, quality: u8) -> Exp
         }
     };
 
-    let parent = src_path.parent().unwrap_or_else(|| Path::new("."));
-    let stem = src_path.file_stem().and_then(|s| s.to_str()).unwrap_or("image");
-    let mut out_path = parent.join(format!("{stem}_export.{ext}"));
-    if out_path.exists() {
-        for idx in 1..1000 {
-            let cand = parent.join(format!("{stem}_export_{idx}.{ext}"));
-            if !cand.exists() {
-                out_path = cand;
-                break;
-            }
-        }
-    }
+    let out_path = unique_sibling_path(src_path, "export", ext);
 
     let mut bytes = Vec::new();
     let encode_res: Result<(), String> = match ext {
@@ -587,6 +656,13 @@ pub fn export_image_as_format(src_path: &Path, format: &str, quality: u8) -> Exp
                 .write_to(&mut Cursor::new(&mut bytes), ImageFormat::Ico)
                 .map_err(|e| format!("ICO 编码失败: {e}"))
         }
+        "pdf" => match encode_image_as_pdf(&img, quality) {
+            Ok(data) => {
+                bytes = data;
+                Ok(())
+            }
+            Err(e) => Err(e),
+        },
         _ => img
             .write_to(&mut Cursor::new(&mut bytes), ImageFormat::Png)
             .map_err(|e| format!("PNG 编码失败: {e}")),
@@ -618,6 +694,153 @@ pub fn export_image_as_format(src_path: &Path, format: &str, quality: u8) -> Exp
         format: ext.to_owned(),
         file_size: bytes.len() as u64,
         message: format!("已导出为 {}（{} KB）", ext.to_ascii_uppercase(), (bytes.len() / 1024).max(1)),
+    }
+}
+
+fn encode_preserving_ext(img: &image::DynamicImage, src_ext: &str, quality: u8) -> Result<(&'static str, Vec<u8>), String> {
+    let norm = src_ext.trim().to_ascii_lowercase();
+    let mut bytes = Vec::new();
+    match norm.as_str() {
+        "jpg" | "jpeg" => {
+            let rgb = img.to_rgb8();
+            JpegEncoder::new_with_quality(&mut bytes, quality.clamp(45, 98))
+                .write_image(rgb.as_raw(), rgb.width(), rgb.height(), ColorType::Rgb8.into())
+                .map_err(|e| format!("JPEG 编码失败: {e}"))?;
+            Ok(("jpg", bytes))
+        }
+        "webp" => {
+            img.write_to(&mut Cursor::new(&mut bytes), ImageFormat::WebP)
+                .map_err(|e| format!("WebP 编码失败: {e}"))?;
+            Ok(("webp", bytes))
+        }
+        _ => {
+            img.write_to(&mut Cursor::new(&mut bytes), ImageFormat::Png)
+                .map_err(|e| format!("PNG 编码失败: {e}"))?;
+            Ok(("png", bytes))
+        }
+    }
+}
+
+pub fn resize_and_compress_image(src_path: &Path, max_width: u32, quality: u8) -> ExportImageResult {
+    let img = match image::open(src_path) {
+        Ok(i) => i,
+        Err(e) => {
+            return ExportImageResult {
+                ok: false,
+                output_path: String::new(),
+                format: String::new(),
+                file_size: 0,
+                message: format!("读取源图片失败: {e}"),
+            };
+        }
+    };
+    let target_w = max_width.clamp(64, 8192);
+    let resized = if img.width() > target_w {
+        let ratio = (target_w as f64) / (img.width() as f64);
+        let new_h = ((img.height() as f64) * ratio).round().max(1.0) as u32;
+        img.resize_exact(target_w, new_h, FilterType::Lanczos3)
+    } else {
+        img
+    };
+    let rw = resized.width();
+    let rh = resized.height();
+    let src_ext = src_path.extension().and_then(|s| s.to_str()).unwrap_or("png");
+    let (ext, bytes) = match encode_preserving_ext(&resized, src_ext, quality) {
+        Ok(v) => v,
+        Err(err) => {
+            return ExportImageResult {
+                ok: false,
+                output_path: String::new(),
+                format: src_ext.to_owned(),
+                file_size: 0,
+                message: err,
+            };
+        }
+    };
+    let out_path = unique_sibling_path(src_path, &format!("{rw}px"), ext);
+    if let Err(e) = fs::write(&out_path, &bytes) {
+        return ExportImageResult {
+            ok: false,
+            output_path: String::new(),
+            format: ext.to_owned(),
+            file_size: 0,
+            message: format!("写入缩放文件失败: {e}"),
+        };
+    }
+    ExportImageResult {
+        ok: true,
+        output_path: out_path.to_string_lossy().into_owned(),
+        format: ext.to_owned(),
+        file_size: bytes.len() as u64,
+        message: format!("已压缩调尺寸为 {rw}×{rh}（{} KB）", (bytes.len() / 1024).max(1)),
+    }
+}
+
+pub fn crop_image_file(
+    src_path: &Path,
+    x_pct: f64,
+    y_pct: f64,
+    w_pct: f64,
+    h_pct: f64,
+) -> ExportImageResult {
+    let img = match image::open(src_path) {
+        Ok(i) => i,
+        Err(e) => {
+            return ExportImageResult {
+                ok: false,
+                output_path: String::new(),
+                format: String::new(),
+                file_size: 0,
+                message: format!("读取源图片失败: {e}"),
+            };
+        }
+    };
+    let iw = img.width().max(1);
+    let ih = img.height().max(1);
+    let xp = x_pct.clamp(0.0, 0.95);
+    let yp = y_pct.clamp(0.0, 0.95);
+    let cx = (((iw as f64) * xp).round() as u32).min(iw - 1);
+    let cy = (((ih as f64) * yp).round() as u32).min(ih - 1);
+    let max_cw = (iw - cx).max(1);
+    let max_ch = (ih - cy).max(1);
+    let min_dim_w = 16u32.min(max_cw);
+    let min_dim_h = 16u32.min(max_ch);
+    let cw = (((iw as f64) * w_pct.clamp(0.05, 1.0)).round() as u32)
+        .max(min_dim_w)
+        .min(max_cw);
+    let ch = (((ih as f64) * h_pct.clamp(0.05, 1.0)).round() as u32)
+        .max(min_dim_h)
+        .min(max_ch);
+    let cropped = img.crop_imm(cx, cy, cw, ch);
+    let src_ext = src_path.extension().and_then(|s| s.to_str()).unwrap_or("png");
+    let (ext, bytes) = match encode_preserving_ext(&cropped, src_ext, 92) {
+        Ok(v) => v,
+        Err(err) => {
+            return ExportImageResult {
+                ok: false,
+                output_path: String::new(),
+                format: src_ext.to_owned(),
+                file_size: 0,
+                message: err,
+            };
+        }
+    };
+    let out_path = unique_sibling_path(src_path, "crop", ext);
+    if let Err(e) = fs::write(&out_path, &bytes) {
+        return ExportImageResult {
+            ok: false,
+            output_path: String::new(),
+            format: ext.to_owned(),
+            file_size: 0,
+            message: format!("写入裁剪文件失败: {e}"),
+        };
+    }
+    ExportImageResult {
+        ok: true,
+        output_path: out_path.to_string_lossy().into_owned(),
+        format: ext.to_owned(),
+        file_size: bytes.len() as u64,
+        message: format!("已裁剪为 {cw}×{ch}（{} KB）", (bytes.len() / 1024).max(1)),
     }
 }
 
@@ -1113,6 +1336,51 @@ mod tests {
             assert!(Path::new(&res.output_path).is_file());
             assert!(res.file_size > 0);
         }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_pdf_export_resize_and_crop() {
+        let base = std::env::temp_dir().join("pixwit_gallery_pdf_resize_crop_test");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let src = base.join("sample.png");
+        write_test_png(&src, 200, 100);
+
+        let pdf_res = export_image_as_format(&src, "pdf", 90);
+        assert!(pdf_res.ok, "pdf export failed: {}", pdf_res.message);
+        let pdf_bytes = fs::read(&pdf_res.output_path).unwrap();
+        assert!(pdf_bytes.starts_with(b"%PDF-1.4"));
+        let pdf_lossy = String::from_utf8_lossy(&pdf_bytes);
+        assert!(pdf_lossy.contains("/DCTDecode"));
+        assert!(pdf_lossy.contains("%%EOF"));
+
+        let resized = resize_and_compress_image(&src, 100, 85);
+        assert!(resized.ok, "resize failed: {}", resized.message);
+        let r_img = image::open(&resized.output_path).unwrap();
+        assert_eq!((r_img.width(), r_img.height()), (100, 50));
+
+        let cropped = crop_image_file(&src, 0.25, 0.25, 0.5, 0.5);
+        assert!(cropped.ok, "crop failed: {}", cropped.message);
+        let c_img = image::open(&cropped.output_path).unwrap();
+        assert_eq!((c_img.width(), c_img.height()), (100, 50));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_crop_tiny_image_no_zero_dim() {
+        let base = std::env::temp_dir().join("pixwit_gallery_tiny_crop_test");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let tiny = base.join("tiny.png");
+        write_test_png(&tiny, 8, 8);
+
+        let res = crop_image_file(&tiny, 0.95, 0.95, 0.05, 0.05);
+        assert!(res.ok, "tiny crop failed: {}", res.message);
+        let out_img = image::open(&res.output_path).unwrap();
+        assert!(out_img.width() >= 1 && out_img.height() >= 1);
 
         let _ = fs::remove_dir_all(&base);
     }

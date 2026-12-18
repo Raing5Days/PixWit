@@ -83,6 +83,7 @@ const viewerRotation = signal<number>(0);
 const viewerOcrText = signal<string | null>(null);
 const viewerOcrElapsed = signal<number>(0);
 const showInfoHud = signal<boolean>(false);
+const showEditMenu = signal<boolean>(false);
 const isDragOver = signal<boolean>(false);
 const pendingDeletePath = signal<string | null>(null);
 
@@ -410,13 +411,41 @@ function handleToggleFavorite() {
   }
 }
 
-function handleExportFormat(format: "jpg" | "webp" | "ico") {
+function handleExportFormat(format: "jpg" | "webp" | "ico" | "pdf") {
   const cur = galleryItems()[selectedIndex()];
   if (!cur) return;
   const res = parseJson<{ ok: boolean; outputPath: string; format: string; fileSize: number; message: string }>(
     PixWitCore.exportImageFormat(cur.path, format),
     { ok: false, outputPath: "", format, fileSize: 0, message: "导出失败" },
   );
+  galleryStatus.set(res.message);
+  if (res.ok) {
+    refreshGallery(currentFolder(), searchQuery(), favoritesOnly());
+  }
+}
+
+function handleResizeCompress(maxWidth: number) {
+  const cur = galleryItems()[selectedIndex()];
+  if (!cur) return;
+  const res = parseJson<{ ok: boolean; message: string }>(
+    PixWitCore.resizeAndCompressImage(cur.path, maxWidth, 86),
+    { ok: false, message: "压缩调整失败" },
+  );
+  showEditMenu.set(false);
+  galleryStatus.set(res.message);
+  if (res.ok) {
+    refreshGallery(currentFolder(), searchQuery(), favoritesOnly());
+  }
+}
+
+function handleQuickCrop(xPct: number, yPct: number, wPct: number, hPct: number) {
+  const cur = galleryItems()[selectedIndex()];
+  if (!cur) return;
+  const res = parseJson<{ ok: boolean; message: string }>(
+    PixWitCore.cropImageFile(cur.path, xPct, yPct, wPct, hPct),
+    { ok: false, message: "裁剪失败" },
+  );
+  showEditMenu.set(false);
   galleryStatus.set(res.message);
   if (res.ok) {
     refreshGallery(currentFolder(), searchQuery(), favoritesOnly());
@@ -485,7 +514,6 @@ function formatSizeKb(bytes: number): string {
 }
 
 export function ViewerWindow() {
-  const V = getTheme();
   if (!initialized) {
     initialized = true;
     if (isAvailable) {
@@ -528,8 +556,12 @@ export function ViewerWindow() {
   const currentItem = () => galleryItems()[selectedIndex()] ?? null;
 
   return (
-    <View
-      focusable
+    <View style={{ flex: 1 }}>
+      {(() => {
+        const V = getTheme();
+        return (
+          <View
+            focusable
       onFileDragEnter={() => isDragOver.set(true)}
       onFileDragLeave={() => isDragOver.set(false)}
       onFileDrop={(e) => {
@@ -544,6 +576,8 @@ export function ViewerWindow() {
         if (e.key === "Escape") {
           if (viewerOcrText() !== null) {
             viewerOcrText.set(null);
+          } else if (showEditMenu()) {
+            showEditMenu.set(false);
           } else if (showInfoHud()) {
             showInfoHud.set(false);
           } else if (pendingDeletePath()) {
@@ -1096,6 +1130,61 @@ export function ViewerWindow() {
             </View>
           ) : null}
 
+          {/* 底部快编栏（调尺寸压缩 + 快速裁剪） */}
+          {showEditMenu() && currentItem() ? (
+            <View style={{ position: "absolute", bottom: 64, left: 0, right: 0, alignItems: "center" }}>
+              <View
+                style={{
+                  height: 36,
+                  backgroundColor: V.bgElevated,
+                  borderRadius: 9,
+                  borderWidth: 1,
+                  borderColor: V.borderViolet,
+                  paddingLeft: 10,
+                  paddingRight: 10,
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 6,
+                  boxShadow: [{ x: 0, y: 8, blur: 22, color: "rgba(0, 0, 0, 0.55)" }],
+                }}
+              >
+                <Text style={{ color: V.textMuted, fontSize: 10.5 }}>调尺寸压缩:</Text>
+                {[1920, 1280, 800].map((mw) => (
+                  <Button
+                    onPress={() => handleResizeCompress(mw)}
+                    hoverStyle={{ backgroundColor: V.ghostHover }}
+                    style={{ height: 24, paddingLeft: 7, paddingRight: 7, borderRadius: 5, backgroundColor: V.bgCard, justifyContent: "center" }}
+                  >
+                    <Text style={{ color: V.textPrimary, fontSize: 10.5 }}>{`${mw}px`}</Text>
+                  </Button>
+                ))}
+                <View style={{ width: 1, height: 14, backgroundColor: "rgba(255, 255, 255, 0.14)" }} />
+                <Text style={{ color: V.textMuted, fontSize: 10.5 }}>快速裁剪:</Text>
+                <Button
+                  onPress={() => handleQuickCrop(0.0, 0.21875, 1.0, 0.5625)}
+                  hoverStyle={{ backgroundColor: V.ghostHover }}
+                  style={{ height: 24, paddingLeft: 7, paddingRight: 7, borderRadius: 5, backgroundColor: V.bgCard, justifyContent: "center" }}
+                >
+                  <Text style={{ color: V.textPrimary, fontSize: 10.5 }}>16:9</Text>
+                </Button>
+                <Button
+                  onPress={() => handleQuickCrop(0.15, 0.15, 0.7, 0.7)}
+                  hoverStyle={{ backgroundColor: V.ghostHover }}
+                  style={{ height: 24, paddingLeft: 7, paddingRight: 7, borderRadius: 5, backgroundColor: V.bgCard, justifyContent: "center" }}
+                >
+                  <Text style={{ color: V.textPrimary, fontSize: 10.5 }}>居中 70%</Text>
+                </Button>
+                <Button
+                  onPress={() => handleQuickCrop(0.05, 0.05, 0.9, 0.9)}
+                  hoverStyle={{ backgroundColor: V.ghostHover }}
+                  style={{ height: 24, paddingLeft: 7, paddingRight: 7, borderRadius: 5, backgroundColor: V.bgCard, justifyContent: "center" }}
+                >
+                  <Text style={{ color: V.textPrimary, fontSize: 10.5 }}>去黑边</Text>
+                </Button>
+              </View>
+            </View>
+          ) : null}
+
           {/* 底部悬浮 HUD 看图控制条 */}
           <View style={{ position: "absolute", bottom: 16, left: 0, right: 0, alignItems: "center" }}>
             <View
@@ -1226,6 +1315,29 @@ export function ViewerWindow() {
                 <Text style={{ color: V.textSecondary, fontSize: 10.5 }}>ICO</Text>
               </Button>
               <Button
+                onPress={() => handleExportFormat("pdf")}
+                tooltip="同目录导出单页 PDF"
+                hoverStyle={{ backgroundColor: V.ghostHover }}
+                style={{ height: 26, paddingLeft: 6, paddingRight: 6, borderRadius: 6, justifyContent: "center" }}
+              >
+                <Text style={{ color: V.textSecondary, fontSize: 10.5 }}>PDF</Text>
+              </Button>
+              <Button
+                onPress={() => showEditMenu.set(!showEditMenu())}
+                tooltip="压缩调尺寸与快速裁剪"
+                hoverStyle={{ backgroundColor: V.ghostHover }}
+                style={{
+                  height: 26,
+                  paddingLeft: 7,
+                  paddingRight: 7,
+                  borderRadius: 6,
+                  backgroundColor: showEditMenu() ? V.accentSoft : "transparent",
+                  justifyContent: "center",
+                }}
+              >
+                <Text style={{ color: showEditMenu() ? V.violetTint : V.textPrimary, fontSize: 10.5 }}>快编</Text>
+              </Button>
+              <Button
                 onPress={handleViewerOcr}
                 hoverStyle={{ backgroundColor: V.ghostHover }}
                 style={{ height: 26, paddingLeft: 8, paddingRight: 8, borderRadius: 6, justifyContent: "center" }}
@@ -1316,6 +1428,9 @@ export function ViewerWindow() {
         </Text>
         <Text style={{ color: V.violetTint, fontSize: 11 }}>{galleryStatus()}</Text>
       </View>
+    </View>
+        );
+      })()}
     </View>
   );
 }

@@ -122,7 +122,6 @@ export function openVideoPicker(options: {
 }
 
 export function VideoPickerWindow() {
-  const V = getTheme();
   const segments = () => buildBreadcrumbs(currentPath());
   const visibleSegments = () => {
     const all = segments();
@@ -134,7 +133,11 @@ export function VideoPickerWindow() {
   const driveFolders = () => quickFolders().filter((q) => q.kind === "drive");
 
   return (
-    <View
+    <View style={{ flex: 1 }}>
+      {(() => {
+        const V = getTheme();
+        return (
+          <View
       style={{
         flex: 1,
         backgroundColor: V.bgDialog,
@@ -449,6 +452,9 @@ export function VideoPickerWindow() {
           </Button>
         </View>
       </View>
+    </View>
+        );
+      })()}
     </View>
   );
 }

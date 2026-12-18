@@ -1,0 +1,16 @@
+{
+  "pixwit-hard-guards": {
+    "PreToolUse": [
+      {
+        "matcher": "write_file|edit_file|run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "cmd /c powershell -NoProfile -ExecutionPolicy Bypass -File hooks\\guard.ps1",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}
