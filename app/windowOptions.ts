@@ -158,7 +158,7 @@ export function createRecordingBarWindowOptions(): WindowOptions {
 export function createMediaStudioWindowOptions(): WindowOptions {
   return {
     id: "media-studio",
-    title: "PixWit · 视频剪辑与高清 GIF",
+    title: "PixWit · 视频剪辑与 GIF",
     kind: "normal",
     frame: "none",
     level: "normal",
@@ -172,9 +172,9 @@ export function createMediaStudioWindowOptions(): WindowOptions {
     closable: true,
     focusable: true,
     activate: true,
-    closeOnEscape: true,
-    defaultSize: { width: 780, height: 576 },
-    minSize: { width: 640, height: 480 },
+    closeOnEscape: false,
+    defaultSize: { width: 920, height: 700 },
+    minSize: { width: 760, height: 600 },
     defaultPosition: "center",
   };
 }
@@ -219,6 +219,26 @@ export function createFolderPickerWindowOptions(): WindowOptions {
     activate: true,
     closeOnEscape: true,
     defaultSize: { width: 560, height: 420 },
+    defaultPosition: "center",
+  };
+}
+
+export function createVideoPickerWindowOptions(): WindowOptions {
+  return {
+    id: "video-picker",
+    title: "选择视频文件",
+    kind: "dialog",
+    frame: "none",
+    level: "floating",
+    transparent: true,
+    backdrop: "none",
+    shadow: false,
+    resizable: false,
+    movable: true,
+    focusable: true,
+    activate: true,
+    closeOnEscape: true,
+    defaultSize: { width: 700, height: 480 },
     defaultPosition: "center",
   };
 }

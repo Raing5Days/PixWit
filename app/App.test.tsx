@@ -20,11 +20,19 @@ import {
   createRegionOverlayWindowOptions,
   createSettingsWindowOptions,
   createStickyWindowOptions,
+  createVideoPickerWindowOptions,
   createViewerWindowOptions,
   REGION_OVERLAY_WINDOW_OPTIONS,
 } from "./windowOptions";
 import { computeGridColumns, groupItemsIntoRows, type GalleryItem } from "./ViewerWindow";
 import { activeThemeId, applyAppTheme, getTheme, normalizeThemeId, THEME_LIST } from "./theme";
+import {
+  buildDefaultOutputName,
+  estimateExportMetrics,
+  formatMediaTime,
+  splitFilePath,
+  validateClipRange,
+} from "./mediaStudioLogic";
 
 test("renders obsidian-glass floating capsule with accessible icon buttons", async () => {
   const app = await open("./App.tsx");
@@ -80,7 +88,7 @@ test("region overlay, sticky note, and edit window options allow input, focus, a
   expect(studio.frame).toBe("none");
   expect(studio.backdrop).toBe("none");
   expect(studio.shadow).toBe(false);
-  expect(studio.closeOnEscape).toBe(true);
+  expect(studio.closeOnEscape).toBe(false);
 
   const settings = createSettingsWindowOptions();
   expect(settings.id).toBe("settings-window");
@@ -100,6 +108,16 @@ test("region overlay, sticky note, and edit window options allow input, focus, a
   expect(folderPicker.backdrop).toBe("none");
   expect(folderPicker.shadow).toBe(false);
   expect(folderPicker.closeOnEscape).toBe(true);
+
+  const videoPicker = createVideoPickerWindowOptions();
+  expect(videoPicker.id).toBe("video-picker");
+  expect(videoPicker.kind).toBe("dialog");
+  expect(videoPicker.frame).toBe("none");
+  expect(videoPicker.transparent).toBe(true);
+  expect(videoPicker.backdrop).toBe("none");
+  expect(videoPicker.shadow).toBe(false);
+  expect(videoPicker.closeOnEscape).toBe(true);
+  expect(videoPicker.defaultSize?.width).toBeGreaterThanOrEqual(680);
 
   const customOverlay = createRegionOverlayWindowOptions(0, 0, 1920, 1080);
   expect(customOverlay.defaultMode).toBe("fullScreen");
@@ -288,4 +306,64 @@ test("theme registry supports 6 presets, normalization, and reactive switching",
 
   applyAppTheme("violet", { syncNative: false });
   expect(getTheme().id).toBe("violet");
+});
+
+test("mediaStudioLogic validates ranges explicitly without silent fallback and estimates export metrics", () => {
+  expect(formatMediaTime(65.3)).toBe("01:05.3");
+  expect(formatMediaTime(-1)).toBe("00:00.0");
+
+  expect(splitFilePath("C:\\Videos\\PixWit\\rec_01.mp4")).toEqual({
+    dir: "C:\\Videos\\PixWit",
+    fileName: "rec_01.mp4",
+    stem: "rec_01",
+  });
+
+  const badKeep = validateClipRange({
+    mode: "keep",
+    durationSec: 8.8,
+    startText: "-0.5",
+    endText: "9.5",
+    cutStartText: "1.0",
+    cutEndText: "2.0",
+  });
+  expect(badKeep.ok).toBe(false);
+  expect(badKeep.startError).not.toBeNull();
+  expect(badKeep.endError).not.toBeNull();
+
+  const blankKeep = validateClipRange({
+    mode: "keep",
+    durationSec: 8.8,
+    startText: "",
+    endText: "4.0",
+    cutStartText: "1.0",
+    cutEndText: "2.0",
+  });
+  expect(blankKeep.ok).toBe(false);
+  expect(blankKeep.startError).not.toBeNull();
+
+  const goodCut = validateClipRange({
+    mode: "cut_middle",
+    durationSec: 10,
+    startText: "0",
+    endText: "10",
+    cutStartText: "2.5",
+    cutEndText: "5.5",
+  });
+  expect(goodCut.ok).toBe(true);
+  expect(Math.abs(goodCut.expectedDurationSec - 7.0)).toBeLessThan(1e-4);
+
+  const gifEst = estimateExportMetrics({
+    format: "gif",
+    durationSec: 25,
+    width: 1920,
+    height: 1080,
+    fps: 20,
+    maxWidth: 960,
+    mp4Crf: 21,
+  });
+  expect(gifEst.frames).toBe(500);
+  expect(gifEst.warning).not.toBeNull();
+
+  expect(buildDefaultOutputName("C:\\Videos\\clip.mp4", "keep", 1.2, 4.8, 0, 0)).toBe("clip_1.2-4.8");
+  expect(buildDefaultOutputName("C:\\Videos\\clip.mp4", "cut_middle", 0, 10, 2.0, 5.0)).toBe("clip_cut_2.0-5.0");
 });

@@ -70,6 +70,14 @@ fn find_asset(names: &[&str]) -> Option<PathBuf> {
     None
 }
 
+pub fn check_ocr_assets() -> (bool, bool) {
+    let ort_ready = find_asset(&["onnxruntime.dll"]).is_some();
+    let models_ready = find_asset(&["det.onnx", "PP-OCRv6_det_tiny.onnx"]).is_some()
+        && find_asset(&["rec.onnx", "PP-OCRv6_rec_tiny.onnx"]).is_some()
+        && find_asset(&["ocr_dict.txt", "ppocrv5_dict.txt"]).is_some();
+    (ort_ready, models_ready)
+}
+
 fn load_dict(path: &Path) -> Result<Vec<String>, String> {
     let content = fs::read_to_string(path).map_err(|e| format!("读取词表失败: {e}"))?;
     let mut dict = Vec::with_capacity(18400);

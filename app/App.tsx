@@ -19,6 +19,7 @@ import closeIcon from "./assets/icons/close.svg";
 import copyIcon from "./assets/icons/copy.svg";
 import lineIcon from "./assets/icons/line.svg";
 import mosaicIcon from "./assets/icons/mosaic.svg";
+import penIcon from "./assets/icons/pen.svg";
 import pinIcon from "./assets/icons/pin.svg";
 import rectIcon from "./assets/icons/rect.svg";
 import saveIcon from "./assets/icons/save.svg";
@@ -58,8 +59,21 @@ import {
 import { activeThemeId, getTheme, registerThemeChangedHandler } from "./theme";
 import { openDirectImageFile, refreshGallery, setPinImageHandler, ViewerWindow } from "./ViewerWindow";
 
-type ToolId = "none" | "rect" | "circle" | "arrow" | "line" | "mosaic" | "text";
+type ToolId = "none" | "rect" | "circle" | "arrow" | "line" | "pen" | "step" | "mosaic" | "blur" | "text";
 type OverlayStage = "idle" | "dragging" | "selected";
+
+interface ColorSampleResult {
+  ok: boolean;
+  x: number;
+  y: number;
+  r: number;
+  g: number;
+  b: number;
+  hex: string;
+  hexPlain: string;
+  rgb: string;
+  loupeUrl: string;
+}
 
 interface CaptureResult {
   ok: boolean;
@@ -141,13 +155,16 @@ function clampNum(v: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, v));
 }
 
-// Snipaste-style standard tool ordering
-const TOOL_ITEMS: ReadonlyArray<{ id: ToolId; label: string; icon: typeof rectIcon }> = [
+// Snipaste-style standard tool ordering + Pen / Step / Blur
+const TOOL_ITEMS: ReadonlyArray<{ id: ToolId; label: string; icon?: typeof rectIcon; badge?: string }> = [
   { id: "rect", label: "矩形", icon: rectIcon },
   { id: "circle", label: "椭圆", icon: circleIcon },
   { id: "arrow", label: "箭头", icon: arrowIcon },
   { id: "line", label: "直线", icon: lineIcon },
+  { id: "pen", label: "画笔", icon: penIcon },
+  { id: "step", label: "序号步标", badge: "①" },
   { id: "mosaic", label: "马赛克", icon: mosaicIcon },
+  { id: "blur", label: "模糊", badge: "雾" },
   { id: "text", label: "文字", icon: textIcon },
 ];
 
@@ -201,7 +218,13 @@ const hoverZone = signal<DragMode>("new");
 
 const annotStart = signal<{ x: number; y: number }>({ x: 0, y: 0 });
 const annotCurrent = signal<{ x: number; y: number }>({ x: 0, y: 0 });
+const freehandPoints = signal<Array<{ x: number; y: number }>>([]);
+const stepCounter = signal<number>(1);
 const isAnnotDragging = signal<boolean>(false);
+const colorSample = signal<ColorSampleResult | null>(null);
+const colorPointerPos = signal<{ x: number; y: number }>({ x: 0, y: 0 });
+
+let lastColorSampleTs = 0;
 
 const stickyBaseSize = signal<{ width: number; height: number }>({ width: 380, height: 240 });
 const stickyZoom = signal<number>(1.0);
@@ -363,6 +386,9 @@ function executeFreezeAndOpenOverlay(preselectFullScreen = false) {
   annotatedUrl.set("");
   overlayOcrText.set(null);
   undoDepth.set(0);
+  stepCounter.set(1);
+  freehandPoints.set([]);
+  colorSample.set(null);
   dragMode.set("none");
   isAnnotDragging.set(false);
 
@@ -624,16 +650,13 @@ function startScreenRecording(x: number, y: number, w: number, h: number) {
   }
 }
 
-function startFullscreenRecording() {
-  const list = isAvailable ? displays() : [];
-  const primary = list.find((d) => d.primary) ?? list[0];
-  const scale = primary?.scaleFactor ?? 1;
-  const ox = Math.round((primary?.bounds.origin.x ?? 0) * scale);
-  const oy = Math.round((primary?.bounds.origin.y ?? 0) * scale);
-  const w = Math.round((primary?.bounds.size.width ?? 1920) * scale);
-  const h = Math.round((primary?.bounds.size.height ?? 1080) * scale);
+function startFullscreenRecording(scope: "cursor" | "virtual" = "cursor") {
+  const b = parseJson<{ x: number; y: number; width: number; height: number }>(
+    PixWitCore.getRecordingTargetBounds(scope),
+    { x: 0, y: 0, width: 1920, height: 1080 },
+  );
   hideCapsule();
-  setTimeout(() => startScreenRecording(ox, oy, w, h), 80);
+  setTimeout(() => startScreenRecording(b.x, b.y, b.width, b.height), 80);
 }
 
 function handleOverlayRecord() {
@@ -746,6 +769,55 @@ function pinImageFileToSticky(filePath: string) {
   openWindowSafely(StickyNoteView, createStickyWindowOptions(x, y, w, h), "贴图窗口打开失败");
 }
 
+function pinClipboardToSticky() {
+  if (!isAvailable) return;
+  const res = parseJson<{
+    ok: boolean;
+    kind: string;
+    width: number;
+    height: number;
+    previewUrl: string;
+    error?: string | null;
+  }>(PixWitCore.loadClipboardToPin(), {
+    ok: false,
+    kind: "",
+    width: 0,
+    height: 0,
+    previewUrl: "",
+    error: "剪贴板为空或不可读",
+  });
+  if (!res.ok || !res.previewUrl) {
+    statusHint.set(res.error ?? "剪贴板没有可贴图的内容");
+    return;
+  }
+
+  const list = displays();
+  const primary = list.find((d) => d.primary) ?? list[0];
+  const screenW = primary?.bounds.size.width ?? 1920;
+  const screenH = primary?.bounds.size.height ?? 1080;
+  const sf = primary?.scaleFactor || 1;
+  let w = Math.max(120, Math.round(res.width / sf));
+  let h = Math.max(72, Math.round(res.height / sf));
+  const maxW = Math.min(720, Math.round(screenW * 0.65));
+  const maxH = Math.min(540, Math.round(screenH * 0.65));
+  if (w > maxW || h > maxH) {
+    const ratio = Math.min(maxW / w, maxH / h);
+    w = Math.max(120, Math.round(w * ratio));
+    h = Math.max(72, Math.round(h * ratio));
+  }
+  const x = (primary?.bounds.origin.x ?? 0) + Math.round((screenW - w) * 0.5);
+  const y = (primary?.bounds.origin.y ?? 0) + Math.round((screenH - h) * 0.5);
+
+  imgWidth.set(res.width);
+  imgHeight.set(res.height);
+  previewUrl.set(res.previewUrl);
+  stickyBaseSize.set({ width: w, height: h });
+  stickyZoom.set(1.0);
+  stickyOpacity.set(1.0);
+  stickyHover.set(false);
+  openWindowSafely(StickyNoteView, createStickyWindowOptions(x, y, w, h), "剪贴板贴图打开失败");
+}
+
 function openSettingsWindow() {
   if (!isAvailable) return;
   loadPreferences();
@@ -762,7 +834,9 @@ function syncTrayMenu() {
     menu: [
       { label: "区域截图 (Alt+W)", onSelect: () => startCaptureFlow(false) },
       { label: "全屏截图", onSelect: () => startCaptureFlow(true) },
-      { label: "开始全屏录屏", onSelect: startFullscreenRecording },
+      { label: "剪贴板直贴为贴图", onSelect: pinClipboardToSticky },
+      { label: "录屏：当前显示器", onSelect: () => startFullscreenRecording("cursor") },
+      { label: "录屏：全跨屏虚拟桌面", onSelect: () => startFullscreenRecording("virtual") },
       { label: "视频剪辑 / GIF 导出", onSelect: () => openMediaStudio() },
       { label: "历史画廊 / 图片查看器", onSelect: openGalleryViewer },
       { label: "偏好设置", onSelect: openSettingsWindow },
@@ -982,6 +1056,9 @@ function RegionSelectorOverlay() {
           dragMode.set("annotate");
           annotStart.set({ x: e.locationX, y: e.locationY });
           annotCurrent.set({ x: e.locationX, y: e.locationY });
+          if (tool === "pen") {
+            freehandPoints.set([{ x: e.locationX, y: e.locationY }]);
+          }
           isAnnotDragging.set(true);
         }
         return;
@@ -1012,10 +1089,20 @@ function RegionSelectorOverlay() {
 
       if (mode === "annotate") {
         const r = selRect();
-        annotCurrent.set({
+        const pt = {
           x: clampNum(e.locationX, r.x, r.x + r.w),
           y: clampNum(e.locationY, r.y, r.y + r.h),
-        });
+        };
+        annotCurrent.set(pt);
+        if (activeTool() === "pen") {
+          freehandPoints.update((pts) => {
+            const last = pts[pts.length - 1];
+            if (!last || Math.hypot(pt.x - last.x, pt.y - last.y) >= 2) {
+              return [...pts, pt];
+            }
+            return pts;
+          });
+        }
         return;
       }
 
@@ -1059,10 +1146,23 @@ function RegionSelectorOverlay() {
         const physThickness = Math.max(1, Math.round(activeThickness() * dpiScale));
         const physFontSize = Math.max(10, Math.round(textFontSize() * dpiScale));
 
-        const rawResult =
-          tool === "text"
-            ? PixWitCore.applyTextAnnotation(p2x, p2y, annotationText(), activeColor(), physFontSize)
-            : PixWitCore.applyAnnotation(tool, p1x, p1y, p2x, p2y, activeColor(), physThickness);
+        let rawResult = "";
+        if (tool === "pen") {
+          const pts = freehandPoints().map((pt) => [
+            clampNum(Math.round(((pt.x - r.x) / r.w) * imgWidth()), 0, imgWidth() - 1),
+            clampNum(Math.round(((pt.y - r.y) / r.h) * imgHeight()), 0, imgHeight() - 1),
+          ]);
+          freehandPoints.set([]);
+          rawResult = PixWitCore.addFreehandStroke(JSON.stringify(pts), activeColor(), physThickness);
+        } else if (tool === "step") {
+          const stepNum = stepCounter();
+          rawResult = PixWitCore.applyAnnotation("step", p2x, p2y, p2x, p2y, activeColor(), stepNum);
+          stepCounter.set(stepNum + 1);
+        } else if (tool === "text") {
+          rawResult = PixWitCore.applyTextAnnotation(p2x, p2y, annotationText(), activeColor(), physFontSize);
+        } else {
+          rawResult = PixWitCore.applyAnnotation(tool, p1x, p1y, p2x, p2y, activeColor(), physThickness);
+        }
 
         const res = parseJson<AnnotationResult>(rawResult, {
           ok: false,
@@ -1127,7 +1227,7 @@ function RegionSelectorOverlay() {
       r(),
       ob().width,
       ob().height,
-      562,
+      658,
       40,
       subBarW(),
       34,
@@ -1167,6 +1267,25 @@ function RegionSelectorOverlay() {
           handleUndo();
         } else if (stage() === "selected" && ((mod && (e.key === "c" || e.key === "C")) || e.key === "Enter")) {
           handleOverlayCopy();
+        } else if (stage() === "idle") {
+          const curSample = colorSample();
+          if (e.key === "c" || e.key === "C") {
+            if (curSample && curSample.ok) {
+              const txt = e.modifiers.shift ? curSample.rgb : curSample.hex;
+              PixWitCore.copyText(txt);
+              showToast(`已复制色值 ${txt}`);
+            }
+          } else if (
+            curSample &&
+            (e.key === "ArrowLeft" || e.key === "ArrowRight" || e.key === "ArrowUp" || e.key === "ArrowDown")
+          ) {
+            const dx = e.key === "ArrowLeft" ? -1 : e.key === "ArrowRight" ? 1 : 0;
+            const dy = e.key === "ArrowUp" ? -1 : e.key === "ArrowDown" ? 1 : 0;
+            const nx = clampNum(curSample.x + dx, 0, Math.max(0, frozenWidth() - 1));
+            const ny = clampNum(curSample.y + dy, 0, Math.max(0, frozenHeight() - 1));
+            const res = parseJson<ColorSampleResult | null>(PixWitCore.sampleFrozenPixel(nx, ny), null);
+            if (res && res.ok) colorSample.set(res);
+          }
         }
       }}
       onLayout={(e) => {
@@ -1205,6 +1324,17 @@ function RegionSelectorOverlay() {
             );
             hoverWindowRect.set(hit);
             hoverZone.set("new");
+            colorPointerPos.set({ x: e.position.x, y: e.position.y });
+            const now = Date.now();
+            if (now - lastColorSampleTs >= 28) {
+              lastColorSampleTs = now;
+              const sx = curOb.width > 0 ? frozenWidth() / curOb.width : 1;
+              const sy = curOb.height > 0 ? frozenHeight() / curOb.height : 1;
+              const px = clampNum(Math.round(e.position.x * sx), 0, Math.max(0, frozenWidth() - 1));
+              const py = clampNum(Math.round(e.position.y * sy), 0, Math.max(0, frozenHeight() - 1));
+              const res = parseJson<ColorSampleResult | null>(PixWitCore.sampleFrozenPixel(px, py), null);
+              if (res && res.ok) colorSample.set(res);
+            }
           } else if (st === "selected") {
             hoverZone.set(hitTestSelection(e.position.x, e.position.y, r(), 10));
           }
@@ -1396,7 +1526,31 @@ function RegionSelectorOverlay() {
                     cx.lineTo(wings.wx2, wings.wy2);
                   }
                   cx.stroke();
-                } else if (tool === "mosaic") {
+                } else if (tool === "pen") {
+                  const pts = freehandPoints();
+                  if (pts.length > 0) {
+                    cx.beginPath();
+                    cx.moveTo(pts[0].x - box.x, pts[0].y - box.y);
+                    for (let i = 1; i < pts.length; i += 1) {
+                      cx.lineTo(pts[i].x - box.x, pts[i].y - box.y);
+                    }
+                    cx.stroke();
+                  }
+                } else if (tool === "step") {
+                  const rBadge = 14;
+                  cx.beginPath();
+                  cx.arc(x2, y2, rBadge, 0, Math.PI * 2);
+                  cx.fillStyle = color;
+                  cx.fill();
+                  cx.lineWidth = 1.5;
+                  cx.strokeStyle = "#FFFFFF";
+                  cx.stroke();
+                  cx.fillStyle = "#FFFFFF";
+                  cx.font = 'bold 13px "Microsoft YaHei UI", sans-serif';
+                  cx.textAlign = "center";
+                  cx.textBaseline = "middle";
+                  cx.fillText(`${stepCounter()}`, x2, y2);
+                } else if (tool === "mosaic" || tool === "blur") {
                   const left = Math.min(x1, x2);
                   const top = Math.min(y1, y2);
                   const mw = Math.max(1, Math.abs(x2 - x1));
@@ -1485,6 +1639,74 @@ function RegionSelectorOverlay() {
             </View>
           </View>
         ) : null}
+
+        {/* 屏幕拾色器 8× 放大镜浮层（idle 悬停显示，方向键微调，C 复制 HEX） */}
+        {stage() === "idle" && colorSample() && colorSample()!.ok ? (() => {
+          const cs = colorSample()!;
+          const ptr = colorPointerPos();
+          const curOb = ob();
+          const hudW = 148;
+          const hudH = 146;
+          const left = ptr.x + 22 + hudW <= curOb.width ? ptr.x + 22 : Math.max(8, ptr.x - hudW - 18);
+          const top = ptr.y + 22 + hudH <= curOb.height ? ptr.y + 22 : Math.max(56, ptr.y - hudH - 18);
+          return (
+            <View
+              style={{
+                position: "absolute",
+                left,
+                top,
+                width: hudW,
+                backgroundColor: "rgba(17, 15, 25, 0.94)",
+                borderRadius: 10,
+                borderWidth: 1,
+                borderColor: T.borderActiveViolet,
+                padding: 8,
+                gap: 6,
+                pointerEvents: "none",
+                boxShadow: [{ x: 0, y: 8, blur: 22, color: "rgba(0, 0, 0, 0.55)" }],
+              }}
+            >
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                <Image
+                  src={cs.loupeUrl}
+                  style={{
+                    width: 64,
+                    height: 64,
+                    borderRadius: 6,
+                    borderWidth: 1,
+                    borderColor: "rgba(255,255,255,0.20)",
+                  }}
+                />
+                <View style={{ flex: 1, gap: 4 }}>
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
+                    <View
+                      style={{
+                        width: 12,
+                        height: 12,
+                        borderRadius: 3,
+                        backgroundColor: cs.hex,
+                        borderWidth: 1,
+                        borderColor: "rgba(255,255,255,0.45)",
+                      }}
+                    />
+                    <Text style={{ color: T.textPrimary, fontSize: 11, fontWeight: "700", fontVariant: ["tabular-nums"] }}>
+                      {cs.hex}
+                    </Text>
+                  </View>
+                  <Text style={{ color: T.textSecondary, fontSize: 9.5, fontVariant: ["tabular-nums"] }}>
+                    {`${cs.r}, ${cs.g}, ${cs.b}`}
+                  </Text>
+                  <Text style={{ color: "#9CA3AF", fontSize: 9.5, fontVariant: ["tabular-nums"] }}>
+                    {`${cs.x}, ${cs.y}`}
+                  </Text>
+                </View>
+              </View>
+              <Text style={{ color: T.violetTint, fontSize: 9.5 }}>
+                C 复制HEX · ⇧C RGB · ↑↓←→微调
+              </Text>
+            </View>
+          );
+        })() : null}
       </View>
 
       {/* Snipaste 一体化就地浮动工具栏（兄弟节点，不被遮罩拖拽手势抢夺） */}
@@ -1532,10 +1754,16 @@ function RegionSelectorOverlay() {
                       ...BTN_TRANSITION,
                     }}
                   >
-                    <Image
-                      src={item.icon}
-                      style={{ width: 15, height: 15, tintColor: selected ? T.violetTint : T.textIcon }}
-                    />
+                    {item.icon ? (
+                      <Image
+                        src={item.icon}
+                        style={{ width: 15, height: 15, tintColor: selected ? T.violetTint : T.textIcon }}
+                      />
+                    ) : (
+                      <Text style={{ color: selected ? T.violetTint : T.textIcon, fontSize: 11.5, fontWeight: "700" }}>
+                        {item.badge}
+                      </Text>
+                    )}
                   </Button>
                 );
               })}
@@ -1796,7 +2024,7 @@ function RegionSelectorOverlay() {
                 boxShadow: [{ x: 0, y: 6, blur: 16, color: "rgba(0, 0, 0, 0.42)" }],
               }}
             >
-              {activeTool() !== "text" ? (
+              {activeTool() !== "text" && activeTool() !== "step" ? (
                 <>
                   {THICKNESS_DOTS.map((opt) => {
                     const selected = activeThickness() === opt.value;
@@ -2051,6 +2279,27 @@ function StickyNoteView() {
               style={{ paddingLeft: 5, paddingRight: 5, height: 18, borderRadius: 999, alignItems: "center", justifyContent: "center" }}
             >
               <Text style={{ color: T.violetTint, fontSize: 10 }}>{`透${Math.round(stickyOpacity() * 100)}%`}</Text>
+            </Button>
+
+            <Button
+              onPress={() => {
+                const res = parseJson<AnnotationResult>(PixWitCore.togglePinChromaKey(), {
+                  ok: false,
+                  previewUrl: "",
+                  undoDepth: 0,
+                  elapsedMs: 0,
+                  message: "去底失败",
+                });
+                if (res.ok && res.previewUrl) {
+                  previewUrl.set(res.previewUrl);
+                }
+                showToast(res.message);
+              }}
+              tooltip="一键透明纯色背景 / 恢复"
+              hoverStyle={{ backgroundColor: T.ghostHover }}
+              style={{ paddingLeft: 5, paddingRight: 5, height: 18, borderRadius: 999, alignItems: "center", justifyContent: "center" }}
+            >
+              <Text style={{ color: T.textSecondary, fontSize: 10 }}>去底</Text>
             </Button>
 
             <View style={{ width: 1, height: 11, backgroundColor: "rgba(255, 255, 255, 0.14)" }} />

@@ -3,11 +3,12 @@
 
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
-use image::{ColorType, ImageEncoder};
+use image::{ColorType, ImageEncoder, ImageFormat};
 use rusqlite::{Connection, params};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, mpsc};
 use std::thread;
@@ -27,6 +28,7 @@ pub struct GalleryItem {
     pub file_size: i64,
     pub modified_ts: i64,
     pub ocr_text: String,
+    pub favorite: bool,
 }
 
 #[derive(Serialize)]
@@ -234,12 +236,17 @@ pub fn open_db(db_path: &Path) -> Result<Connection, String> {
             height INTEGER NOT NULL,
             file_size INTEGER NOT NULL,
             modified_ts INTEGER NOT NULL,
-            ocr_text TEXT NOT NULL DEFAULT ''
+            ocr_text TEXT NOT NULL DEFAULT '',
+            favorite INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS idx_images_folder_mtime ON images(folder, modified_ts DESC);
         ",
     )
     .map_err(|e| format!("sqlite schema init failed: {e}"))?;
+    let _ = conn.execute(
+        "ALTER TABLE images ADD COLUMN favorite INTEGER NOT NULL DEFAULT 0",
+        [],
+    );
     Ok(conn)
 }
 
@@ -357,6 +364,17 @@ pub fn query_images(
     limit: i32,
     offset: i32,
 ) -> Result<GalleryListResult, String> {
+    query_images_with_filter(db_path, folder_opt, search_query, false, limit, offset)
+}
+
+pub fn query_images_with_filter(
+    db_path: &Path,
+    folder_opt: Option<&Path>,
+    search_query: &str,
+    favorites_only: bool,
+    limit: i32,
+    offset: i32,
+) -> Result<GalleryListResult, String> {
     let t0 = Instant::now();
     let conn = open_db(db_path)?;
     let lim = limit.clamp(1, 500) as i64;
@@ -366,86 +384,80 @@ pub fn query_images(
     let folder_str = folder_opt
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
+    let fav_clause = if favorites_only { " AND favorite = 1" } else { "" };
 
     let (total, items): (i64, Vec<GalleryItem>) = match (folder_opt.is_some(), !q_trimmed.is_empty()) {
         (true, true) => {
+            let count_sql = format!(
+                "SELECT COUNT(*) FROM images WHERE folder = ?1 AND (filename LIKE ?2 OR ocr_text LIKE ?2){fav_clause}"
+            );
             let total: i64 = conn
-                .query_row(
-                    "SELECT COUNT(*) FROM images WHERE folder = ?1 AND (filename LIKE ?2 OR ocr_text LIKE ?2)",
-                    params![folder_str, pattern],
-                    |row| row.get(0),
-                )
+                .query_row(&count_sql, params![folder_str, pattern], |row| row.get(0))
                 .map_err(|e| format!("count failed: {e}"))?;
-            let mut stmt = conn
-                .prepare(
-                    "SELECT path, folder, filename, width, height, file_size, modified_ts, ocr_text
-                     FROM images
-                     WHERE folder = ?1 AND (filename LIKE ?2 OR ocr_text LIKE ?2)
-                     ORDER BY modified_ts DESC, id DESC
-                     LIMIT ?3 OFFSET ?4",
-                )
-                .map_err(|e| format!("prepare query failed: {e}"))?;
+            let q_sql = format!(
+                "SELECT path, folder, filename, width, height, file_size, modified_ts, ocr_text, favorite
+                 FROM images
+                 WHERE folder = ?1 AND (filename LIKE ?2 OR ocr_text LIKE ?2){fav_clause}
+                 ORDER BY modified_ts DESC, id DESC
+                 LIMIT ?3 OFFSET ?4"
+            );
+            let mut stmt = conn.prepare(&q_sql).map_err(|e| format!("prepare query failed: {e}"))?;
             let rows = stmt
                 .query_map(params![folder_str, pattern, lim, off], map_gallery_row)
                 .map_err(|e| format!("query failed: {e}"))?;
             (total, rows.flatten().collect())
         }
         (true, false) => {
+            let count_sql = format!("SELECT COUNT(*) FROM images WHERE folder = ?1{fav_clause}");
             let total: i64 = conn
-                .query_row(
-                    "SELECT COUNT(*) FROM images WHERE folder = ?1",
-                    params![folder_str],
-                    |row| row.get(0),
-                )
+                .query_row(&count_sql, params![folder_str], |row| row.get(0))
                 .map_err(|e| format!("count failed: {e}"))?;
-            let mut stmt = conn
-                .prepare(
-                    "SELECT path, folder, filename, width, height, file_size, modified_ts, ocr_text
-                     FROM images
-                     WHERE folder = ?1
-                     ORDER BY modified_ts DESC, id DESC
-                     LIMIT ?2 OFFSET ?3",
-                )
-                .map_err(|e| format!("prepare query failed: {e}"))?;
+            let q_sql = format!(
+                "SELECT path, folder, filename, width, height, file_size, modified_ts, ocr_text, favorite
+                 FROM images
+                 WHERE folder = ?1{fav_clause}
+                 ORDER BY modified_ts DESC, id DESC
+                 LIMIT ?2 OFFSET ?3"
+            );
+            let mut stmt = conn.prepare(&q_sql).map_err(|e| format!("prepare query failed: {e}"))?;
             let rows = stmt
                 .query_map(params![folder_str, lim, off], map_gallery_row)
                 .map_err(|e| format!("query failed: {e}"))?;
             (total, rows.flatten().collect())
         }
         (false, true) => {
+            let count_sql = format!(
+                "SELECT COUNT(*) FROM images WHERE (filename LIKE ?1 OR ocr_text LIKE ?1){fav_clause}"
+            );
             let total: i64 = conn
-                .query_row(
-                    "SELECT COUNT(*) FROM images WHERE filename LIKE ?1 OR ocr_text LIKE ?1",
-                    params![pattern],
-                    |row| row.get(0),
-                )
+                .query_row(&count_sql, params![pattern], |row| row.get(0))
                 .map_err(|e| format!("count failed: {e}"))?;
-            let mut stmt = conn
-                .prepare(
-                    "SELECT path, folder, filename, width, height, file_size, modified_ts, ocr_text
-                     FROM images
-                     WHERE filename LIKE ?1 OR ocr_text LIKE ?1
-                     ORDER BY modified_ts DESC, id DESC
-                     LIMIT ?2 OFFSET ?3",
-                )
-                .map_err(|e| format!("prepare query failed: {e}"))?;
+            let q_sql = format!(
+                "SELECT path, folder, filename, width, height, file_size, modified_ts, ocr_text, favorite
+                 FROM images
+                 WHERE (filename LIKE ?1 OR ocr_text LIKE ?1){fav_clause}
+                 ORDER BY modified_ts DESC, id DESC
+                 LIMIT ?2 OFFSET ?3"
+            );
+            let mut stmt = conn.prepare(&q_sql).map_err(|e| format!("prepare query failed: {e}"))?;
             let rows = stmt
                 .query_map(params![pattern, lim, off], map_gallery_row)
                 .map_err(|e| format!("query failed: {e}"))?;
             (total, rows.flatten().collect())
         }
         (false, false) => {
+            let where_clause = if favorites_only { " WHERE favorite = 1" } else { "" };
+            let count_sql = format!("SELECT COUNT(*) FROM images{where_clause}");
             let total: i64 = conn
-                .query_row("SELECT COUNT(*) FROM images", [], |row| row.get(0))
+                .query_row(&count_sql, [], |row| row.get(0))
                 .map_err(|e| format!("count failed: {e}"))?;
-            let mut stmt = conn
-                .prepare(
-                    "SELECT path, folder, filename, width, height, file_size, modified_ts, ocr_text
-                     FROM images
-                     ORDER BY modified_ts DESC, id DESC
-                     LIMIT ?1 OFFSET ?2",
-                )
-                .map_err(|e| format!("prepare query failed: {e}"))?;
+            let q_sql = format!(
+                "SELECT path, folder, filename, width, height, file_size, modified_ts, ocr_text, favorite
+                 FROM images{where_clause}
+                 ORDER BY modified_ts DESC, id DESC
+                 LIMIT ?1 OFFSET ?2"
+            );
+            let mut stmt = conn.prepare(&q_sql).map_err(|e| format!("prepare query failed: {e}"))?;
             let rows = stmt
                 .query_map(params![lim, off], map_gallery_row)
                 .map_err(|e| format!("query failed: {e}"))?;
@@ -473,7 +485,140 @@ fn map_gallery_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<GalleryItem> {
         file_size: row.get(5)?,
         modified_ts: row.get(6)?,
         ocr_text: row.get(7)?,
+        favorite: row.get::<_, i64>(8).unwrap_or(0) != 0,
     })
+}
+
+pub fn toggle_favorite(db_path: &Path, img_path: &Path) -> Result<bool, String> {
+    let conn = open_db(db_path)?;
+    let p_str = img_path.to_string_lossy().into_owned();
+    let cur: i64 = conn
+        .query_row("SELECT favorite FROM images WHERE path = ?1", params![p_str], |r| r.get(0))
+        .unwrap_or(0);
+    let next = if cur == 0 { 1i64 } else { 0i64 };
+    let changed = conn
+        .execute("UPDATE images SET favorite = ?1 WHERE path = ?2", params![next, p_str])
+        .map_err(|e| format!("update favorite failed: {e}"))?;
+    if changed == 0 {
+        let _ = upsert_single_image(db_path, img_path, 0, 0);
+        conn.execute("UPDATE images SET favorite = ?1 WHERE path = ?2", params![next, p_str])
+            .map_err(|e| format!("update favorite failed: {e}"))?;
+    }
+    Ok(next != 0)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportImageResult {
+    pub ok: bool,
+    pub output_path: String,
+    pub format: String,
+    pub file_size: u64,
+    pub message: String,
+}
+
+pub fn export_image_as_format(src_path: &Path, format: &str, quality: u8) -> ExportImageResult {
+    let norm = format.trim().to_ascii_lowercase();
+    let ext = match norm.as_str() {
+        "jpg" | "jpeg" => "jpg",
+        "webp" => "webp",
+        "bmp" => "bmp",
+        "ico" => "ico",
+        "png" => "png",
+        _ => {
+            return ExportImageResult {
+                ok: false,
+                output_path: String::new(),
+                format: norm,
+                file_size: 0,
+                message: format!("不支持的导出格式: {format}"),
+            };
+        }
+    };
+
+    let img = match image::open(src_path) {
+        Ok(i) => i,
+        Err(e) => {
+            return ExportImageResult {
+                ok: false,
+                output_path: String::new(),
+                format: ext.to_owned(),
+                file_size: 0,
+                message: format!("读取源图片失败: {e}"),
+            };
+        }
+    };
+
+    let parent = src_path.parent().unwrap_or_else(|| Path::new("."));
+    let stem = src_path.file_stem().and_then(|s| s.to_str()).unwrap_or("image");
+    let mut out_path = parent.join(format!("{stem}_export.{ext}"));
+    if out_path.exists() {
+        for idx in 1..1000 {
+            let cand = parent.join(format!("{stem}_export_{idx}.{ext}"));
+            if !cand.exists() {
+                out_path = cand;
+                break;
+            }
+        }
+    }
+
+    let mut bytes = Vec::new();
+    let encode_res: Result<(), String> = match ext {
+        "jpg" => {
+            let rgb = img.to_rgb8();
+            let q = quality.clamp(40, 100);
+            let enc = JpegEncoder::new_with_quality(&mut bytes, q);
+            enc.write_image(rgb.as_raw(), rgb.width(), rgb.height(), ColorType::Rgb8.into())
+                .map_err(|e| format!("JPEG 编码失败: {e}"))
+        }
+        "webp" => img
+            .write_to(&mut Cursor::new(&mut bytes), ImageFormat::WebP)
+            .map_err(|e| format!("WebP 编码失败: {e}")),
+        "bmp" => img
+            .write_to(&mut Cursor::new(&mut bytes), ImageFormat::Bmp)
+            .map_err(|e| format!("BMP 编码失败: {e}")),
+        "ico" => {
+            let resized = if img.width() > 256 || img.height() > 256 {
+                img.resize(256, 256, FilterType::Lanczos3)
+            } else {
+                img
+            };
+            resized
+                .write_to(&mut Cursor::new(&mut bytes), ImageFormat::Ico)
+                .map_err(|e| format!("ICO 编码失败: {e}"))
+        }
+        _ => img
+            .write_to(&mut Cursor::new(&mut bytes), ImageFormat::Png)
+            .map_err(|e| format!("PNG 编码失败: {e}")),
+    };
+
+    if let Err(err) = encode_res {
+        return ExportImageResult {
+            ok: false,
+            output_path: String::new(),
+            format: ext.to_owned(),
+            file_size: 0,
+            message: err,
+        };
+    }
+
+    if let Err(e) = fs::write(&out_path, &bytes) {
+        return ExportImageResult {
+            ok: false,
+            output_path: String::new(),
+            format: ext.to_owned(),
+            file_size: 0,
+            message: format!("写入输出文件失败: {e}"),
+        };
+    }
+
+    ExportImageResult {
+        ok: true,
+        output_path: out_path.to_string_lossy().into_owned(),
+        format: ext.to_owned(),
+        file_size: bytes.len() as u64,
+        message: format!("已导出为 {}（{} KB）", ext.to_ascii_uppercase(), (bytes.len() / 1024).max(1)),
+    }
 }
 
 pub fn load_viewer_image(path: &Path) -> ViewerLoadResult {
@@ -940,6 +1085,34 @@ mod tests {
         let req_hit = request_thumbnails(vec![path_str.clone()], cache_dir, 200);
         assert_eq!(req_hit.queued, 0);
         assert_eq!(req_hit.ready.get(&path_str), Some(&url));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_favorites_and_multi_format_export() {
+        let base = std::env::temp_dir().join("pixwit_gallery_fav_export_test");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let db_path = base.join("history.db");
+        let p1 = base.join("one.png");
+        let p2 = base.join("two.png");
+        write_test_png(&p1, 300, 200);
+        write_test_png(&p2, 120, 80);
+
+        sync_folder(&db_path, &base).unwrap();
+        let fav1 = toggle_favorite(&db_path, &p1).expect("toggle fav on");
+        assert!(fav1);
+        let only_fav = query_images_with_filter(&db_path, Some(&base), "", true, 50, 0).unwrap();
+        assert_eq!(only_fav.total, 1);
+        assert_eq!(only_fav.items[0].filename, "one.png");
+
+        for fmt in ["jpg", "webp", "bmp", "ico"] {
+            let res = export_image_as_format(&p1, fmt, 90);
+            assert!(res.ok, "export {fmt} failed: {}", res.message);
+            assert!(Path::new(&res.output_path).is_file());
+            assert!(res.file_size > 0);
+        }
 
         let _ = fs::remove_dir_all(&base);
     }

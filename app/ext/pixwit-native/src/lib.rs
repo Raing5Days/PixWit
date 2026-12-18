@@ -717,6 +717,262 @@ fn apply_mosaic_rect(
     }
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ColorSampleResult {
+    ok: bool,
+    x: i32,
+    y: i32,
+    r: u8,
+    g: u8,
+    b: u8,
+    hex: String,
+    hex_plain: String,
+    rgb: String,
+    loupe_url: String,
+}
+
+fn sample_frozen_pixel_from_bgra(
+    bgra_bottom_up: &[u8],
+    width: i32,
+    height: i32,
+    px: i32,
+    py: i32,
+) -> ColorSampleResult {
+    if width <= 0 || height <= 0 || bgra_bottom_up.len() < (width as usize) * (height as usize) * 4 {
+        return ColorSampleResult {
+            ok: false,
+            x: px,
+            y: py,
+            r: 0,
+            g: 0,
+            b: 0,
+            hex: "#000000".to_owned(),
+            hex_plain: "000000".to_owned(),
+            rgb: "rgb(0, 0, 0)".to_owned(),
+            loupe_url: String::new(),
+        };
+    }
+
+    let cx = px.clamp(0, width - 1);
+    let cy = py.clamp(0, height - 1);
+    let dib_cy = (height - 1 - cy) as usize;
+    let c_idx = (dib_cy * (width as usize) + (cx as usize)) * 4;
+    let b = bgra_bottom_up[c_idx];
+    let g = bgra_bottom_up[c_idx + 1];
+    let r = bgra_bottom_up[c_idx + 2];
+
+    // Render 11x11 patch upscaled 8x -> 88x88 bottom-up BGRA for loupe PNG
+    const PATCH: i32 = 11;
+    const SCALE: i32 = 8;
+    const LOUPE: i32 = PATCH * SCALE; // 88
+    let mut loupe_bgra = vec![0u8; (LOUPE * LOUPE * 4) as usize];
+
+    for dy_cell in 0..PATCH {
+        let sy = (cy + dy_cell - PATCH / 2).clamp(0, height - 1);
+        let dib_sy = (height - 1 - sy) as usize;
+        for dx_cell in 0..PATCH {
+            let sx = (cx + dx_cell - PATCH / 2).clamp(0, width - 1);
+            let s_idx = (dib_sy * (width as usize) + (sx as usize)) * 4;
+            let pb = bgra_bottom_up[s_idx];
+            let pg = bgra_bottom_up[s_idx + 1];
+            let pr = bgra_bottom_up[s_idx + 2];
+            let is_center = dx_cell == PATCH / 2 && dy_cell == PATCH / 2;
+
+            for py_sub in 0..SCALE {
+                let ly = dy_cell * SCALE + py_sub;
+                let dib_ly = (LOUPE - 1 - ly) as usize;
+                for px_sub in 0..SCALE {
+                    let lx = dx_cell * SCALE + px_sub;
+                    let d_idx = (dib_ly * (LOUPE as usize) + (lx as usize)) * 4;
+                    let on_grid = px_sub == 0 || py_sub == 0;
+                    let on_center_ring = is_center
+                        && (px_sub == 0 || py_sub == 0 || px_sub == SCALE - 1 || py_sub == SCALE - 1);
+                    if on_center_ring {
+                        let inv = if (pr as u16 + pg as u16 + pb as u16) > 380 { 30 } else { 245 };
+                        loupe_bgra[d_idx..d_idx + 4].copy_from_slice(&[inv, inv, inv, 255]);
+                    } else if on_grid {
+                        loupe_bgra[d_idx] = ((pb as u16 * 3 + 40) / 4) as u8;
+                        loupe_bgra[d_idx + 1] = ((pg as u16 * 3 + 40) / 4) as u8;
+                        loupe_bgra[d_idx + 2] = ((pr as u16 * 3 + 40) / 4) as u8;
+                        loupe_bgra[d_idx + 3] = 255;
+                    } else {
+                        loupe_bgra[d_idx..d_idx + 4].copy_from_slice(&[pb, pg, pr, 255]);
+                    }
+                }
+            }
+        }
+    }
+
+    let loupe_url = encode_preview_data_url(LOUPE, LOUPE, &loupe_bgra).unwrap_or_default();
+    let hex_plain = format!("{r:02X}{g:02X}{b:02X}");
+    ColorSampleResult {
+        ok: true,
+        x: cx,
+        y: cy,
+        r,
+        g,
+        b,
+        hex: format!("#{hex_plain}"),
+        hex_plain,
+        rgb: format!("rgb({r}, {g}, {b})"),
+        loupe_url,
+    }
+}
+
+fn apply_blur_rect(
+    buf: &mut [u8],
+    w: i32,
+    h: i32,
+    x1: i32,
+    y1: i32,
+    x2: i32,
+    y2: i32,
+    thickness: i32,
+) {
+    let left = x1.min(x2).clamp(0, w - 1);
+    let right = x1.max(x2).clamp(0, w - 1);
+    let top = y1.min(y2).clamp(0, h - 1);
+    let bottom = y1.max(y2).clamp(0, h - 1);
+    if right <= left || bottom <= top {
+        return;
+    }
+    let radius = (thickness.max(2) * 2).clamp(3, 18);
+    let rw = (right - left + 1) as usize;
+    let rh = (bottom - top + 1) as usize;
+    let mut temp = vec![0u8; rw * rh * 4];
+
+    // Horizontal pass
+    for ry in 0..rh {
+        let py = top + ry as i32;
+        let dib_y = (h - 1 - py) as usize;
+        for rx in 0..rw {
+            let px = left + rx as i32;
+            let mut sb = 0u32;
+            let mut sg = 0u32;
+            let mut sr = 0u32;
+            let mut cnt = 0u32;
+            let x0 = (px - radius).max(left);
+            let x1_c = (px + radius).min(right);
+            for sx in x0..=x1_c {
+                let idx = (dib_y * (w as usize) + (sx as usize)) * 4;
+                sb += buf[idx] as u32;
+                sg += buf[idx + 1] as u32;
+                sr += buf[idx + 2] as u32;
+                cnt += 1;
+            }
+            let t_idx = (ry * rw + rx) * 4;
+            temp[t_idx] = (sb / cnt) as u8;
+            temp[t_idx + 1] = (sg / cnt) as u8;
+            temp[t_idx + 2] = (sr / cnt) as u8;
+            temp[t_idx + 3] = 255;
+        }
+    }
+
+    // Vertical pass
+    for ry in 0..rh {
+        let py = top + ry as i32;
+        let y0 = (ry as i32 - radius).max(0) as usize;
+        let y1_c = (ry as i32 + radius).min(rh as i32 - 1) as usize;
+        for rx in 0..rw {
+            let px = left + rx as i32;
+            let mut sb = 0u32;
+            let mut sg = 0u32;
+            let mut sr = 0u32;
+            let mut cnt = 0u32;
+            for sy in y0..=y1_c {
+                let t_idx = (sy * rw + rx) * 4;
+                sb += temp[t_idx] as u32;
+                sg += temp[t_idx + 1] as u32;
+                sr += temp[t_idx + 2] as u32;
+                cnt += 1;
+            }
+            set_pixel_top_left(buf, w, h, px, py, [(sb / cnt) as u8, (sg / cnt) as u8, (sr / cnt) as u8, 255]);
+        }
+    }
+}
+
+fn draw_step_badge(
+    buf: &mut [u8],
+    w: i32,
+    h: i32,
+    cx: i32,
+    cy: i32,
+    bgra: [u8; 4],
+    step_num: i32,
+) {
+    const DIGITS: [[u8; 7]; 10] = [
+        [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110], // 0
+        [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110], // 1
+        [0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111], // 2
+        [0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110], // 3
+        [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010], // 4
+        [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110], // 5
+        [0b01110, 0b10000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110], // 6
+        [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000], // 7
+        [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110], // 8
+        [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00001, 0b01110], // 9
+    ];
+    let n = step_num.clamp(1, 99);
+    let r = if n >= 10 { 16.0_f32 } else { 14.0_f32 };
+    draw_brush_disc_aa(buf, w, h, cx as f32, cy as f32, r + 1.5, [255, 255, 255, 255]);
+    draw_brush_disc_aa(buf, w, h, cx as f32, cy as f32, r, bgra);
+
+    let text = n.to_string();
+    let scale = 2i32;
+    let glyph_w = 5 * scale;
+    let glyph_h = 7 * scale;
+    let gap = 2i32;
+    let total_w = (text.len() as i32) * glyph_w + ((text.len() as i32) - 1).max(0) * gap;
+    let start_x = cx - total_w / 2;
+    let start_y = cy - glyph_h / 2;
+
+    for (di, ch) in text.chars().enumerate() {
+        let digit = (ch as usize).saturating_sub('0' as usize).min(9);
+        let gx = start_x + (di as i32) * (glyph_w + gap);
+        for row in 0..7 {
+            let bits = DIGITS[digit][row];
+            for col in 0..5 {
+                if (bits >> (4 - col)) & 1 == 1 {
+                    for sy in 0..scale {
+                        for sx in 0..scale {
+                            set_pixel_top_left(
+                                buf,
+                                w,
+                                h,
+                                gx + (col as i32) * scale + sx,
+                                start_y + (row as i32) * scale + sy,
+                                [255, 255, 255, 255],
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn toggle_chroma_key_bgra(buf: &mut [u8], w: i32, h: i32) -> Result<usize, String> {
+    if w <= 0 || h <= 0 || buf.len() < (w as usize) * (h as usize) * 4 {
+        return Err("无效贴图缓冲区".to_owned());
+    }
+    let top_left_dib = ((h - 1) as usize) * (w as usize) * 4;
+    let kb = buf[top_left_dib] as i32;
+    let kg = buf[top_left_dib + 1] as i32;
+    let kr = buf[top_left_dib + 2] as i32;
+    let mut cleared = 0usize;
+    for px in buf[..(w as usize) * (h as usize) * 4].chunks_exact_mut(4) {
+        let db = px[0] as i32 - kb;
+        let dg = px[1] as i32 - kg;
+        let dr = px[2] as i32 - kr;
+        if db * db + dg * dg + dr * dr <= 32 * 32 {
+            px[3] = 0;
+            cleared += 1;
+        }
+    }
+    Ok(cleared)
+}
+
 pub fn rasterize_annotation(
     buf: &mut [u8],
     w: i32,
@@ -733,13 +989,15 @@ pub fn rasterize_annotation(
         return Err("Invalid target capture buffer".to_owned());
     }
     let bgra = parse_hex_bgra(color_hex);
-    let thick = thickness.clamp(1, 48);
+    let thick = thickness.clamp(1, 99);
     match tool {
-        "rect" => draw_rect_outline(buf, w, h, x1, y1, x2, y2, thick, bgra),
-        "line" => draw_thick_line(buf, w, h, x1, y1, x2, y2, thick, bgra),
-        "arrow" => draw_arrow(buf, w, h, x1, y1, x2, y2, thick, bgra),
-        "circle" => draw_ellipse_outline(buf, w, h, x1, y1, x2, y2, thick, bgra),
-        "mosaic" => apply_mosaic_rect(buf, w, h, x1, y1, x2, y2, thick),
+        "rect" => draw_rect_outline(buf, w, h, x1, y1, x2, y2, thick.min(48), bgra),
+        "line" => draw_thick_line(buf, w, h, x1, y1, x2, y2, thick.min(48), bgra),
+        "arrow" => draw_arrow(buf, w, h, x1, y1, x2, y2, thick.min(48), bgra),
+        "circle" => draw_ellipse_outline(buf, w, h, x1, y1, x2, y2, thick.min(48), bgra),
+        "mosaic" => apply_mosaic_rect(buf, w, h, x1, y1, x2, y2, thick.min(48)),
+        "blur" => apply_blur_rect(buf, w, h, x1, y1, x2, y2, thick.min(48)),
+        "step" => draw_step_badge(buf, w, h, x1, y1, bgra, thick),
         other => return Err(format!("Unsupported annotation tool: {other}")),
     }
     Ok(())
@@ -835,9 +1093,12 @@ mod win32 {
         SetTextColor, TRANSPARENT, TextOutW,
     };
     use windows_sys::Win32::System::DataExchange::{
-        CloseClipboard, EmptyClipboard, GetClipboardSequenceNumber, OpenClipboard, SetClipboardData,
+        CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
+        IsClipboardFormatAvailable, OpenClipboard, SetClipboardData,
     };
-    use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+    use windows_sys::Win32::System::Memory::{
+        GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+    };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetCursorPos, GetSystemMetrics, GetWindowRect, GetWindowTextLengthW,
         GetWindowTextW, IsIconic, IsWindowVisible, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN,
@@ -917,6 +1178,45 @@ mod win32 {
                 return Err("GetDIBits failed".to_owned());
             }
             Ok((origin_x, origin_y, width, height, buf))
+        }
+    }
+
+    pub fn get_cursor_monitor_rect() -> (i32, i32, i32, i32) {
+        unsafe {
+            let mut pt = POINT { x: 0, y: 0 };
+            if GetCursorPos(&mut pt) != 0 {
+                let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+                if !hmon.is_null() {
+                    let mut mi: MONITORINFO = std::mem::zeroed();
+                    mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+                    if GetMonitorInfoW(hmon, &mut mi) != 0 {
+                        let r = mi.rcMonitor;
+                        let w = r.right - r.left;
+                        let h = r.bottom - r.top;
+                        if w > 0 && h > 0 {
+                            return (r.left, r.top, w, h);
+                        }
+                    }
+                }
+            }
+            let width = GetSystemMetrics(SM_CXSCREEN).max(640);
+            let height = GetSystemMetrics(SM_CYSCREEN).max(480);
+            (0, 0, width, height)
+        }
+    }
+
+    pub fn get_virtual_screen_rect() -> (i32, i32, i32, i32) {
+        unsafe {
+            let ox = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            let oy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            let w = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+            let h = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+            if w > 0 && h > 0 {
+                return (ox, oy, w, h);
+            }
+            let width = GetSystemMetrics(SM_CXSCREEN).max(640);
+            let height = GetSystemMetrics(SM_CYSCREEN).max(480);
+            (0, 0, width, height)
         }
     }
 
@@ -1145,6 +1445,129 @@ mod win32 {
         unsafe { GetClipboardSequenceNumber() }
     }
 
+    pub fn read_clipboard_image_or_text() -> Result<(String, i32, i32, Vec<u8>), String> {
+        unsafe {
+            if OpenClipboard(null_mut()) == 0 {
+                return Err("无法打开系统剪贴板".to_owned());
+            }
+
+            if IsClipboardFormatAvailable(CF_DIB_FORMAT) != 0 {
+                let h_dib = GetClipboardData(CF_DIB_FORMAT);
+                if !h_dib.is_null() {
+                    let size = GlobalSize(h_dib);
+                    let ptr = GlobalLock(h_dib) as *const u8;
+                    if !ptr.is_null() && size >= std::mem::size_of::<BITMAPINFOHEADER>() {
+                        let raw = std::slice::from_raw_parts(ptr, size);
+                        let mut hdr: BITMAPINFOHEADER = std::mem::zeroed();
+                        std::ptr::copy_nonoverlapping(
+                            raw.as_ptr(),
+                            (&mut hdr as *mut BITMAPINFOHEADER).cast::<u8>(),
+                            std::mem::size_of::<BITMAPINFOHEADER>(),
+                        );
+                        let w = hdr.biWidth;
+                        let h_raw = hdr.biHeight;
+                        let h = h_raw.abs();
+                        let bpp = hdr.biBitCount;
+                        let header_len = (hdr.biSize as usize).max(std::mem::size_of::<BITMAPINFOHEADER>());
+                        let mask_offset = if hdr.biSize == 40 && hdr.biCompression == 3 { 12 } else { 0 };
+                        let px_offset = header_len + mask_offset;
+
+                        if w > 0 && h > 0 && (bpp == 24 || bpp == 32) && raw.len() > px_offset {
+                            let pixels = &raw[px_offset..];
+                            let mut bgra = vec![0u8; (w as usize) * (h as usize) * 4];
+                            let row_bytes = if bpp == 32 {
+                                (w as usize) * 4
+                            } else {
+                                ((w as usize) * 3 + 3) & !3
+                            };
+                            for row in 0..(h as usize) {
+                                let dst_row = if h_raw > 0 { row } else { (h as usize) - 1 - row };
+                                let src_off = row * row_bytes;
+                                if src_off + row_bytes > pixels.len() {
+                                    break;
+                                }
+                                let dst_off = dst_row * (w as usize) * 4;
+                                if bpp == 32 {
+                                    bgra[dst_off..dst_off + (w as usize) * 4]
+                                        .copy_from_slice(&pixels[src_off..src_off + (w as usize) * 4]);
+                                    for px in bgra[dst_off..dst_off + (w as usize) * 4].chunks_exact_mut(4) {
+                                        if px[3] == 0 {
+                                            px[3] = 255;
+                                        }
+                                    }
+                                } else {
+                                    for col in 0..(w as usize) {
+                                        bgra[dst_off + col * 4] = pixels[src_off + col * 3];
+                                        bgra[dst_off + col * 4 + 1] = pixels[src_off + col * 3 + 1];
+                                        bgra[dst_off + col * 4 + 2] = pixels[src_off + col * 3 + 2];
+                                        bgra[dst_off + col * 4 + 3] = 255;
+                                    }
+                                }
+                            }
+                            GlobalUnlock(h_dib);
+                            CloseClipboard();
+                            return Ok(("image".to_owned(), w, h, bgra));
+                        }
+                    }
+                    if !ptr.is_null() {
+                        GlobalUnlock(h_dib);
+                    }
+                }
+            }
+
+            if IsClipboardFormatAvailable(CF_UNICODETEXT_FORMAT) != 0 {
+                let h_txt = GetClipboardData(CF_UNICODETEXT_FORMAT);
+                if !h_txt.is_null() {
+                    let size = GlobalSize(h_txt);
+                    let ptr = GlobalLock(h_txt) as *const u16;
+                    if !ptr.is_null() && size >= 2 {
+                        let u16_slice = std::slice::from_raw_parts(ptr, size / 2);
+                        let end = u16_slice.iter().position(|&c| c == 0).unwrap_or(u16_slice.len());
+                        let text = String::from_utf16_lossy(&u16_slice[..end]).trim().to_owned();
+                        GlobalUnlock(h_txt);
+                        CloseClipboard();
+                        if !text.is_empty() {
+                            let lines: Vec<String> = text
+                                .lines()
+                                .take(16)
+                                .map(|l| l.chars().take(52).collect::<String>())
+                                .collect();
+                            let max_chars = lines.iter().map(|l| l.chars().count()).max().unwrap_or(10);
+                            let card_w = ((max_chars as i32) * 14 + 36).clamp(240, 680);
+                            let card_h = ((lines.len() as i32) * 24 + 32).clamp(72, 460);
+                            let mut card = vec![0u8; (card_w as usize) * (card_h as usize) * 4];
+                            for px in card.chunks_exact_mut(4) {
+                                // #181624 -> BGRA
+                                px[0] = 0x24;
+                                px[1] = 0x16;
+                                px[2] = 0x18;
+                                px[3] = 255;
+                            }
+                            for (idx, line) in lines.iter().enumerate() {
+                                let _ = draw_text_on_bgra(
+                                    &mut card,
+                                    card_w,
+                                    card_h,
+                                    18,
+                                    16 + (idx as i32) * 24,
+                                    line,
+                                    [0xF5, 0xF4, 0xF4, 255],
+                                    17,
+                                );
+                            }
+                            return Ok(("text".to_owned(), card_w, card_h, card));
+                        }
+                    } else if !ptr.is_null() {
+                        GlobalUnlock(h_txt);
+                    }
+                }
+            }
+
+            CloseClipboard();
+            Err("剪贴板中没有可贴图的图片或文字".to_owned())
+        }
+    }
+
     unsafe extern "system" fn enum_window_proc(hwnd: HWND, lparam: LPARAM) -> i32 {
         unsafe {
             if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
@@ -1228,6 +1651,45 @@ mod win32 {
 mod win32 {
     use super::WindowInfo;
 
+    pub fn get_cursor_monitor_rect() -> (i32, i32, i32, i32) {
+        unsafe {
+            let mut pt = POINT { x: 0, y: 0 };
+            if GetCursorPos(&mut pt) != 0 {
+                let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+                if !hmon.is_null() {
+                    let mut mi: MONITORINFO = std::mem::zeroed();
+                    mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+                    if GetMonitorInfoW(hmon, &mut mi) != 0 {
+                        let r = mi.rcMonitor;
+                        let w = r.right - r.left;
+                        let h = r.bottom - r.top;
+                        if w > 0 && h > 0 {
+                            return (r.left, r.top, w, h);
+                        }
+                    }
+                }
+            }
+            let width = GetSystemMetrics(SM_CXSCREEN).max(640);
+            let height = GetSystemMetrics(SM_CYSCREEN).max(480);
+            (0, 0, width, height)
+        }
+    }
+
+    pub fn get_virtual_screen_rect() -> (i32, i32, i32, i32) {
+        unsafe {
+            let ox = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            let oy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            let w = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+            let h = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+            if w > 0 && h > 0 {
+                return (ox, oy, w, h);
+            }
+            let width = GetSystemMetrics(SM_CXSCREEN).max(640);
+            let height = GetSystemMetrics(SM_CYSCREEN).max(480);
+            (0, 0, width, height)
+        }
+    }
+
     pub fn capture_virtual_screen_bgra() -> Result<(i32, i32, i32, i32, Vec<u8>), String> {
         Err("Win32 screen capture is only supported on Windows".to_owned())
     }
@@ -1263,6 +1725,18 @@ mod win32 {
 
     pub fn list_visible_windows() -> Vec<WindowInfo> {
         Vec::new()
+    }
+
+    pub fn get_cursor_monitor_rect() -> (i32, i32, i32, i32) {
+        (0, 0, 1920, 1080)
+    }
+
+    pub fn get_virtual_screen_rect() -> (i32, i32, i32, i32) {
+        (0, 0, 1920, 1080)
+    }
+
+    pub fn read_clipboard_image_or_text() -> Result<(String, i32, i32, Vec<u8>), String> {
+        Err("Win32 clipboard is only supported on Windows".to_owned())
     }
 }
 
@@ -1312,7 +1786,17 @@ fn collect_quick_folders() -> Vec<QuickFolderItem> {
     });
 
     if let Some(profile) = std::env::var_os("USERPROFILE").map(PathBuf::from) {
+        let rec_dir = profile.join("Videos").join("PixWit");
+        if rec_dir.is_dir() {
+            items.push(QuickFolderItem {
+                id: "videos_pixwit".to_owned(),
+                label: "录屏视频".to_owned(),
+                path: rec_dir.to_string_lossy().into_owned(),
+                kind: "special".to_owned(),
+            });
+        }
         for (id, label, sub) in [
+            ("videos", "视频", "Videos"),
             ("desktop", "桌面", "Desktop"),
             ("pictures", "图片", "Pictures"),
             ("downloads", "下载", "Downloads"),
@@ -1429,6 +1913,170 @@ fn list_subdirs_exact(target: &Path) -> ListDirsResult {
             dirs: Vec::new(),
             error: Some(format!("无法读取目录: {err}")),
         },
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct VideoFileEntry {
+    name: String,
+    path: String,
+    file_size: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ListVideoEntriesResult {
+    ok: bool,
+    path: String,
+    parent: String,
+    dirs: Vec<DirEntryItem>,
+    videos: Vec<VideoFileEntry>,
+    error: Option<String>,
+}
+
+fn is_supported_video_file(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".mp4")
+        || lower.ends_with(".mkv")
+        || lower.ends_with(".mov")
+        || lower.ends_with(".avi")
+        || lower.ends_with(".webm")
+}
+
+fn list_video_entries_for_path(raw_path: &str) -> ListVideoEntriesResult {
+    let trimmed = raw_path.trim();
+    let target = if trimmed.is_empty() {
+        let vid = media::videos_output_dir();
+        if vid.is_dir() {
+            vid
+        } else {
+            std::env::var_os("USERPROFILE")
+                .map(PathBuf::from)
+                .unwrap_or_else(default_history_dir)
+        }
+    } else {
+        PathBuf::from(trimmed)
+    };
+
+    let dir_res = if target.is_dir() {
+        list_subdirs_exact(&target)
+    } else {
+        let fallback = target
+            .parent()
+            .filter(|p| p.is_dir())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(media::videos_output_dir);
+        let _ = fs::create_dir_all(&fallback);
+        list_subdirs_exact(&fallback)
+    };
+
+    let mut videos = Vec::new();
+    if let Ok(entries) = fs::read_dir(&dir_res.path) {
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if !ft.is_file() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !is_supported_video_file(&name) {
+                continue;
+            }
+            let file_size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            videos.push(VideoFileEntry {
+                name,
+                path: entry.path().to_string_lossy().into_owned(),
+                file_size,
+            });
+        }
+        videos.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    }
+
+    ListVideoEntriesResult {
+        ok: dir_res.ok,
+        path: dir_res.path,
+        parent: dir_res.parent,
+        dirs: dir_res.dirs,
+        videos,
+        error: dir_res.error,
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RuntimeDiagnostics {
+    ffmpeg_ready: bool,
+    ffprobe_ready: bool,
+    ort_ready: bool,
+    ocr_models_ready: bool,
+    vc_runtime_ready: bool,
+    missing_items: Vec<String>,
+    exe_dir: String,
+    app_data_dir: String,
+    summary: String,
+}
+
+fn check_vc_runtime_ready() -> bool {
+    #[cfg(windows)]
+    {
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(parent) = exe.parent()
+            && parent.join("vcruntime140.dll").is_file()
+        {
+            return true;
+        }
+        let sys_root = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("C:\\Windows"));
+        let sys32 = sys_root.join("System32");
+        sys32.join("vcruntime140.dll").is_file() || sys32.join("vcruntime140_1.dll").is_file()
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
+fn collect_runtime_diagnostics() -> RuntimeDiagnostics {
+    let ffmpeg_ready = media::discover_tool("ffmpeg.exe").is_some();
+    let ffprobe_ready = media::discover_tool("ffprobe.exe").is_some();
+    let (ort_ready, ocr_models_ready) = ocr::check_ocr_assets();
+    let vc_runtime_ready = check_vc_runtime_ready();
+
+    let mut missing = Vec::new();
+    if !ffmpeg_ready || !ffprobe_ready {
+        missing.push("FFmpeg / FFprobe（录屏与剪辑导出）".to_owned());
+    }
+    if !ort_ready || !ocr_models_ready {
+        missing.push("ONNX Runtime / PP-OCR 模型（离线文字识别）".to_owned());
+    }
+    if !vc_runtime_ready {
+        missing.push("Visual C++ 2015–2022 运行库 (x64)".to_owned());
+    }
+
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_string_lossy().into_owned()))
+        .unwrap_or_default();
+    let app_data_dir = gallery::app_data_dir().to_string_lossy().into_owned();
+    let summary = if missing.is_empty() {
+        "所有离线依赖就绪（便携包或系统目录均可离线运行）".to_owned()
+    } else {
+        format!("缺少 {} 项可选依赖，请放入程序目录或 %LOCALAPPDATA%\\PixWit", missing.len())
+    };
+
+    RuntimeDiagnostics {
+        ffmpeg_ready,
+        ffprobe_ready,
+        ort_ready,
+        ocr_models_ready,
+        vc_runtime_ready,
+        missing_items: missing,
+        exe_dir,
+        app_data_dir,
+        summary,
     }
 }
 
@@ -1784,6 +2432,237 @@ impl PixWitCore {
         .unwrap_or_default()
     }
 
+    /// Samples a single physical pixel + 8x 11x11 loupe from the frozen frame for Screen Color Picker.
+    pub fn sample_frozen_pixel(px: i32, py: i32) -> String {
+        let Ok(guard) = frozen_state().lock() else {
+            return serde_json::to_string(&sample_frozen_pixel_from_bgra(&[], 0, 0, px, py)).unwrap_or_default();
+        };
+        let Some(frame) = guard.as_ref() else {
+            return serde_json::to_string(&sample_frozen_pixel_from_bgra(&[], 0, 0, px, py)).unwrap_or_default();
+        };
+        serde_json::to_string(&sample_frozen_pixel_from_bgra(
+            &frame.bgra_bottom_up,
+            frame.width,
+            frame.height,
+            px,
+            py,
+        ))
+        .unwrap_or_default()
+    }
+
+    /// Draws a smooth connected freehand stroke from `points_json` (`[[x,y], ...]`) onto `LAST_CAPTURE`.
+    pub fn add_freehand_stroke(points_json: String, color_hex: String, thickness: i32) -> String {
+        let t0 = Instant::now();
+        let pts: Vec<[i32; 2]> = serde_json::from_str(&points_json).unwrap_or_default();
+        if pts.is_empty() {
+            return serde_json::to_string(&AnnotationResult {
+                ok: false,
+                preview_url: String::new(),
+                undo_depth: 0,
+                elapsed_ms: 0.0,
+                message: "画笔路径为空".to_owned(),
+            })
+            .unwrap_or_default();
+        }
+        let mut guard = match capture_state().lock() {
+            Ok(g) => g,
+            Err(_) => {
+                return serde_json::to_string(&AnnotationResult {
+                    ok: false,
+                    preview_url: String::new(),
+                    undo_depth: 0,
+                    elapsed_ms: 0.0,
+                    message: "内部状态锁异常".to_owned(),
+                })
+                .unwrap_or_default();
+            }
+        };
+        let Some(state) = guard.as_mut() else {
+            return serde_json::to_string(&AnnotationResult {
+                ok: false,
+                preview_url: String::new(),
+                undo_depth: 0,
+                elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                message: "尚无最近截图，请先截图".to_owned(),
+            })
+            .unwrap_or_default();
+        };
+        let snapshot = state.bgra_bottom_up.clone();
+        let bgra = parse_hex_bgra(&color_hex);
+        let thick = thickness.clamp(1, 48);
+        if pts.len() == 1 {
+            draw_thick_line(
+                &mut state.bgra_bottom_up,
+                state.width,
+                state.height,
+                pts[0][0],
+                pts[0][1],
+                pts[0][0],
+                pts[0][1],
+                thick,
+                bgra,
+            );
+        } else {
+            for win in pts.windows(2) {
+                draw_thick_line(
+                    &mut state.bgra_bottom_up,
+                    state.width,
+                    state.height,
+                    win[0][0],
+                    win[0][1],
+                    win[1][0],
+                    win[1][1],
+                    thick,
+                    bgra,
+                );
+            }
+        }
+        let undo_depth = if let Ok(mut stack) = undo_stack().lock() {
+            if stack.len() >= MAX_UNDO_DEPTH {
+                stack.remove(0);
+            }
+            stack.push(snapshot);
+            stack.len()
+        } else {
+            0
+        };
+        state.modified = true;
+        let preview_url =
+            encode_preview_data_url(state.width, state.height, &state.bgra_bottom_up).unwrap_or_default();
+        serde_json::to_string(&AnnotationResult {
+            ok: true,
+            preview_url,
+            undo_depth,
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            message: "已添加手绘标注".to_owned(),
+        })
+        .unwrap_or_default()
+    }
+
+    /// Loads clipboard image (CF_DIB) or renders clipboard text into LAST_CAPTURE for StickyNote pinning.
+    pub fn load_clipboard_to_pin() -> String {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct ClipPinResult {
+            ok: bool,
+            kind: String,
+            width: i32,
+            height: i32,
+            preview_url: String,
+            error: Option<String>,
+        }
+        let (kind, w, h, bgra) = match win32::read_clipboard_image_or_text() {
+            Ok(v) => v,
+            Err(e) => {
+                return serde_json::to_string(&ClipPinResult {
+                    ok: false,
+                    kind: String::new(),
+                    width: 0,
+                    height: 0,
+                    preview_url: String::new(),
+                    error: Some(e),
+                })
+                .unwrap_or_default();
+            }
+        };
+        let preview_url = encode_preview_data_url(w, h, &bgra).unwrap_or_default();
+        if let Ok(mut stack) = undo_stack().lock() {
+            stack.clear();
+        }
+        if let Ok(mut guard) = capture_state().lock() {
+            *guard = Some(LastCaptureState {
+                width: w,
+                height: h,
+                bgra_bottom_up: bgra,
+                clipboard_seq: 0,
+                modified: true,
+            });
+        }
+        serde_json::to_string(&ClipPinResult {
+            ok: true,
+            kind,
+            width: w,
+            height: h,
+            preview_url,
+            error: None,
+        })
+        .unwrap_or_default()
+    }
+
+    /// Toggles chroma-key transparency on the current sticky capture based on its top-left corner color.
+    pub fn toggle_pin_chroma_key() -> String {
+        let t0 = Instant::now();
+        let mut guard = match capture_state().lock() {
+            Ok(g) => g,
+            Err(_) => {
+                return serde_json::to_string(&AnnotationResult {
+                    ok: false,
+                    preview_url: String::new(),
+                    undo_depth: 0,
+                    elapsed_ms: 0.0,
+                    message: "内部状态锁异常".to_owned(),
+                })
+                .unwrap_or_default();
+            }
+        };
+        let Some(state) = guard.as_mut() else {
+            return serde_json::to_string(&AnnotationResult {
+                ok: false,
+                preview_url: String::new(),
+                undo_depth: 0,
+                elapsed_ms: 0.0,
+                message: "尚无贴图内容".to_owned(),
+            })
+            .unwrap_or_default();
+        };
+        let top_left_dib = ((state.height - 1).max(0) as usize) * (state.width as usize) * 4;
+        let already_transparent = state
+            .bgra_bottom_up
+            .get(top_left_dib + 3)
+            .copied()
+            .unwrap_or(255)
+            == 0;
+        if already_transparent {
+            if let Ok(mut stack) = undo_stack().lock()
+                && let Some(prev) = stack.pop()
+            {
+                state.bgra_bottom_up = prev;
+                let preview_url =
+                    encode_preview_data_url(state.width, state.height, &state.bgra_bottom_up).unwrap_or_default();
+                return serde_json::to_string(&AnnotationResult {
+                    ok: true,
+                    preview_url,
+                    undo_depth: stack.len(),
+                    elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                    message: "已恢复纯色背景".to_owned(),
+                })
+                .unwrap_or_default();
+            }
+        }
+        let snapshot = state.bgra_bottom_up.clone();
+        let _ = toggle_chroma_key_bgra(&mut state.bgra_bottom_up, state.width, state.height);
+        let undo_depth = if let Ok(mut stack) = undo_stack().lock() {
+            if stack.len() >= MAX_UNDO_DEPTH {
+                stack.remove(0);
+            }
+            stack.push(snapshot);
+            stack.len()
+        } else {
+            0
+        };
+        state.modified = true;
+        let preview_url =
+            encode_preview_data_url(state.width, state.height, &state.bgra_bottom_up).unwrap_or_default();
+        serde_json::to_string(&AnnotationResult {
+            ok: true,
+            preview_url,
+            undo_depth,
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            message: "已一键透明纯色背景".to_owned(),
+        })
+        .unwrap_or_default()
+    }
+
     /// Undoes the last annotation step from the undo stack.
     pub fn undo_annotation() -> String {
         let t0 = Instant::now();
@@ -2018,6 +2897,75 @@ impl PixWitCore {
             })
             .unwrap_or_default(),
         }
+    }
+
+    /// Queries gallery images with optional `favorites_only` filter.
+    pub fn query_gallery_favorites(
+        folder: String,
+        query: String,
+        favorites_only: bool,
+        limit: i32,
+        offset: i32,
+    ) -> String {
+        let target_dir = if folder.trim().is_empty() {
+            let d = history_dir();
+            let _ = fs::create_dir_all(&d);
+            d
+        } else {
+            PathBuf::from(folder.trim())
+        };
+        let db_path = gallery::default_history_db_path();
+        let _ = gallery::sync_folder(&db_path, &target_dir);
+        match gallery::query_images_with_filter(
+            &db_path,
+            Some(&target_dir),
+            &query,
+            favorites_only,
+            limit,
+            offset,
+        ) {
+            Ok(res) => serde_json::to_string(&res).unwrap_or_default(),
+            Err(err) => serde_json::to_string(&gallery::GalleryListResult {
+                ok: false,
+                total: 0,
+                folder: target_dir.to_string_lossy().into_owned(),
+                items: Vec::new(),
+                elapsed_ms: 0.0,
+                error: Some(err),
+            })
+            .unwrap_or_default(),
+        }
+    }
+
+    /// Toggles favorite status for a gallery image in SQLite.
+    pub fn toggle_gallery_favorite(path: String) -> String {
+        #[derive(Serialize)]
+        struct FavResult {
+            ok: bool,
+            favorite: bool,
+            message: String,
+        }
+        let db_path = gallery::default_history_db_path();
+        match gallery::toggle_favorite(&db_path, std::path::Path::new(path.trim())) {
+            Ok(fav) => serde_json::to_string(&FavResult {
+                ok: true,
+                favorite: fav,
+                message: if fav { "已添加到收藏" } else { "已取消收藏" }.to_owned(),
+            })
+            .unwrap_or_default(),
+            Err(err) => serde_json::to_string(&FavResult {
+                ok: false,
+                favorite: false,
+                message: err,
+            })
+            .unwrap_or_default(),
+        }
+    }
+
+    /// Exports an image file into `jpg`, `webp`, `bmp`, `ico`, or `png` beside the source image.
+    pub fn export_image_format(path: String, format: String) -> String {
+        let res = gallery::export_image_as_format(std::path::Path::new(path.trim()), &format, 92);
+        serde_json::to_string(&res).unwrap_or_default()
     }
 
     /// Generates or loads a cached JPEG thumbnail `data:image/jpeg;base64,...` URL.
@@ -2259,6 +3207,95 @@ impl PixWitCore {
             max_width.max(240) as u32,
         );
         serde_json::to_string(&res).unwrap_or_default()
+    }
+
+    /// Extracts a single JPEG data URL preview frame at `time_sec` for visual scrubbing.
+    pub fn extract_video_frame(path: String, time_sec: f64, max_width: i32) -> String {
+        let res = media::extract_video_frame(
+            std::path::Path::new(path.trim()),
+            time_sec,
+            max_width.max(120) as u32,
+        );
+        serde_json::to_string(&res).unwrap_or_default()
+    }
+
+    /// Extracts evenly spaced JPEG thumbnails across the video for the timeline filmstrip.
+    pub fn extract_video_filmstrip(path: String, duration_sec: f64, count: i32) -> String {
+        let res = media::extract_video_filmstrip(
+            std::path::Path::new(path.trim()),
+            duration_sec,
+            count.clamp(4, 10) as u32,
+        );
+        serde_json::to_string(&res).unwrap_or_default()
+    }
+
+    /// Starts an asynchronous FFmpeg export job (MP4 or GIF) with progress reporting.
+    pub fn start_media_export(request_json: String) -> String {
+        let req = match serde_json::from_str::<media::ExportRequest>(&request_json) {
+            Ok(r) => r,
+            Err(err) => {
+                let fail = media::ExportJobStatus {
+                    ok: false,
+                    stage: "failed".to_owned(),
+                    message: format!("导出参数格式错误: {err}"),
+                    ..Default::default()
+                };
+                return serde_json::to_string(&fail).unwrap_or_default();
+            }
+        };
+        serde_json::to_string(&media::start_media_export(req)).unwrap_or_default()
+    }
+
+    /// Polls progress and status of the active or most recent media export job.
+    pub fn get_media_export_status() -> String {
+        serde_json::to_string(&media::get_media_export_status()).unwrap_or_default()
+    }
+
+    /// Cancels the active media export job and cleans up incomplete output files.
+    pub fn cancel_media_export() -> String {
+        serde_json::to_string(&media::cancel_media_export()).unwrap_or_default()
+    }
+
+    /// Opens a file with the default OS handler without flashing a console window.
+    pub fn open_file_in_os(path: String) -> bool {
+        media::open_file_in_os(&path)
+    }
+
+    /// Returns physical pixel bounds `(x, y, width, height)` for cursor monitor or virtual desktop.
+    pub fn get_recording_target_bounds(scope: String) -> String {
+        #[derive(Serialize)]
+        struct TargetBounds {
+            x: i32,
+            y: i32,
+            width: i32,
+            height: i32,
+        }
+        let (x, y, width, height) = if scope.trim().eq_ignore_ascii_case("virtual") {
+            win32::get_virtual_screen_rect()
+        } else {
+            win32::get_cursor_monitor_rect()
+        };
+        serde_json::to_string(&TargetBounds { x, y, width, height }).unwrap_or_default()
+    }
+
+    /// Checks availability of FFmpeg/FFprobe, ONNX Runtime + PP-OCR models, and VC++ runtime.
+    pub fn get_runtime_diagnostics() -> String {
+        serde_json::to_string(&collect_runtime_diagnostics()).unwrap_or_default()
+    }
+
+    /// Opens `%LOCALAPPDATA%\PixWit` in Windows Explorer for external dependency placement.
+    pub fn open_app_data_dir() -> bool {
+        let dir = gallery::app_data_dir();
+        let _ = fs::create_dir_all(&dir);
+        let mut cmd = Command::new("explorer");
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd.arg(&dir).spawn().is_ok()
+    }
+
+    /// Lists subdirectories and supported video files inside `path` for the custom dark video picker.
+    pub fn list_video_entries(path: String) -> String {
+        serde_json::to_string(&list_video_entries_for_path(&path)).unwrap_or_default()
     }
 
     /// Returns quick-access folders (default history, desktop, pictures, downloads, documents, drives).
@@ -2707,5 +3744,65 @@ mod tests {
         let dib_y = (h - 1 - 40) as usize;
         let idx = (dib_y * (w as usize) + 56) * 4;
         assert_eq!(&work[idx..idx + 4], &[68, 68, 239, 255]);
+    }
+
+    #[test]
+    fn test_runtime_diagnostics_and_video_listing() {
+        let diag = collect_runtime_diagnostics();
+        assert!(!diag.app_data_dir.is_empty());
+        assert!(!diag.summary.is_empty());
+
+        let bounds_json = PixWitCore::get_recording_target_bounds("virtual".to_owned());
+        let parsed: serde_json::Value = serde_json::from_str(&bounds_json).expect("valid bounds json");
+        assert!(parsed["width"].as_i64().unwrap_or(0) >= 640);
+        assert!(parsed["height"].as_i64().unwrap_or(0) >= 480);
+
+        let root = std::env::temp_dir().join("pixwit_video_list_test");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("SubClips")).unwrap();
+        fs::write(root.join("alpha.mp4"), b"1234").unwrap();
+        fs::write(root.join("beta.mkv"), b"12345").unwrap();
+        fs::write(root.join("ignore.txt"), b"abc").unwrap();
+
+        let listed = list_video_entries_for_path(&root.to_string_lossy());
+        assert!(listed.ok);
+        assert_eq!(listed.dirs.len(), 1);
+        assert_eq!(listed.videos.len(), 2);
+        assert_eq!(listed.videos[0].name, "alpha.mp4");
+        assert_eq!(listed.videos[1].name, "beta.mkv");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_color_picker_blur_step_and_chroma_key() {
+        let w = 40;
+        let h = 40;
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                set_pixel_top_left(&mut buf, w, h, x, y, [200, 120, 40, 255]);
+            }
+        }
+        set_pixel_top_left(&mut buf, w, h, 20, 20, [10, 20, 30, 255]);
+
+        let sample = sample_frozen_pixel_from_bgra(&buf, w, h, 20, 20);
+        assert!(sample.ok);
+        assert_eq!((sample.r, sample.g, sample.b), (30, 20, 10));
+        assert_eq!(sample.hex, "#1E140A");
+        assert!(sample.loupe_url.starts_with("data:image/png;base64,"));
+
+        let mut work = buf.clone();
+        rasterize_annotation(&mut work, w, h, "blur", 10, 10, 30, 30, "#000000", 4).unwrap();
+        assert_ne!(work, buf);
+
+        let mut step_buf = buf.clone();
+        rasterize_annotation(&mut step_buf, w, h, "step", 20, 20, 20, 20, "#8B5CF6", 12).unwrap();
+        assert_ne!(step_buf, buf);
+
+        let cleared = toggle_chroma_key_bgra(&mut work, w, h).unwrap();
+        assert!(cleared > 100);
+        let top_left_alpha = work[((h - 1) as usize) * (w as usize) * 4 + 3];
+        assert_eq!(top_left_alpha, 0);
     }
 }

@@ -19,6 +19,7 @@ export interface GalleryItem {
   fileSize: number;
   modifiedTs: number;
   ocrText: string;
+  favorite?: boolean;
 }
 
 interface GalleryListResult {
@@ -66,6 +67,7 @@ interface GalleryRow {
 const currentFolder = signal<string>("");
 const activeFolderLabel = signal<string>("截图历史");
 const searchQuery = signal<string>("");
+const favoritesOnly = signal<boolean>(false);
 const galleryItems = signal<GalleryItem[]>([]);
 const galleryTotal = signal<number>(0);
 const galleryStatus = signal<string>("就绪");
@@ -169,15 +171,22 @@ function requestThumbnailsAsync(paths: string[]) {
   }
 }
 
-export function refreshGallery(folder = currentFolder(), query = searchQuery()) {
-  const res = parseJson<GalleryListResult>(PixWitCore.listGalleryImages(folder, query, 400, 0), {
-    ok: false,
-    total: 0,
-    folder,
-    items: [],
-    elapsedMs: 0,
-    error: "读取画廊索引失败",
-  });
+export function refreshGallery(
+  folder = currentFolder(),
+  query = searchQuery(),
+  favOnly = favoritesOnly(),
+) {
+  const res = parseJson<GalleryListResult>(
+    PixWitCore.queryGalleryFavorites(folder, query, favOnly, 400, 0),
+    {
+      ok: false,
+      total: 0,
+      folder,
+      items: [],
+      elapsedMs: 0,
+      error: "读取画廊索引失败",
+    },
+  );
   if (!res.ok) {
     galleryStatus.set(res.error ?? "读取画廊失败");
     return;
@@ -379,6 +388,39 @@ function handleViewerReveal() {
   const cur = galleryItems()[selectedIndex()];
   if (!cur) return;
   PixWitCore.revealImageFile(cur.path);
+}
+
+function handleToggleFavorite() {
+  const cur = galleryItems()[selectedIndex()];
+  if (!cur) return;
+  const res = parseJson<{ ok: boolean; favorite: boolean; message: string }>(
+    PixWitCore.toggleGalleryFavorite(cur.path),
+    { ok: false, favorite: Boolean(cur.favorite), message: "收藏操作失败" },
+  );
+  if (res.ok) {
+    galleryItems.update((list) =>
+      list.map((it) => (it.path === cur.path ? { ...it, favorite: res.favorite } : it)),
+    );
+    galleryStatus.set(res.message);
+    if (favoritesOnly() && !res.favorite) {
+      refreshGallery(currentFolder(), searchQuery(), true);
+    }
+  } else {
+    galleryStatus.set(res.message);
+  }
+}
+
+function handleExportFormat(format: "jpg" | "webp" | "ico") {
+  const cur = galleryItems()[selectedIndex()];
+  if (!cur) return;
+  const res = parseJson<{ ok: boolean; outputPath: string; format: string; fileSize: number; message: string }>(
+    PixWitCore.exportImageFormat(cur.path, format),
+    { ok: false, outputPath: "", format, fileSize: 0, message: "导出失败" },
+  );
+  galleryStatus.set(res.message);
+  if (res.ok) {
+    refreshGallery(currentFolder(), searchQuery(), favoritesOnly());
+  }
 }
 
 function handleViewerDelete() {
@@ -662,7 +704,32 @@ export function ViewerWindow() {
           </Button>
 
           <Button
-            onPress={() => refreshGallery(currentFolder(), searchQuery())}
+            onPress={() => {
+              const next = !favoritesOnly();
+              favoritesOnly.set(next);
+              refreshGallery(currentFolder(), searchQuery(), next);
+            }}
+            accessibilityLabel="仅看收藏"
+            hoverStyle={{ backgroundColor: favoritesOnly() ? V.accentHover : V.ghostHover }}
+            style={{
+              height: 30,
+              paddingLeft: 10,
+              paddingRight: 10,
+              borderRadius: 7,
+              backgroundColor: favoritesOnly() ? V.accentSolid : V.bgCard,
+              borderWidth: 1,
+              borderColor: favoritesOnly() ? V.borderViolet : V.borderHairline,
+              alignItems: "center",
+              justifyContent: "center",
+            }}
+          >
+            <Text style={{ color: favoritesOnly() ? "#FFFFFF" : V.violetTint, fontSize: 12 }}>
+              {favoritesOnly() ? "★ 已收藏" : "☆ 收藏"}
+            </Text>
+          </Button>
+
+          <Button
+            onPress={() => refreshGallery(currentFolder(), searchQuery(), favoritesOnly())}
             accessibilityLabel="刷新索引"
             hoverStyle={{ backgroundColor: V.ghostHover }}
             style={{
@@ -1123,6 +1190,40 @@ export function ViewerWindow() {
                 }}
               >
                 <Text style={{ color: showInfoHud() ? V.violetTint : V.textPrimary, fontSize: 11 }}>信息</Text>
+              </Button>
+              <Button
+                onPress={handleToggleFavorite}
+                tooltip="收藏 / 取消收藏"
+                hoverStyle={{ backgroundColor: V.ghostHover }}
+                style={{ height: 26, paddingLeft: 7, paddingRight: 7, borderRadius: 6, justifyContent: "center" }}
+              >
+                <Text style={{ color: currentItem()?.favorite ? "#FBBF24" : V.textSecondary, fontSize: 12 }}>
+                  {currentItem()?.favorite ? "★" : "☆"}
+                </Text>
+              </Button>
+              <Button
+                onPress={() => handleExportFormat("jpg")}
+                tooltip="同目录导出 JPG"
+                hoverStyle={{ backgroundColor: V.ghostHover }}
+                style={{ height: 26, paddingLeft: 6, paddingRight: 6, borderRadius: 6, justifyContent: "center" }}
+              >
+                <Text style={{ color: V.textSecondary, fontSize: 10.5 }}>JPG</Text>
+              </Button>
+              <Button
+                onPress={() => handleExportFormat("webp")}
+                tooltip="同目录导出 WebP"
+                hoverStyle={{ backgroundColor: V.ghostHover }}
+                style={{ height: 26, paddingLeft: 6, paddingRight: 6, borderRadius: 6, justifyContent: "center" }}
+              >
+                <Text style={{ color: V.textSecondary, fontSize: 10.5 }}>WebP</Text>
+              </Button>
+              <Button
+                onPress={() => handleExportFormat("ico")}
+                tooltip="同目录导出 ICO 图标"
+                hoverStyle={{ backgroundColor: V.ghostHover }}
+                style={{ height: 26, paddingLeft: 6, paddingRight: 6, borderRadius: 6, justifyContent: "center" }}
+              >
+                <Text style={{ color: V.textSecondary, fontSize: 10.5 }}>ICO</Text>
               </Button>
               <Button
                 onPress={handleViewerOcr}

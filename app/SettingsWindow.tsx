@@ -49,6 +49,20 @@ interface FileAssocStatus {
   message: string;
 }
 
+interface RuntimeDiagnostics {
+  ffmpegReady: boolean;
+  ffprobeReady: boolean;
+  ortReady: boolean;
+  ocrModelsReady: boolean;
+  vcRuntimeReady: boolean;
+  missingItems: string[];
+  exeDir: string;
+  appDataDir: string;
+  summary: string;
+}
+
+const runtimeDiag = signal<RuntimeDiagnostics | null>(null);
+
 const assocDirty = signal<boolean>(false);
 const settingsStatus = signal<string>("所有更改已自动保存");
 
@@ -102,6 +116,9 @@ export function loadPreferences() {
     assocEntries.set(assoc.entries);
   }
   assocDirty.set(false);
+
+  const diag = parseJson<RuntimeDiagnostics | null>(PixWitCore.getRuntimeDiagnostics(), null);
+  runtimeDiag.set(diag);
 
   if (isAvailable) {
     void Application.launchAtLogin()
@@ -870,6 +887,93 @@ export function SettingsWindow() {
               }
               return null;
             })()}
+          </View>
+        </View>
+
+        {/* 分组五：运行环境与离线依赖 */}
+        <View style={{ gap: 7 }}>
+          <Text style={{ color: S.textSection, fontSize: 11, fontWeight: "600", letterSpacing: 0.4, paddingLeft: 4 }}>
+            运行环境与离线依赖
+          </Text>
+          <View
+            style={{
+              backgroundColor: S.bgSurface,
+              borderRadius: 11,
+              borderCurve: "continuous",
+              borderWidth: 1,
+              borderColor: S.borderHairline,
+              padding: 16,
+              gap: 10,
+            }}
+          >
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+              <Text style={{ color: S.textSecondary, fontSize: 11.5, flex: 1 }}>
+                {runtimeDiag()?.summary ?? "点击刷新检测当前运行环境与离线模型"}
+              </Text>
+              <Button
+                onPress={() => {
+                  const diag = parseJson<RuntimeDiagnostics | null>(PixWitCore.getRuntimeDiagnostics(), null);
+                  runtimeDiag.set(diag);
+                  PixWitCore.openAppDataDir();
+                }}
+                hoverStyle={{ backgroundColor: S.ghostHover }}
+                style={{
+                  height: 28,
+                  paddingLeft: 10,
+                  paddingRight: 10,
+                  borderRadius: 6,
+                  backgroundColor: S.bgSubtle,
+                  borderWidth: 1,
+                  borderColor: S.borderHairline,
+                  justifyContent: "center",
+                }}
+              >
+                <Text style={{ color: S.textPrimary, fontSize: 11.5 }}>打开依赖目录</Text>
+              </Button>
+            </View>
+
+            {runtimeDiag() ? (
+              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                {[
+                  { label: "FFmpeg 录屏/剪辑", ok: runtimeDiag()!.ffmpegReady && runtimeDiag()!.ffprobeReady },
+                  { label: "ONNX Runtime + PP-OCR", ok: runtimeDiag()!.ortReady && runtimeDiag()!.ocrModelsReady },
+                  { label: "VC++ x64 运行库", ok: runtimeDiag()!.vcRuntimeReady },
+                ].map((item) => (
+                  <View
+                    style={{
+                      height: 24,
+                      paddingLeft: 9,
+                      paddingRight: 9,
+                      borderRadius: 6,
+                      backgroundColor: item.ok ? "rgba(52, 211, 153, 0.12)" : "rgba(245, 158, 11, 0.12)",
+                      borderWidth: 1,
+                      borderColor: item.ok ? "rgba(52, 211, 153, 0.35)" : "rgba(245, 158, 11, 0.35)",
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: 5,
+                    }}
+                  >
+                    <View
+                      style={{
+                        width: 6,
+                        height: 6,
+                        borderRadius: 999,
+                        backgroundColor: item.ok ? S.successDot : "#F59E0B",
+                      }}
+                    />
+                    <Text style={{ color: item.ok ? "#6EE7B7" : "#FCD34D", fontSize: 11 }}>
+                      {item.label}
+                    </Text>
+                  </View>
+                ))}
+              </View>
+            ) : null}
+
+            {runtimeDiag() && runtimeDiag()!.missingItems.length > 0 ? (
+              <Text style={{ color: "#FCD34D", fontSize: 11, lineHeight: 16 }}>
+                {`缺失提示：${runtimeDiag()!.missingItems.join("、")}。可将对应依赖置于程序同级目录或点右上角「打开依赖目录」放入 ${runtimeDiag()!.appDataDir}。`}
+              </Text>
+            ) : null}
           </View>
         </View>
       </Scroll>
