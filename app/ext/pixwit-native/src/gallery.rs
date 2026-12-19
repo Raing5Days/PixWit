@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock, mpsc};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 use std::thread;
 use std::time::{Instant, UNIX_EPOCH};
 
@@ -31,7 +31,7 @@ pub struct GalleryItem {
     pub favorite: bool,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GalleryListResult {
     pub ok: bool,
@@ -40,6 +40,22 @@ pub struct GalleryListResult {
     pub items: Vec<GalleryItem>,
     pub elapsed_ms: f64,
     pub error: Option<String>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GalleryRequestToken {
+    pub request_id: u64,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AsyncGalleryListResult {
+    pub ready: bool,
+    pub in_flight: bool,
+    pub request_id: u64,
+    pub sync_ms: f64,
+    pub result: Option<GalleryListResult>,
 }
 
 #[derive(Serialize)]
@@ -279,6 +295,194 @@ pub fn upsert_single_image(
     )
     .map_err(|e| format!("upsert image failed: {e}"))?;
     Ok(())
+}
+
+fn gallery_list_error(folder: &Path, elapsed_ms: f64, error: String) -> GalleryListResult {
+    GalleryListResult {
+        ok: false,
+        total: 0,
+        folder: folder.to_string_lossy().into_owned(),
+        items: Vec::new(),
+        elapsed_ms,
+        error: Some(error),
+    }
+}
+
+fn run_gallery_list_task(task: &GalleryListTask) -> (GalleryListResult, f64) {
+    let sync_started = Instant::now();
+    let sync_res = sync_folder(&task.db_path, &task.target_dir);
+    let sync_ms = sync_started.elapsed().as_secs_f64() * 1000.0;
+    let result = match sync_res {
+        Err(err) => gallery_list_error(&task.target_dir, 0.0, err),
+        Ok(()) => match query_images_with_filter(
+            &task.db_path,
+            Some(&task.target_dir),
+            &task.query,
+            task.favorites_only,
+            task.limit,
+            task.offset,
+        ) {
+            Ok(res) => res,
+            Err(err) => gallery_list_error(&task.target_dir, 0.0, err),
+        },
+    };
+    (result, sync_ms)
+}
+
+#[derive(Clone)]
+struct GalleryListTask {
+    request_id: u64,
+    db_path: PathBuf,
+    target_dir: PathBuf,
+    query: String,
+    favorites_only: bool,
+    limit: i32,
+    offset: i32,
+}
+
+struct GalleryListWorkerState {
+    latest_seq: u64,
+    busy: bool,
+    pending: Option<GalleryListTask>,
+    latest_done: Option<AsyncGalleryListResult>,
+}
+
+struct GalleryListWorker {
+    pair: Arc<(Mutex<GalleryListWorkerState>, Condvar)>,
+}
+
+static GALLERY_LIST_WORKER: OnceLock<GalleryListWorker> = OnceLock::new();
+
+fn gallery_list_worker() -> &'static GalleryListWorker {
+    GALLERY_LIST_WORKER.get_or_init(|| {
+        let pair = Arc::new((
+            Mutex::new(GalleryListWorkerState {
+                latest_seq: 0,
+                busy: false,
+                pending: None,
+                latest_done: None,
+            }),
+            Condvar::new(),
+        ));
+        let worker_pair = Arc::clone(&pair);
+        thread::spawn(move || {
+            let (lock, cvar) = &*worker_pair;
+            loop {
+                let task = {
+                    let Ok(mut st) = lock.lock() else {
+                        return;
+                    };
+                    while st.pending.is_none() {
+                        st = match cvar.wait(st) {
+                            Ok(guard) => guard,
+                            Err(_) => return,
+                        };
+                    }
+                    st.busy = true;
+                    st.pending.take()
+                };
+                if let Some(task) = task {
+                    let req_id = task.request_id;
+                    let (res, sync_ms) = run_gallery_list_task(&task);
+                    if let Ok(mut st) = lock.lock() {
+                        st.busy = st.pending.is_some();
+                        let should_store = st
+                            .latest_done
+                            .as_ref()
+                            .is_none_or(|prev| req_id >= prev.request_id);
+                        if should_store {
+                            st.latest_done = Some(AsyncGalleryListResult {
+                                ready: req_id >= st.latest_seq && !st.busy,
+                                in_flight: st.busy || req_id < st.latest_seq,
+                                request_id: req_id,
+                                sync_ms,
+                                result: Some(res),
+                            });
+                        }
+                    }
+                }
+            }
+        });
+        GalleryListWorker { pair }
+    })
+}
+
+fn request_gallery_list_impl(
+    db_path: PathBuf,
+    target_dir: PathBuf,
+    query: String,
+    favorites_only: bool,
+    limit: i32,
+    offset: i32,
+) -> GalleryRequestToken {
+    let worker = gallery_list_worker();
+    let (lock, cvar) = &*worker.pair;
+    let Ok(mut st) = lock.lock() else {
+        return GalleryRequestToken { request_id: 0 };
+    };
+    st.latest_seq = st.latest_seq.saturating_add(1);
+    let seq = st.latest_seq;
+    st.busy = true;
+    st.pending = Some(GalleryListTask {
+        request_id: seq,
+        db_path,
+        target_dir,
+        query,
+        favorites_only,
+        limit,
+        offset,
+    });
+    cvar.notify_one();
+    GalleryRequestToken { request_id: seq }
+}
+
+/// Queues a background folder index sync + gallery query (latest request wins),
+/// so the UI thread never blocks enumerating large folders or decoding dimensions.
+pub fn request_gallery_list(
+    target_dir: PathBuf,
+    query: String,
+    favorites_only: bool,
+    limit: i32,
+    offset: i32,
+) -> GalleryRequestToken {
+    request_gallery_list_impl(
+        default_history_db_path(),
+        target_dir,
+        query,
+        favorites_only,
+        limit,
+        offset,
+    )
+}
+
+/// Polls background gallery indexing/query progress without blocking the caller.
+pub fn poll_gallery_list() -> AsyncGalleryListResult {
+    let worker = gallery_list_worker();
+    let (lock, _) = &*worker.pair;
+    let Ok(st) = lock.lock() else {
+        return AsyncGalleryListResult {
+            ready: false,
+            in_flight: false,
+            request_id: 0,
+            sync_ms: 0.0,
+            result: None,
+        };
+    };
+    let in_flight = st.busy || st.pending.is_some();
+    if let Some(ref done) = st.latest_done {
+        let mut out = done.clone();
+        out.in_flight = in_flight || out.request_id < st.latest_seq;
+        out.ready = out.request_id >= st.latest_seq && !in_flight;
+        out
+    } else {
+        AsyncGalleryListResult {
+            ready: false,
+            in_flight,
+            request_id: 0,
+            sync_ms: 0.0,
+            result: None,
+        }
+    }
 }
 
 pub fn sync_folder(db_path: &Path, folder_path: &Path) -> Result<(), String> {
@@ -1435,6 +1639,74 @@ mod tests {
         assert!(t2.ok);
         assert!(t2.cached);
         assert_eq!(t2.data_url, t1.data_url);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_async_gallery_list_worker_indexes_and_queries() {
+        let base = std::env::temp_dir().join("pixwit_gallery_async_list_test");
+        let _ = fs::remove_dir_all(&base);
+        let img_dir = base.join("images");
+        fs::create_dir_all(&img_dir).unwrap();
+        let db_path = base.join("history.db");
+        let p1 = img_dir.join("alpha.png");
+        let p2 = img_dir.join("beta.png");
+        write_test_png(&p1, 120, 80);
+        write_test_png(&p2, 240, 160);
+
+        let token = request_gallery_list_impl(
+            db_path.clone(),
+            img_dir.clone(),
+            String::new(),
+            false,
+            50,
+            0,
+        );
+        assert!(token.request_id > 0);
+
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        let mut done = None;
+        while Instant::now() < deadline {
+            let polled = poll_gallery_list();
+            if polled.request_id == token.request_id && polled.ready && !polled.in_flight {
+                done = polled.result;
+                break;
+            }
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let result = done.expect("background gallery worker should finish");
+        assert!(result.ok, "async gallery list failed: {:?}", result.error);
+        assert_eq!(result.total, 2);
+        assert_eq!(result.items.len(), 2);
+        assert!(result.items.iter().any(|i| i.filename == "alpha.png" && i.width == 120 && i.height == 80));
+        assert!(result.items.iter().any(|i| i.filename == "beta.png" && i.width == 240 && i.height == 160));
+
+        // A filtered request reuses the indexed DB and returns only matching rows.
+        let p3 = img_dir.join("gamma.png");
+        write_test_png(&p3, 64, 64);
+        let token2 = request_gallery_list_impl(
+            db_path,
+            img_dir,
+            "gamma".to_owned(),
+            false,
+            50,
+            0,
+        );
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        let mut done2 = None;
+        while Instant::now() < deadline {
+            let polled = poll_gallery_list();
+            if polled.request_id == token2.request_id && polled.ready && !polled.in_flight {
+                done2 = polled.result;
+                break;
+            }
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let result2 = done2.expect("filtered async gallery worker should finish");
+        assert!(result2.ok);
+        assert_eq!(result2.total, 1);
+        assert_eq!(result2.items[0].filename, "gamma.png");
 
         let _ = fs::remove_dir_all(&base);
     }
