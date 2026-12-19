@@ -37,6 +37,8 @@ pub struct RecordStatusResult {
 pub struct RecordFinalizeStatus {
     pub active: bool,
     pub done: bool,
+    pub stage: String,
+    pub error: Option<String>,
     pub result: Option<RecordStatusResult>,
 }
 
@@ -124,7 +126,14 @@ pub struct AsyncVideoProbeResult {
     pub result: Option<VideoProbeResult>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportSegment {
+    pub start_sec: f64,
+    pub end_sec: f64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportRequest {
     pub input_path: String,
@@ -148,6 +157,17 @@ pub struct ExportRequest {
     pub output_name: String,
     #[serde(default = "default_conflict_policy")]
     pub conflict_policy: String,
+    /// Optional list of kept segments (multi-cut export). When non-empty it
+    /// takes precedence over `mode` / start-end / cut-middle.
+    #[serde(default)]
+    pub segments: Vec<ExportSegment>,
+    /// Playback speed multiplier applied before encoding (0.25..=4.0).
+    #[serde(default = "default_export_speed")]
+    pub speed: f64,
+}
+
+fn default_export_speed() -> f64 {
+    1.0
 }
 
 fn default_export_fps() -> u32 {
@@ -220,7 +240,13 @@ fn export_ctrl() -> &'static ExportController {
 }
 
 struct ActiveRecorder {
+    /// Final user-visible path returned to the UI; the file only appears here
+    /// after the staging file has been muxed, validated and atomically renamed.
     file_path: String,
+    /// Staging container (`Videos/PixWit/.pixwit-tmp/<stamp>_N/`).
+    stage_dir: PathBuf,
+    /// Raw ffmpeg recorder output inside the staging directory.
+    work_path: PathBuf,
     stop_flag: Arc<AtomicBool>,
     clock: Arc<crate::recording_clock::RecordingClock>,
     worker: Option<JoinHandle<()>>,
@@ -232,7 +258,14 @@ struct ActiveRecorder {
 
 struct FinalizeState {
     active: bool,
+    stage: String,
     result: Option<RecordStatusResult>,
+}
+
+pub const RECORD_STAGING_DIR_NAME: &str = ".pixwit-tmp";
+
+pub fn recording_staging_root() -> PathBuf {
+    videos_output_dir().join(RECORD_STAGING_DIR_NAME)
 }
 
 static RECORDER: OnceLock<Mutex<Option<ActiveRecorder>>> = OnceLock::new();
@@ -247,11 +280,96 @@ fn finalize_slot() -> &'static (Mutex<FinalizeState>, Condvar) {
         (
             Mutex::new(FinalizeState {
                 active: false,
+                stage: "idle".to_owned(),
                 result: None,
             }),
             Condvar::new(),
         )
     })
+}
+
+fn next_unique_recording_path(out_dir: &Path, stem: &str) -> PathBuf {
+    let first = out_dir.join(format!("{stem}.mp4"));
+    if !first.exists() {
+        return first;
+    }
+    for idx in 2..10_000 {
+        let cand = out_dir.join(format!("{stem}_{idx}.mp4"));
+        if !cand.exists() {
+            return cand;
+        }
+    }
+    out_dir.join(format!("{stem}_{}.mp4", Local::now().format("%H%M%S%3f")))
+}
+
+fn create_recording_stage_dir(out_dir: &Path, stamp: &str) -> Result<PathBuf, String> {
+    let root = out_dir.join(RECORD_STAGING_DIR_NAME);
+    fs::create_dir_all(&root).map_err(|e| format!("创建录屏暂存目录失败: {e}"))?;
+    for idx in 0..1000 {
+        let dir = if idx == 0 {
+            root.join(stamp)
+        } else {
+            root.join(format!("{stamp}_{idx}"))
+        };
+        match fs::create_dir(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("创建录屏暂存会话失败: {e}")),
+        }
+    }
+    Err("录屏暂存目录冲突过多".to_owned())
+}
+
+/// Lightweight integrity check for an ffmpeg MP4: non-trivial size plus an
+/// `ftyp` box header and a `moov` marker somewhere in the container. Full
+/// duration inspection remains in `probe_video` for callers that need it.
+pub fn validate_mp4_container(path: &Path) -> Result<u64, String> {
+    let meta = fs::metadata(path).map_err(|e| format!("录屏临时文件不存在: {e}"))?;
+    let len = meta.len();
+    if len < 64 {
+        return Err(format!("录屏临时文件过小（{len} B），判定为未完成"));
+    }
+    let bytes = fs::read(path).map_err(|e| format!("读取录屏临时文件失败: {e}"))?;
+    let head_ok = bytes
+        .get(0..64)
+        .map(|h| h.windows(4).any(|w| w == b"ftyp"))
+        .unwrap_or(false);
+    if !head_ok {
+        return Err("录屏临时文件缺少 MP4 ftyp 头".to_owned());
+    }
+    let moov_ok = bytes.windows(4).any(|w| w == b"moov");
+    if !moov_ok {
+        return Err("录屏临时文件缺少 MP4 moov 索引（可能未完成封装）".to_owned());
+    }
+    Ok(len)
+}
+
+/// Removes stale staging files left by an interrupted previous process. Only
+/// the dedicated `.pixwit-tmp` directory is touched; user-visible recordings
+/// in `Videos/PixWit` are never deleted.
+pub fn cleanup_stale_recording_temps() -> usize {
+    if recorder_slot().lock().map(|g| g.is_some()).unwrap_or(true) {
+        return 0;
+    }
+    if finalize_slot().0.lock().map(|s| s.active).unwrap_or(true) {
+        return 0;
+    }
+    let root = recording_staging_root();
+    let mut removed = 0usize;
+    if let Ok(entries) = fs::read_dir(&root) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let ok = if p.is_dir() {
+                fs::remove_dir_all(&p).is_ok()
+            } else {
+                fs::remove_file(&p).is_ok()
+            };
+            if ok {
+                removed += 1;
+            }
+        }
+    }
+    removed
 }
 
 pub fn round_even_dim(val: i32, min_val: i32) -> i32 {
@@ -330,6 +448,165 @@ pub fn build_cut_middle_gif_filter(cut_start: f64, cut_end: f64, fps: u32, max_w
     format!(
         "[0:v]trim=0:{cs:.3},setpts=PTS-STARTPTS[v0];[0:v]trim={ce:.3},setpts=PTS-STARTPTS[v1];[v0][v1]concat=n=2:v=1:a=0,fps={safe_fps},scale='min({safe_w},iw)':-2:flags=lanczos,split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=bayer[gout]"
     )
+}
+
+pub fn normalize_export_speed(raw: f64) -> f64 {
+    if !raw.is_finite() || raw < 0.25 || raw > 4.0 {
+        1.0
+    } else {
+        raw
+    }
+}
+
+fn atempo_filter_chain(speed: f64) -> String {
+    let mut remaining = speed.clamp(0.25, 4.0);
+    let mut parts: Vec<String> = Vec::new();
+    while remaining > 2.0 + 1e-9 {
+        parts.push("atempo=2.0".to_owned());
+        remaining /= 2.0;
+    }
+    while remaining < 0.5 - 1e-9 {
+        parts.push("atempo=0.5".to_owned());
+        remaining /= 0.5;
+    }
+    parts.push(format!("atempo={remaining:.4}"));
+    parts.join(",")
+}
+
+fn setpts_filter(speed: f64) -> String {
+    if (speed - 1.0).abs() < 1e-6 {
+        "setpts=PTS-STARTPTS".to_owned()
+    } else {
+        format!("setpts=(PTS-STARTPTS)/{speed:.4}")
+    }
+}
+
+/// Builds a filter_complex graph for concatenating kept segments (MP4).
+pub fn build_segments_filter(
+    segments: &[ExportSegment],
+    speed: f64,
+    keep_audio: bool,
+    has_audio: bool,
+) -> String {
+    let sp = normalize_export_speed(speed);
+    let mut chains: Vec<String> = Vec::new();
+    let mut labels: Vec<String> = Vec::new();
+    for (i, seg) in segments.iter().enumerate() {
+        let s = seg.start_sec.max(0.0);
+        let e = seg.end_sec.max(s + 0.001);
+        if keep_audio && has_audio {
+            let afx = if (sp - 1.0).abs() < 1e-6 {
+                "asetpts=PTS-STARTPTS".to_owned()
+            } else {
+                format!("asetpts=PTS-STARTPTS,{}", atempo_filter_chain(sp))
+            };
+            chains.push(format!(
+                "[0:v]trim={s:.3}:{e:.3},{}[v{i}];[0:a]atrim={s:.3}:{e:.3},{afx}[a{i}]",
+                setpts_filter(sp)
+            ));
+            labels.push(format!("[v{i}][a{i}]"));
+        } else {
+            chains.push(format!(
+                "[0:v]trim={s:.3}:{e:.3},{}[v{i}]",
+                setpts_filter(sp)
+            ));
+            labels.push(format!("[v{i}]"));
+        }
+    }
+    if segments.len() == 1 && (!keep_audio || !has_audio) {
+        let single = format!("{}[vout]", chains[0].trim_end_matches("[v0]"));
+        return single;
+    }
+    let concat = if keep_audio && has_audio {
+        format!("{}concat=n={}:v=1:a=1[vout][aout]", labels.join(""), segments.len())
+    } else {
+        format!("{}concat=n={}:v=1:a=0[vout]", labels.join(""), segments.len())
+    };
+    format!("{};{}", chains.join(";"), concat)
+}
+
+/// Builds a filter_complex graph for GIF export over kept segments.
+pub fn build_segments_gif_filter(
+    segments: &[ExportSegment],
+    speed: f64,
+    fps: u32,
+    max_width: u32,
+) -> String {
+    let sp = normalize_export_speed(speed);
+    let safe_fps = fps.clamp(5, 30);
+    let safe_w = max_width.clamp(240, 1920);
+    let mut chains: Vec<String> = Vec::new();
+    let mut labels = String::new();
+    for (i, seg) in segments.iter().enumerate() {
+        let s = seg.start_sec.max(0.0);
+        let e = seg.end_sec.max(s + 0.001);
+        chains.push(format!(
+            "[0:v]trim={s:.3}:{e:.3},{}[v{i}]",
+            setpts_filter(sp)
+        ));
+        labels.push_str(&format!("[v{i}]"));
+    }
+    let head = if segments.len() == 1 {
+        chains[0].trim_end_matches("[v0]").to_owned()
+    } else {
+        format!(
+            "{};{}concat=n={}:v=1:a=0[vcat]",
+            chains.join(";"),
+            labels,
+            segments.len()
+        )
+    };
+    format!(
+        "{head},fps={safe_fps},scale='min({safe_w},iw)':-2:flags=lanczos,split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=bayer[gout]"
+    )
+}
+
+/// Validates multi-segment / speed configuration and returns expected output
+/// duration. Falls back to `validate_export_range` when no segments are given.
+pub fn validate_export_config(req: &ExportRequest, duration_sec: f64) -> Result<f64, String> {
+    if !duration_sec.is_finite() || duration_sec <= 0.05 {
+        return Err("视频总时长无效或过短".to_owned());
+    }
+    if !req.speed.is_finite() || req.speed < 0.25 || req.speed > 4.0 {
+        return Err("倍速需在 0.25x 到 4x 之间".to_owned());
+    }
+    if req.segments.is_empty() {
+        let raw = validate_export_range(
+            &req.mode,
+            req.start_sec,
+            req.end_sec,
+            req.cut_start,
+            req.cut_end,
+            duration_sec,
+        )?;
+        return Ok((raw / req.speed).max(0.05));
+    }
+    let mut prev_end = 0.0f64;
+    let mut total = 0.0f64;
+    for (i, seg) in req.segments.iter().enumerate() {
+        if !seg.start_sec.is_finite() || !seg.end_sec.is_finite() {
+            return Err(format!("第 {} 段起止时间必须是有效数字", i + 1));
+        }
+        if seg.start_sec < 0.0 {
+            return Err(format!("第 {} 段起点不能小于 0 秒", i + 1));
+        }
+        if seg.end_sec > duration_sec + 0.05 {
+            return Err(format!("第 {} 段终点超过视频总时长（{duration_sec:.2}s）", i + 1));
+        }
+        let end = seg.end_sec.min(duration_sec);
+        if end <= seg.start_sec + 0.05 {
+            return Err(format!("第 {} 段时长至少 0.05 秒", i + 1));
+        }
+        if i > 0 && seg.start_sec < prev_end - 1e-4 {
+            return Err(format!("第 {} 段与上一段重叠或未按时间排序", i + 1));
+        }
+        total += end - seg.start_sec;
+        prev_end = end;
+    }
+    if total <= 0.05 {
+        return Err("保留片段总时长过短".to_owned());
+    }
+    Ok((total / req.speed).max(0.05))
 }
 
 pub fn validate_export_range(
@@ -1038,6 +1315,8 @@ pub fn start_recording(
             if state.active {
                 return empty_status(false, "上一段录屏正在保存，请稍候".to_owned());
             }
+            state.active = false;
+            state.stage = "idle".to_owned();
             state.result = None;
         }
     }
@@ -1057,15 +1336,24 @@ pub fn start_recording(
     let w = round_even_dim(width, 16);
     let h = round_even_dim(height, 16);
     let safe_fps = fps.clamp(10, 60);
-    let stamp = Local::now().format("%Y%m%d_%H%M%S");
-    let out_path = out_dir.join(format!("rec_{stamp}.mp4"));
+    let stamp = Local::now().format("%Y%m%d_%H%M%S").to_string();
+    let out_path = next_unique_recording_path(&out_dir, &format!("rec_{stamp}"));
     let out_str = out_path.to_string_lossy().into_owned();
+    let stage_dir = match create_recording_stage_dir(&out_dir, &stamp) {
+        Ok(d) => d,
+        Err(err) => return empty_status(false, err),
+    };
+    let work_path = stage_dir.join("recording.mp4");
+    let wav_path = stage_dir.join("audio.wav");
 
     let encoder = detect_h264_encoder(&ffmpeg);
-    let mut child = match spawn_ffmpeg_raw_mp4_encoder(&ffmpeg, w, h, safe_fps, &out_path, &encoder)
+    let mut child = match spawn_ffmpeg_raw_mp4_encoder(&ffmpeg, w, h, safe_fps, &work_path, &encoder)
     {
         Ok(c) => c,
-        Err(err) => return empty_status(false, err),
+        Err(err) => {
+            let _ = fs::remove_dir_all(&stage_dir);
+            return empty_status(false, err);
+        }
     };
 
     let stop_flag = Arc::new(AtomicBool::new(false));
@@ -1081,7 +1369,6 @@ pub fn start_recording(
     let audio_enabled = audio_label != "off";
     let gate = crate::recording_clock::StartGate::new(if audio_enabled { 2 } else { 1 });
     let audio = if audio_enabled {
-        let wav_path = out_path.with_extension("audio.wav");
         let session = crate::wasapi_audio::start_audio_capture(
             system_audio,
             mic_audio,
@@ -1264,6 +1551,8 @@ pub fn start_recording(
 
     *guard = Some(ActiveRecorder {
         file_path: out_str.clone(),
+        stage_dir,
+        work_path,
         stop_flag,
         clock,
         worker: Some(worker),
@@ -1382,6 +1671,8 @@ pub fn poll_recording_finalize() -> RecordFinalizeStatus {
         return RecordFinalizeStatus {
             active: false,
             done: false,
+            stage: "failed".to_owned(),
+            error: Some("录屏保存状态锁异常".to_owned()),
             result: None,
         };
     };
@@ -1390,14 +1681,43 @@ pub fn poll_recording_finalize() -> RecordFinalizeStatus {
     } else {
         state.result.clone()
     };
+    let error = result
+        .as_ref()
+        .filter(|r| !r.ok)
+        .map(|r| r.message.clone());
     RecordFinalizeStatus {
         active: state.active,
         done: !state.active && result.is_some(),
+        stage: state.stage.clone(),
+        error,
         result,
     }
 }
 
+fn set_finalize_stage(stage: &str) {
+    let (mu, _) = finalize_slot();
+    if let Ok(mut state) = mu.lock() {
+        state.stage = stage.to_owned();
+    }
+}
+
 fn finalize_active_recorder(mut rec: ActiveRecorder, elapsed_sec: u64) -> RecordStatusResult {
+    let fail = |rec: &ActiveRecorder, msg: String| {
+        let _ = fs::remove_dir_all(&rec.stage_dir);
+        let _ = fs::remove_dir(&recording_staging_root());
+        RecordStatusResult {
+            ok: false,
+            recording: false,
+            paused: false,
+            elapsed_sec,
+            file_path: String::new(),
+            capture_mode: rec.capture_mode.clone(),
+            encoder: rec.encoder.clone(),
+            audio: rec.audio_label.clone(),
+            message: msg,
+        }
+    };
+
     rec.stop_flag.store(true, Ordering::Relaxed);
     if let Some(worker) = rec.worker.take() {
         let _ = worker.join();
@@ -1405,14 +1725,24 @@ fn finalize_active_recorder(mut rec: ActiveRecorder, elapsed_sec: u64) -> Record
     let audio_wav = rec.audio.take().and_then(|s| s.stop());
 
     let mut message = "录屏已保存".to_owned();
+    let mut staged_video = rec.work_path.clone();
+    let mut mux_failed = false;
     if let Some(wav) = audio_wav {
         let wav_has_data = wav.exists()
             && fs::metadata(&wav).map(|m| m.len() > 44).unwrap_or(false);
         if wav_has_data {
-            match mux_audio_into_recording(&rec.file_path, &wav) {
-                Ok(true) => message = "录屏已保存（已合并音频）".to_owned(),
+            set_finalize_stage("muxing");
+            let muxed = rec.stage_dir.join("muxed.mp4");
+            match mux_audio_to_file(&rec.work_path, &wav, &muxed) {
+                Ok(true) => {
+                    staged_video = muxed;
+                    message = "录屏已保存（已合并音频）".to_owned();
+                }
                 Ok(false) => message = "录屏已保存（未捕获到有效音频）".to_owned(),
-                Err(_) => message = "录屏已保存（音频合并失败，保留纯视频）".to_owned(),
+                Err(_) => {
+                    mux_failed = true;
+                    message = "录屏已保存（音频合并失败，保留纯视频）".to_owned();
+                }
             }
         } else {
             message = "录屏已保存（未捕获到音频）".to_owned();
@@ -1420,12 +1750,52 @@ fn finalize_active_recorder(mut rec: ActiveRecorder, elapsed_sec: u64) -> Record
         let _ = fs::remove_file(&wav);
     }
 
+    set_finalize_stage("validating");
+    if let Err(err) = validate_mp4_container(&staged_video) {
+        return fail(&rec, format!("录屏校验失败，已清理临时文件：{err}"));
+    }
+
+    set_finalize_stage("saving");
+    let desired = PathBuf::from(&rec.file_path);
+    let parent = desired
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(videos_output_dir);
+    let stem = desired
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("rec");
+    // Re-check collisions right before atomic promotion so an existing final
+    // recording is never overwritten by a concurrent/previous session.
+    let final_path = if desired.exists() {
+        next_unique_recording_path(&parent, stem)
+    } else {
+        desired
+    };
+    if let Err(e) = fs::rename(&staged_video, &final_path) {
+        // Same-volume cross-directory rename can fail if another handle holds
+        // the target briefly; try a copy+delete fallback before giving up.
+        if let Err(copy_err) = fs::copy(&staged_video, &final_path) {
+            return fail(
+                &rec,
+                format!("录屏落盘失败（{e}；{copy_err}），已清理临时文件"),
+            );
+        }
+        let _ = fs::remove_file(&staged_video);
+    }
+    let final_str = final_path.to_string_lossy().into_owned();
+    let _ = fs::remove_dir_all(&rec.stage_dir);
+    let _ = fs::remove_dir(&recording_staging_root());
+    if mux_failed {
+        message = "录屏已保存（音频合并失败，保留纯视频）".to_owned();
+    }
+
     RecordStatusResult {
         ok: true,
         recording: false,
         paused: false,
         elapsed_sec,
-        file_path: rec.file_path,
+        file_path: final_str,
         capture_mode: rec.capture_mode,
         encoder: rec.encoder,
         audio: rec.audio_label,
@@ -1471,6 +1841,7 @@ pub fn stop_recording() -> RecordStatusResult {
         // a concurrent start cannot race ahead of this segment's pending save.
         if let Ok(mut state) = finalize_slot().0.lock() {
             state.active = true;
+            state.stage = "finalizing".to_owned();
             state.result = None;
         }
         rec
@@ -1492,6 +1863,7 @@ pub fn stop_recording() -> RecordStatusResult {
             let (mu, cv) = finalize_slot();
             if let Ok(mut state) = mu.lock() {
                 state.active = false;
+                state.stage = if result.ok { "done" } else { "failed" }.to_owned();
                 state.result = Some(result);
                 cv.notify_all();
             }
@@ -1574,29 +1946,18 @@ pub fn stop_recording_blocking() -> RecordStatusResult {
     }
 }
 
-/// Muxes a recorded WAV track into the finished MP4 via ffmpeg stream copy + AAC.
-/// Returns `Ok(true)` when the audio track was merged into the final MP4.
-fn mux_audio_into_recording(video_path: &str, wav_path: &Path) -> Result<bool, String> {
+/// Muxes a recorded WAV track into the staged video and writes a fresh MP4
+/// inside the staging directory. The user-visible final path is untouched
+/// until the container passes validation and is atomically renamed.
+fn mux_audio_to_file(video_path: &Path, wav_path: &Path, out_path: &Path) -> Result<bool, String> {
     let Some(ffmpeg) = discover_tool("ffmpeg.exe") else {
         return Err("ffmpeg missing".to_owned());
     };
-    let final_path = PathBuf::from(video_path);
-    let stem = final_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("rec");
-    let tmp_path = final_path.with_file_name(format!("{stem}_mux_tmp.mp4"));
-    let backup_path = final_path.with_file_name(format!("{stem}_mux_bak.mp4"));
-    let _ = fs::remove_file(&tmp_path);
-    let _ = fs::remove_file(&backup_path);
+    let _ = fs::remove_file(out_path);
 
     let mut cmd = Command::new(&ffmpeg);
     configure_hidden(&mut cmd);
-    for arg in crate::wasapi_audio::build_mux_args(
-        Path::new(video_path),
-        wav_path,
-        &tmp_path,
-    ) {
+    for arg in crate::wasapi_audio::build_mux_args(video_path, wav_path, out_path) {
         cmd.arg(arg);
     }
     let status = cmd
@@ -1606,25 +1967,13 @@ fn mux_audio_into_recording(video_path: &str, wav_path: &Path) -> Result<bool, S
         .status()
         .map_err(|e| format!("mux spawn failed: {e}"))?;
     if !status.success()
-        || !tmp_path.exists()
-        || fs::metadata(&tmp_path).map(|m| m.len() == 0).unwrap_or(true)
+        || !out_path.exists()
+        || fs::metadata(out_path).map(|m| m.len() == 0).unwrap_or(true)
     {
-        let _ = fs::remove_file(&tmp_path);
+        let _ = fs::remove_file(out_path);
         return Ok(false);
     }
-
-    fs::rename(&final_path, &backup_path).map_err(|e| format!("backup rename failed: {e}"))?;
-    match fs::rename(&tmp_path, &final_path) {
-        Ok(()) => {
-            let _ = fs::remove_file(&backup_path);
-            Ok(true)
-        }
-        Err(e) => {
-            let _ = fs::rename(&backup_path, &final_path);
-            let _ = fs::remove_file(&tmp_path);
-            Err(format!("final rename failed: {e}"))
-        }
-    }
+    Ok(true)
 }
 
 
@@ -2324,6 +2673,7 @@ fn spawn_export_ffmpeg(
     req: &ExportRequest,
     out_path: &Path,
     has_audio: bool,
+    duration_sec: f64,
 ) -> Result<Child, String> {
     let input = Path::new(req.input_path.trim());
     let mut cmd = Command::new(ffmpeg);
@@ -2333,8 +2683,79 @@ fn spawn_export_ffmpeg(
     let crf_str = req.mp4_crf.clamp(16, 32).to_string();
     let is_gif = req.format.eq_ignore_ascii_case("gif");
     let is_cut_middle = req.mode == "cut_middle";
+    let speed = normalize_export_speed(req.speed);
+    let speed_changed = (speed - 1.0).abs() > 1e-6;
 
-    if is_cut_middle {
+    // Effective segments: explicit multi-cuts win; speed-adjusted cut_middle is
+    // rewritten into the same segment pipeline so audio tempo stays in sync.
+    let mut effective_segments = req.segments.clone();
+    if effective_segments.is_empty() && is_cut_middle && speed_changed {
+        let cs = req.cut_start.max(0.05).min(duration_sec - 0.1);
+        let ce = req.cut_end.min(duration_sec - 0.05).max(cs + 0.1);
+        effective_segments.push(ExportSegment {
+            start_sec: 0.0,
+            end_sec: cs,
+        });
+        if ce < duration_sec - 0.05 {
+            effective_segments.push(ExportSegment {
+                start_sec: ce,
+                end_sec: duration_sec,
+            });
+        }
+    }
+
+    if !effective_segments.is_empty() {
+        if is_gif {
+            let filter = build_segments_gif_filter(&effective_segments, speed, req.fps, req.max_width);
+            cmd.arg("-i")
+                .arg(input)
+                .args(["-filter_complex", &filter, "-map", "[gout]"])
+                .arg(out_path);
+        } else if req.keep_audio && has_audio {
+            let filter = build_segments_filter(&effective_segments, speed, true, true);
+            cmd.arg("-i")
+                .arg(input)
+                .args([
+                    "-filter_complex",
+                    &filter,
+                    "-map",
+                    "[vout]",
+                    "-map",
+                    "[aout]",
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "veryfast",
+                    "-crf",
+                    &crf_str,
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-c:a",
+                    "aac",
+                ])
+                .arg(out_path);
+        } else {
+            let filter = build_segments_filter(&effective_segments, speed, false, has_audio);
+            cmd.arg("-i")
+                .arg(input)
+                .args([
+                    "-filter_complex",
+                    &filter,
+                    "-map",
+                    "[vout]",
+                    "-an",
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "veryfast",
+                    "-crf",
+                    &crf_str,
+                    "-pix_fmt",
+                    "yuv420p",
+                ])
+                .arg(out_path);
+        }
+    } else if is_cut_middle {
         if is_gif {
             let filter = build_cut_middle_gif_filter(req.cut_start, req.cut_end, req.fps, req.max_width);
             cmd.arg("-i")
@@ -2393,9 +2814,16 @@ fn spawn_export_ffmpeg(
         }
         cmd.arg("-i").arg(input).args(["-t", &format!("{dur:.3}")]);
         if is_gif {
-            let filter = build_gif_filter(req.fps, req.max_width);
+            let filter = if speed_changed {
+                format!("setpts=PTS/{speed:.4},{}", build_gif_filter(req.fps, req.max_width))
+            } else {
+                build_gif_filter(req.fps, req.max_width)
+            };
             cmd.args(["-vf", &filter]).arg(out_path);
         } else {
+            if speed_changed {
+                cmd.args(["-vf", &format!("setpts=PTS/{speed:.4}")]);
+            }
             cmd.args([
                 "-c:v",
                 "libx264",
@@ -2407,6 +2835,9 @@ fn spawn_export_ffmpeg(
                 "yuv420p",
             ]);
             if req.keep_audio && has_audio {
+                if speed_changed {
+                    cmd.args(["-af", &atempo_filter_chain(speed)]);
+                }
                 cmd.args(["-c:a", "aac"]);
             } else {
                 cmd.arg("-an");
@@ -2460,14 +2891,7 @@ pub fn start_media_export(req: ExportRequest) -> ExportJobStatus {
         };
     }
 
-    let expected_dur = match validate_export_range(
-        &req.mode,
-        req.start_sec,
-        req.end_sec,
-        req.cut_start,
-        req.cut_end,
-        probe.duration_sec,
-    ) {
+    let expected_dur = match validate_export_config(&req, probe.duration_sec) {
         Ok(d) => d,
         Err(msg) => {
             return ExportJobStatus {
@@ -2524,7 +2948,7 @@ pub fn start_media_export(req: ExportRequest) -> ExportJobStatus {
         *st = initial.clone();
     }
 
-    let child = match spawn_export_ffmpeg(&ffmpeg, &req, &out_path, probe.has_audio) {
+    let child = match spawn_export_ffmpeg(&ffmpeg, &req, &out_path, probe.has_audio, probe.duration_sec) {
         Ok(c) => c,
         Err(err) => {
             let fail = ExportJobStatus {
@@ -2760,6 +3184,164 @@ pub fn open_file_in_os(path: &str) -> bool {
     }
 }
 
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VideoTimelineResult {
+    pub ok: bool,
+    pub path: String,
+    pub duration_sec: f64,
+    pub keyframes_sec: Vec<f64>,
+    pub audio_peaks: Vec<f64>,
+    pub peaks_per_sec: f64,
+    pub message: String,
+}
+
+/// Computes RMS-normalized audio peaks from signed 16-bit mono PCM samples.
+pub fn compute_audio_peaks(
+    pcm: &[i16],
+    sample_rate: u32,
+    peaks_per_sec: u32,
+    max_peaks: usize,
+) -> Vec<f64> {
+    let pps = peaks_per_sec.clamp(4, 100);
+    let window = ((sample_rate / pps).max(1)) as usize;
+    if pcm.is_empty() || window == 0 {
+        return Vec::new();
+    }
+    let mut rms_values: Vec<f64> = Vec::new();
+    for chunk in pcm.chunks(window) {
+        if chunk.is_empty() {
+            continue;
+        }
+        let sum_sq: f64 = chunk
+            .iter()
+            .map(|&v| {
+                let f = v as f64 / 32768.0;
+                f * f
+            })
+            .sum();
+        rms_values.push((sum_sq / chunk.len() as f64).sqrt());
+        if rms_values.len() >= max_peaks.max(1) {
+            break;
+        }
+    }
+    let max = rms_values.iter().cloned().fold(0.0f64, f64::max);
+    if max <= 1e-6 {
+        return vec![0.0; rms_values.len()];
+    }
+    rms_values
+        .into_iter()
+        .map(|v| ((v / max) * 1000.0).round() / 1000.0)
+        .collect()
+}
+
+/// Extracts video keyframe timestamps (ffprobe) and a compact peak waveform
+/// (ffmpeg mono 8 kHz PCM) for timeline/waveform rendering.
+pub fn extract_video_timeline(path: &Path, duration_hint_sec: f64) -> VideoTimelineResult {
+    let path_str = path.to_string_lossy().into_owned();
+    let fail = |msg: String| VideoTimelineResult {
+        ok: false,
+        path: path_str.clone(),
+        duration_sec: duration_hint_sec.max(0.0),
+        keyframes_sec: Vec::new(),
+        audio_peaks: Vec::new(),
+        peaks_per_sec: 20.0,
+        message: msg,
+    };
+    if !path.is_file() {
+        return fail(format!("视频文件不存在: {path_str}"));
+    }
+    let duration = if duration_hint_sec.is_finite() && duration_hint_sec > 0.05 {
+        duration_hint_sec
+    } else {
+        probe_video(path).duration_sec
+    };
+
+    let mut keyframes: Vec<f64> = Vec::new();
+    if let Some(ffprobe) = discover_tool("ffprobe.exe") {
+        let mut cmd = Command::new(ffprobe);
+        configure_hidden(&mut cmd);
+        cmd.args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-skip_frame",
+            "nokey",
+            "-show_entries",
+            "frame=pts_time",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(path);
+        if let Ok(out) = cmd.output()
+            && out.status.success()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines() {
+                let token = line.split(',').next().unwrap_or("").trim();
+                if let Ok(t) = token.parse::<f64>()
+                    && t.is_finite()
+                    && t >= 0.0
+                    && (duration <= 0.0 || t <= duration + 0.05)
+                {
+                    if keyframes.last().map(|&p| (t - p).abs() < 0.02).unwrap_or(false) {
+                        continue;
+                    }
+                    keyframes.push((t * 1000.0).round() / 1000.0);
+                    if keyframes.len() >= 800 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut peaks: Vec<f64> = Vec::new();
+    let mut audio_error: Option<String> = None;
+    if let Some(ffmpeg) = discover_tool("ffmpeg.exe") {
+        let mut cmd = Command::new(ffmpeg);
+        configure_hidden(&mut cmd);
+        cmd.args(["-v", "error", "-i"])
+            .arg(path)
+            .args(["-vn", "-ac", "1", "-ar", "8000", "-f", "s16le", "pipe:1"]);
+        match cmd.output() {
+            Ok(out) if out.status.success() => {
+                let mut samples: Vec<i16> = Vec::with_capacity(out.stdout.len() / 2);
+                for pair in out.stdout.chunks_exact(2) {
+                    samples.push(i16::from_le_bytes([pair[0], pair[1]]));
+                }
+                let max_peaks = ((duration.max(1.0) * 20.0).ceil() as usize).clamp(20, 2400);
+                peaks = compute_audio_peaks(&samples, 8000, 20, max_peaks);
+            }
+            Ok(out) => {
+                audio_error = Some(format!(
+                    "音频解码失败: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ));
+            }
+            Err(e) => audio_error = Some(format!("启动音频解码失败: {e}")),
+        }
+    } else {
+        audio_error = Some("未找到 ffmpeg.exe".to_owned());
+    }
+
+    let message = match (&audio_error, peaks.is_empty(), keyframes.len()) {
+        (_, true, k) if k == 0 => format!("未提取到关键帧或音频波形（视频可能无音轨）: {}", audio_error.unwrap_or_default()),
+        (_, true, k) => format!("已提取 {k} 个关键帧（无音轨或音频不可用）"),
+        (_, false, k) => format!("已提取 {k} 个关键帧与 {} 个音频峰值", peaks.len()),
+    };
+    VideoTimelineResult {
+        ok: true,
+        path: path_str,
+        duration_sec: duration,
+        keyframes_sec: keyframes,
+        audio_peaks: peaks,
+        peaks_per_sec: 20.0,
+        message,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2884,6 +3466,94 @@ mod tests {
     }
 
     #[test]
+    fn test_compute_audio_peaks_normalization() {
+        // 8000 Hz, 20 windows/sec => 400 samples per window.
+        // First half silence, second half full-scale square wave.
+        let mut pcm = vec![0i16; 8000 * 2];
+        for s in &mut pcm[8000..] {
+            *s = 16000;
+        }
+        let peaks = compute_audio_peaks(&pcm, 8000, 20, 100);
+        assert_eq!(peaks.len(), 40);
+        assert_eq!(peaks[0], 0.0);
+        assert_eq!(peaks[19], 0.0);
+        assert_eq!(peaks[20], 1.0);
+        assert_eq!(peaks[39], 1.0);
+        let capped = compute_audio_peaks(&pcm, 8000, 20, 10);
+        assert_eq!(capped.len(), 10);
+        assert!(compute_audio_peaks(&[], 8000, 20, 10).is_empty());
+        assert!(compute_audio_peaks(&vec![0i16; 1600], 8000, 20, 10).iter().all(|&p| p == 0.0));
+    }
+
+    #[test]
+    fn test_extract_video_timeline_missing_file_fails() {
+        let res = extract_video_timeline(Path::new("Z:/missing-pixwit-video.mp4"), 0.0);
+        assert!(!res.ok);
+        assert!(res.keyframes_sec.is_empty());
+        assert!(res.audio_peaks.is_empty());
+    }
+
+    #[test]
+    fn test_segments_speed_validation_and_filters() {
+        let base_req = |segments: Vec<ExportSegment>, speed: f64| ExportRequest {
+            input_path: "C:\\videos\\demo.mp4".to_owned(),
+            format: "mp4".to_owned(),
+            mode: "keep".to_owned(),
+            start_sec: 0.0,
+            end_sec: 10.0,
+            cut_start: 0.0,
+            cut_end: 0.0,
+            fps: 15,
+            max_width: 640,
+            mp4_crf: 21,
+            keep_audio: true,
+            output_dir: String::new(),
+            output_name: "out".to_owned(),
+            conflict_policy: "rename".to_owned(),
+            segments,
+            speed,
+        };
+        let segs = vec![
+            ExportSegment { start_sec: 0.0, end_sec: 2.0 },
+            ExportSegment { start_sec: 5.0, end_sec: 8.0 },
+        ];
+        let req = base_req(segs.clone(), 1.5);
+        let dur = validate_export_config(&req, 10.0).expect("segments valid");
+        assert!((dur - (5.0 / 1.5)).abs() < 1e-3, "dur={dur}");
+
+        let overlap = vec![
+            ExportSegment { start_sec: 0.0, end_sec: 4.0 },
+            ExportSegment { start_sec: 3.0, end_sec: 6.0 },
+        ];
+        assert!(validate_export_config(&base_req(overlap, 1.0), 10.0).is_err());
+        assert!(validate_export_config(&base_req(segs.clone(), 8.0), 10.0).is_err());
+        let oob = vec![ExportSegment { start_sec: 9.0, end_sec: 12.0 }];
+        assert!(validate_export_config(&base_req(oob, 1.0), 10.0).is_err());
+
+        let filter = build_segments_filter(&segs, 1.5, true, true);
+        assert!(filter.contains("trim=0.000:2.000"), "filter={filter}");
+        assert!(filter.contains("trim=5.000:8.000"), "filter={filter}");
+        assert!(filter.contains("atempo=1.5000"), "filter={filter}");
+        assert!(filter.contains("concat=n=2:v=1:a=1[vout][aout]"), "filter={filter}");
+        let video_only = build_segments_filter(&segs, 2.0, false, true);
+        assert!(video_only.contains("concat=n=2:v=1:a=0[vout]"), "filter={video_only}");
+        assert!(!video_only.contains("atempo"));
+        let gif = build_segments_gif_filter(&segs, 1.0, 12, 320);
+        assert!(gif.contains("concat=n=2:v=1:a=0[vcat]"), "gif={gif}");
+        assert!(gif.contains("palettegen"));
+
+        // Serde backwards-compatibility: legacy request JSON without new fields.
+        let legacy = r#"{"inputPath":"a.mp4","format":"mp4","mode":"keep","startSec":0,"endSec":2,"cutStart":0,"cutEnd":0}"#;
+        let parsed: ExportRequest = serde_json::from_str(legacy).expect("legacy json");
+        assert!(parsed.segments.is_empty());
+        assert!((parsed.speed - 1.0).abs() < 1e-9);
+        let full = serde_json::to_string(&base_req(segs, 1.25)).unwrap();
+        let reparsed: ExportRequest = serde_json::from_str(&full).unwrap();
+        assert_eq!(reparsed.segments.len(), 2);
+        assert!((reparsed.speed - 1.25).abs() < 1e-9);
+    }
+
+    #[test]
     fn test_ffmpeg_pipe_probe_trim_and_gif_roundtrip() {
         let Some(ffmpeg) = discover_tool("ffmpeg.exe") else {
             return;
@@ -2952,6 +3622,8 @@ mod tests {
             output_dir: base.to_string_lossy().into_owned(),
             output_name: "cut_check".to_owned(),
             conflict_policy: "overwrite".to_owned(),
+            segments: Vec::new(),
+            speed: 1.0,
         });
         assert!(mp4_cut.ok, "mp4 cut failed: {}", mp4_cut.message);
 
@@ -2970,6 +3642,8 @@ mod tests {
             output_dir: base.to_string_lossy().into_owned(),
             output_name: "cut_check".to_owned(),
             conflict_policy: "overwrite".to_owned(),
+            segments: Vec::new(),
+            speed: 1.0,
         });
         assert!(gif_cut.ok, "gif cut failed: {}", gif_cut.message);
         let gif_bytes = fs::read(&gif_cut.output_path).expect("read gif");

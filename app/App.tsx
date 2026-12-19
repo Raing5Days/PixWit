@@ -51,7 +51,12 @@ import {
   type UiControlProbe,
 } from "./selectionGeometry";
 import {
-  CAPTURE_SHORTCUTS,
+  activeCaptureShortcut,
+  captureShortcutLabel,
+  DEFAULT_CAPTURE_SHORTCUT,
+  normalizeCaptureShortcut,
+} from "./captureShortcut";
+import {
   createMainCapsuleWindowOptions,
   createRecordingAnnotationWindowOptions,
   createRecordingBarWindowOptions,
@@ -70,9 +75,16 @@ import {
   getConfiguredRecordFps,
   isFloatingCapsuleEnabled,
   loadPreferences,
+  persistCaptureShortcutValue,
   SettingsWindow,
 } from "./SettingsWindow";
-import { activeThemeId, getTheme, registerThemeChangedHandler } from "./theme";
+import {
+  activeThemeId,
+  activeThemeMode,
+  getTheme,
+  refreshSystemThemeFromNative,
+  registerThemeChangedHandler,
+} from "./theme";
 import { openDirectImageFile, refreshGallery, setPinImageHandler, ViewerWindow } from "./ViewerWindow";
 
 type ToolId =
@@ -183,6 +195,8 @@ interface RecordStatusResult {
 interface RecordFinalizeStatus {
   active: boolean;
   done: boolean;
+  stage?: string;
+  error?: string | null;
   result: RecordStatusResult | null;
 }
 
@@ -378,6 +392,82 @@ let annotEscBusy = false;
 let annotEscRegistered = false;
 let annotEscWarned = false;
 let recAnnotViewRef: ViewRef | null = null;
+
+// Single configurable capture hotkey (default Alt+W). Only this one capture
+// accelerator is ever registered; the annotation Esc key is separate and only
+// alive during realtime annotation.
+let registeredCaptureKey: string | null = null;
+let captureRegisterBusy = false;
+let captureRegisterToken = 0;
+
+function captureKeyHandler() {
+  startCaptureFlow(false);
+}
+
+function registerCaptureShortcut(raw: string) {
+  if (!isAvailable) return;
+  const wanted = normalizeCaptureShortcut(raw);
+  if (captureRegisterBusy || registeredCaptureKey === wanted) return;
+  const token = ++captureRegisterToken;
+  if (registeredCaptureKey) {
+    GlobalShortcut.unregister(registeredCaptureKey);
+    registeredCaptureKey = null;
+  }
+  captureRegisterBusy = true;
+  void GlobalShortcut.register(wanted, captureKeyHandler)
+    .then((ok) => {
+      if (token !== captureRegisterToken) {
+        if (ok) GlobalShortcut.unregister(wanted);
+        return;
+      }
+      captureRegisterBusy = false;
+      if (ok) {
+        registeredCaptureKey = wanted;
+        return;
+      }
+      PixWitCore.logViewerEvent(`capture shortcut rejected by host: ${wanted}`);
+      if (wanted === DEFAULT_CAPTURE_SHORTCUT) {
+        statusHint.set(`截图快捷键 ${captureShortcutLabel(wanted)} 注册失败（可能被其他程序占用）`);
+        return;
+      }
+      const fallback = DEFAULT_CAPTURE_SHORTCUT;
+      activeCaptureShortcut.set(fallback);
+      persistCaptureShortcutValue(fallback);
+      statusHint.set(`快捷键 ${captureShortcutLabel(wanted)} 不可用，已回退为 ${captureShortcutLabel(fallback)}`);
+      const fallbackToken = ++captureRegisterToken;
+      captureRegisterBusy = true;
+      void GlobalShortcut.register(fallback, captureKeyHandler)
+        .then((okFallback) => {
+          if (fallbackToken !== captureRegisterToken) {
+            if (okFallback) GlobalShortcut.unregister(fallback);
+            return;
+          }
+          captureRegisterBusy = false;
+          if (okFallback) {
+            registeredCaptureKey = fallback;
+          } else {
+            PixWitCore.logViewerEvent("fallback capture shortcut alt+w rejected by host");
+          }
+        })
+        .catch((err) => {
+          captureRegisterBusy = false;
+          PixWitCore.logViewerEvent(`fallback capture shortcut error: ${String(err)}`);
+        });
+    })
+    .catch((err) => {
+      captureRegisterBusy = false;
+      PixWitCore.logViewerEvent(`capture shortcut register error: ${String(err)}`);
+    });
+}
+
+function unregisterCaptureShortcut() {
+  captureRegisterToken++;
+  captureRegisterBusy = false;
+  if (registeredCaptureKey && isAvailable) {
+    GlobalShortcut.unregister(registeredCaptureKey);
+  }
+  registeredCaptureKey = null;
+}
 
 function syncAnnotationEscShortcut(want: boolean) {
   annotEscWant = want && isAvailable;
@@ -953,9 +1043,24 @@ function startRecordFinalizePoll(fallbackPath: string) {
     const poll = parseJson<RecordFinalizeStatus>(PixWitCore.pollRecordingFinalize(), {
       active: false,
       done: false,
+      stage: "failed",
+      error: null,
       result: null,
     });
     if (poll.active) {
+      const stageLabel =
+        poll.stage === "muxing"
+          ? "正在封装音频…"
+          : poll.stage === "validating"
+            ? "正在校验 MP4 完整性…"
+            : poll.stage === "saving"
+              ? "正在保存到目标目录…"
+              : poll.stage === "finalizing"
+                ? "正在收尾录屏…"
+                : poll.stage === "recording"
+                  ? "正在录制…"
+                  : "正在处理录屏…";
+      statusHint.set(stageLabel);
       recFinalizeTimer = setTimeout(tick, 100);
       return;
     }
@@ -968,11 +1073,14 @@ function startRecordFinalizePoll(fallbackPath: string) {
         PixWitCore.revealImageFile(path);
         syncTrayMenu();
       } else {
-        statusHint.set(poll.result.message || "录屏保存失败");
+        statusHint.set(poll.result.message || "录屏保存失败，已清理临时文件");
+        recMeta.set({ captureMode: "", encoder: "", audio: "" });
+        recState.set({ recording: false, paused: false });
+        recElapsedSec.set(0);
       }
       return;
     }
-    statusHint.set("录屏保存状态未知");
+    statusHint.set(poll.error || "录屏保存状态未知");
   };
   recFinalizeTimer = setTimeout(tick, 100);
 }
@@ -1395,11 +1503,12 @@ function syncTrayMenu() {
   if (!isAvailable) return;
   const theme = getTheme();
   const latestRec = lastRecordedVideoPath();
+  const shortcutLabel = captureShortcutLabel(activeCaptureShortcut());
   Tray.set({
     icon: theme.brandIcon,
-    tooltip: "PixWit · Alt+W 截图",
+    tooltip: `PixWit · ${shortcutLabel} 截图`,
     menu: [
-      { label: "区域截图 (Alt+W)", onSelect: () => startCaptureFlow(false) },
+      { label: `区域截图 (${shortcutLabel})`, onSelect: () => startCaptureFlow(false) },
       { label: "全屏截图", onSelect: () => startCaptureFlow(true) },
       { label: "剪贴板直贴为贴图", onSelect: pinClipboardToSticky },
       { label: "录屏：当前显示器", onSelect: () => startFullscreenRecording("cursor") },
@@ -1417,6 +1526,7 @@ function syncTrayMenu() {
 
 let desktopInitialized = false;
 let pendingOpenTimer: number | undefined;
+let lastSystemThemePollTs = 0;
 function initDesktopIntegrations() {
   if (!isAvailable || desktopInitialized) {
     return;
@@ -1426,6 +1536,14 @@ function initDesktopIntegrations() {
   setPinImageHandler(pinImageFileToSticky);
   registerThemeChangedHandler(() => syncTrayMenu());
   loadPreferences();
+  try {
+    const cleaned = PixWitCore.cleanupStaleRecordingTemps();
+    if (cleaned > 0) {
+      PixWitCore.logViewerEvent(`cleaned stale recording temp entries: ${cleaned}`);
+    }
+  } catch (err) {
+    PixWitCore.logViewerEvent(`cleanupStaleRecordingTemps error: ${String(err)}`);
+  }
   if (!isFloatingCapsuleEnabled()) {
     setTimeout(() => hideCapsule(), 0);
   }
@@ -1473,13 +1591,21 @@ function initDesktopIntegrations() {
 
   syncTrayMenu();
 
-  GlobalShortcut.unregisterAll();
-  void Promise.all(CAPTURE_SHORTCUTS.map((key) => GlobalShortcut.register(key, () => startCaptureFlow(false))));
+  registerCaptureShortcut(activeCaptureShortcut());
 
   if (pendingOpenTimer !== undefined) {
     clearInterval(pendingOpenTimer);
   }
   pendingOpenTimer = setInterval(() => {
+    const now = Date.now();
+    if (activeThemeMode() === "system" && now - lastSystemThemePollTs >= 1500) {
+      lastSystemThemePollTs = now;
+      refreshSystemThemeFromNative();
+    }
+    const currentShortcut = activeCaptureShortcut();
+    if (registeredCaptureKey !== currentShortcut) {
+      registerCaptureShortcut(currentShortcut);
+    }
     const pending = PixWitCore.takePendingOpenFile().trim();
     if (pending) {
       PixWitCore.logViewerEvent(`ipcPendingOpen: ${pending}`);
@@ -1504,6 +1630,7 @@ function initDesktopIntegrations() {
       clearInterval(pendingOpenTimer);
       pendingOpenTimer = undefined;
     }
+    unregisterCaptureShortcut();
     GlobalShortcut.unregisterAll();
   });
 }
@@ -1555,7 +1682,7 @@ function MainCapsuleView() {
       {/* 截图入口 */}
       <Button
         onPress={() => startCaptureFlow(false)}
-        tooltip="区域截图 (Alt+W)"
+        tooltip={`区域截图 (${captureShortcutLabel(activeCaptureShortcut())})`}
         accessibilityLabel="区域截图"
         hoverStyle={{ backgroundColor: T.accentHover, borderColor: T.violetTint }}
         activeStyle={{ backgroundColor: T.accentActive, transform: [{ scale: 0.94 }] }}

@@ -38,7 +38,7 @@ nsh package --target windows
 
 ## 行为约束与规范
 
-- 唯一全局捕获快捷键为 `Alt+W`（`CAPTURE_SHORTCUTS = ["alt+w"]`），不可自定义，除非需求明确变更。
+- 始终只保留一个全局捕获快捷键（默认 `Alt+W`，可在偏好设置中录制替换并持久化到 `captureShortcut`）；不新增第二个采集热键，录屏标注的临时 `Esc` 不属于采集热键。
 - 保留本地离线 OCR，不添加二维码/条码扫描。
 - 尊重持久化设置 `showFloatingCapsule`（默认托盘常驻、悬浮胶囊可关闭）。
 - 渲染边界、异步化和性能优化的具体约定见：

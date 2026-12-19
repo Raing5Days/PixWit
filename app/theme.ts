@@ -296,7 +296,162 @@ export const THEME_LIST: ReadonlyArray<ThemePalette> = [
   THEMES.slate,
 ];
 
+export type ThemeMode = "light" | "dark" | "system";
+
+const SHARED_LIGHT = {
+  bgRow: "rgba(15, 23, 42, 0.035)",
+  bgSubtle: "rgba(15, 23, 42, 0.055)",
+  bgCard: "rgba(255, 255, 255, 0.82)",
+  bgHover: "rgba(15, 23, 42, 0.065)",
+  ghostHover: "rgba(15, 23, 42, 0.075)",
+  ghostActive: "rgba(15, 23, 42, 0.13)",
+  dangerHoverBg: "rgba(244, 63, 94, 0.12)",
+  dangerHover: "rgba(244, 63, 94, 0.16)",
+  trackOff: "rgba(15, 23, 42, 0.16)",
+  dimMask: "rgba(15, 23, 42, 0.28)",
+  idleDimMask: "rgba(15, 23, 42, 0.10)",
+  borderHairline: "rgba(15, 23, 42, 0.12)",
+  borderCard: "rgba(15, 23, 42, 0.16)",
+  borderDivider: "rgba(15, 23, 42, 0.08)",
+  bgCanvas: "#F6F5FA",
+  bgSurface: "#FFFFFF",
+  bgElevated: "rgba(255, 255, 255, 0.96)",
+  bgWell: "#EEEBF3",
+  bgFooter: "#F1EFF6",
+  bgDialog: "#FFFFFF",
+  bgBar: "#F8F7FB",
+  bgSidebar: "#F3F1F8",
+  bgList: "#FFFFFF",
+  glassSurface: "rgba(255, 255, 255, 0.90)",
+  glassToolbar: "rgba(252, 251, 255, 0.95)",
+  glassSubBar: "rgba(246, 244, 251, 0.96)",
+  canvasBacking: "rgba(236, 233, 242, 0.96)",
+  textPrimary: "#18181B",
+  textIcon: "#27272A",
+  textSecondary: "#52525B",
+  textSection: "#71717A",
+  textMuted: "#A1A1AA",
+  textSubtle: "#C4C4CC",
+  successDot: "#059669",
+  successText: "#047857",
+  dangerText: "#BE123C",
+} as const;
+
+const LIGHT_ACCENTS: Record<
+  ThemeId,
+  {
+    bgCardHover: string;
+    borderViolet: string;
+    borderActiveViolet: string;
+    selectionBorder: string;
+    accentSolid: string;
+    accentHover: string;
+    accentActive: string;
+    accentSoftBg: string;
+    accentSoft: string;
+    accentSegBg: string;
+    violetTint: string;
+    textSection: string;
+  }
+> = {
+  violet: {
+    bgCardHover: "rgba(139, 92, 246, 0.12)",
+    borderViolet: "rgba(124, 58, 237, 0.42)",
+    borderActiveViolet: "rgba(109, 40, 217, 0.58)",
+    selectionBorder: "#7C3AED",
+    accentSolid: "#7C3AED",
+    accentHover: "#8B5CF6",
+    accentActive: "#6D28D9",
+    accentSoftBg: "rgba(139, 92, 246, 0.16)",
+    accentSoft: "rgba(139, 92, 246, 0.10)",
+    accentSegBg: "#EDE9FE",
+    violetTint: "#6D28D9",
+    textSection: "#6D6A7D",
+  },
+  cobalt: {
+    bgCardHover: "rgba(59, 130, 246, 0.12)",
+    borderViolet: "rgba(37, 99, 235, 0.42)",
+    borderActiveViolet: "rgba(29, 78, 216, 0.58)",
+    selectionBorder: "#2563EB",
+    accentSolid: "#2563EB",
+    accentHover: "#3B82F6",
+    accentActive: "#1D4ED8",
+    accentSoftBg: "rgba(59, 130, 246, 0.16)",
+    accentSoft: "rgba(59, 130, 246, 0.10)",
+    accentSegBg: "#DBEAFE",
+    violetTint: "#1D4ED8",
+    textSection: "#5E6C84",
+  },
+  emerald: {
+    bgCardHover: "rgba(16, 185, 129, 0.12)",
+    borderViolet: "rgba(5, 150, 105, 0.42)",
+    borderActiveViolet: "rgba(4, 120, 87, 0.58)",
+    selectionBorder: "#059669",
+    accentSolid: "#059669",
+    accentHover: "#10B981",
+    accentActive: "#047857",
+    accentSoftBg: "rgba(16, 185, 129, 0.16)",
+    accentSoft: "rgba(16, 185, 129, 0.10)",
+    accentSegBg: "#D1FAE5",
+    violetTint: "#047857",
+    textSection: "#5F7A70",
+  },
+  amber: {
+    bgCardHover: "rgba(245, 158, 11, 0.14)",
+    borderViolet: "rgba(217, 119, 6, 0.42)",
+    borderActiveViolet: "rgba(180, 83, 9, 0.58)",
+    selectionBorder: "#D97706",
+    accentSolid: "#D97706",
+    accentHover: "#F59E0B",
+    accentActive: "#B45309",
+    accentSoftBg: "rgba(245, 158, 11, 0.18)",
+    accentSoft: "rgba(245, 158, 11, 0.11)",
+    accentSegBg: "#FEF3C7",
+    violetTint: "#B45309",
+    textSection: "#7C6A4C",
+  },
+  rose: {
+    bgCardHover: "rgba(244, 63, 94, 0.12)",
+    borderViolet: "rgba(225, 29, 72, 0.42)",
+    borderActiveViolet: "rgba(190, 18, 60, 0.58)",
+    selectionBorder: "#E11D48",
+    accentSolid: "#E11D48",
+    accentHover: "#F43F5E",
+    accentActive: "#BE123C",
+    accentSoftBg: "rgba(244, 63, 94, 0.16)",
+    accentSoft: "rgba(244, 63, 94, 0.10)",
+    accentSegBg: "#FFE4E6",
+    violetTint: "#BE123C",
+    textSection: "#7D5C66",
+  },
+  slate: {
+    bgCardHover: "rgba(113, 113, 122, 0.12)",
+    borderViolet: "rgba(82, 82, 91, 0.40)",
+    borderActiveViolet: "rgba(63, 63, 70, 0.56)",
+    selectionBorder: "#52525B",
+    accentSolid: "#52525B",
+    accentHover: "#71717A",
+    accentActive: "#3F3F46",
+    accentSoftBg: "rgba(113, 113, 122, 0.16)",
+    accentSoft: "rgba(113, 113, 122, 0.10)",
+    accentSegBg: "#E4E4E7",
+    violetTint: "#3F3F46",
+    textSection: "#6E6E76",
+  },
+};
+
+export const LIGHT_THEMES: Record<ThemeId, ThemePalette> = {
+  violet: { ...THEMES.violet, ...SHARED_LIGHT, ...LIGHT_ACCENTS.violet },
+  cobalt: { ...THEMES.cobalt, ...SHARED_LIGHT, ...LIGHT_ACCENTS.cobalt },
+  emerald: { ...THEMES.emerald, ...SHARED_LIGHT, ...LIGHT_ACCENTS.emerald },
+  amber: { ...THEMES.amber, ...SHARED_LIGHT, ...LIGHT_ACCENTS.amber },
+  rose: { ...THEMES.rose, ...SHARED_LIGHT, ...LIGHT_ACCENTS.rose },
+  slate: { ...THEMES.slate, ...SHARED_LIGHT, ...LIGHT_ACCENTS.slate },
+};
+
 export const activeThemeId = signal<ThemeId>("violet");
+export const activeThemeMode = signal<ThemeMode>("dark");
+const systemLightTheme = signal<boolean>(false);
 
 let themeChangedHandler: ((theme: ThemePalette) => void) | null = null;
 
@@ -310,8 +465,26 @@ export function normalizeThemeId(raw: unknown): ThemeId {
   return "violet";
 }
 
+export function normalizeThemeMode(raw: unknown): ThemeMode {
+  if (typeof raw === "string") {
+    const key = raw.trim().toLowerCase();
+    if (key === "light" || key === "dark" || key === "system") return key;
+  }
+  return "dark";
+}
+
+export function resolveThemeMode(mode: ThemeMode = activeThemeMode()): "light" | "dark" {
+  if (mode === "system") return systemLightTheme() ? "light" : "dark";
+  return mode === "light" ? "light" : "dark";
+}
+
+export function setSystemLightTheme(light: boolean) {
+  systemLightTheme.set(!!light);
+}
+
 export function getTheme(): ThemePalette {
-  return THEMES[activeThemeId()];
+  const id = activeThemeId();
+  return resolveThemeMode() === "light" ? LIGHT_THEMES[id] : THEMES[id];
 }
 
 export function registerThemeChangedHandler(handler: (theme: ThemePalette) => void) {
@@ -321,7 +494,7 @@ export function registerThemeChangedHandler(handler: (theme: ThemePalette) => vo
 export function applyAppTheme(id: ThemeId, opts?: { syncNative?: boolean }): ThemePalette {
   const normalized = normalizeThemeId(id);
   activeThemeId.set(normalized);
-  const theme = THEMES[normalized];
+  const theme = getTheme();
   if (themeChangedHandler) {
     try {
       themeChangedHandler(theme);
@@ -337,4 +510,36 @@ export function applyAppTheme(id: ThemeId, opts?: { syncNative?: boolean }): The
     }
   }
   return theme;
+}
+
+export function applyThemeMode(
+  mode: ThemeMode,
+  opts?: { syncNative?: boolean },
+): ThemePalette {
+  const normalized = normalizeThemeMode(mode);
+  activeThemeMode.set(normalized);
+  if (normalized === "system") {
+    try {
+      const light = PixWitCore.getSystemLightTheme();
+      systemLightTheme.set(!!light);
+    } catch {
+      // Keep existing fallback outside the desktop runtime.
+    }
+  }
+  return applyAppTheme(activeThemeId(), opts);
+}
+
+/** Re-checks Windows' AppsUseLightTheme setting when following system mode. */
+export function refreshSystemThemeFromNative(): boolean {
+  let light = false;
+  try {
+    light = !!PixWitCore.getSystemLightTheme();
+  } catch {
+    light = false;
+  }
+  setSystemLightTheme(light);
+  if (activeThemeMode() === "system") {
+    applyAppTheme(activeThemeId(), { syncNative: false });
+  }
+  return light;
 }

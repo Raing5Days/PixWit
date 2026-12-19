@@ -1,6 +1,6 @@
 # PixWit Fork Workspace Invariants
 
-- **Capture Shortcut**: `alt+w` is the **sole** global capture shortcut (`CAPTURE_SHORTCUTS = ["alt+w"]`). Never add extra capture hotkeys unless explicitly requested.
+- **Capture Shortcut**: There is exactly **one** global capture shortcut, default `alt+w`, configurable by the user in Preferences (`captureShortcut`). Never register a second capture hotkey unless explicitly requested. The recording-annotation `Esc` shortcut is temporary and separate, not a capture hotkey.
 - **Feature Scope**: Keep local offline OCR enabled; do **not** add QR/barcode scanning; honor persistent `showFloatingCapsule`.
 - **Protected Targets** (also hard-guarded by `.agents/hooks.json`):
   - The legacy closed-source `C:\Users\wty80\AppData\Local\PixWit\PixWit.exe` was uninstalled with explicit user authorization; never recreate, restore, or overwrite it. The current production installation is `C:\Users\wty80\AppData\Local\Programs\PixWit\PixWit.exe`.

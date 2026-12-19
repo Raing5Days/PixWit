@@ -5,12 +5,19 @@ import { PixWitCore } from "pixwit-native";
 import { openFolderPicker } from "./FolderPickerWindow";
 import {
   buildDefaultOutputName,
+  buildMultiCutOutputName,
+  durationAtSpeed,
+  EDITOR_SPEED_OPTIONS,
   estimateExportMetrics,
   formatMediaTime,
+  normalizeEditorSpeed,
+  snapToKeyframe,
   splitFilePath,
   validateClipRange,
+  validateMultiCutRanges,
   type ClipMode,
   type ConflictPolicy,
+  type CutRangeInput,
   type ExportFormat,
 } from "./mediaStudioLogic";
 import { getTheme } from "./theme";
@@ -62,6 +69,16 @@ interface AsyncVideoProbeResult {
   result?: VideoProbeResult | null;
 }
 
+interface VideoTimelineResult {
+  ok: boolean;
+  path: string;
+  durationSec: number;
+  keyframesSec: number[];
+  audioPeaks: number[];
+  peaksPerSec: number;
+  message: string;
+}
+
 interface ExportJobStatus {
   ok: boolean;
   active: boolean;
@@ -101,6 +118,15 @@ const keepAudio = signal<boolean>(true);
 const gifFps = signal<number>(15);
 const gifWidth = signal<number>(640);
 
+const editorSpeed = signal<number>(1);
+const snapKeyframes = signal<boolean>(true);
+const timelineKeyframes = signal<number[]>([]);
+const timelineAudioPeaks = signal<number[]>([]);
+const timelinePeaksPerSec = signal<number>(20);
+const timelineExtracting = signal<boolean>(false);
+const multiCutEnabled = signal<boolean>(false);
+const extraCuts = signal<CutRangeInput[]>([{ startText: "1.0", endText: "2.0" }]);
+
 const outputDir = signal<string>("");
 const outputName = signal<string>("");
 const outputNameEdited = signal<boolean>(false);
@@ -133,6 +159,7 @@ let activeDragTarget: "playhead" | "in" | "out" = "playhead";
 let activeProbeReqId = 0;
 let activePreviewReqId = 0;
 let activeFilmstripReqId = 0;
+let activeTimelineToken = 0;
 let previewBusy = false;
 let lastLoopSeekTs = 0;
 let pendingNativeSeekSec: number | null = null;
@@ -193,11 +220,92 @@ function handleRedoRange() {
 function syncAutoOutputName() {
   if (outputNameEdited() || !videoPath()) return;
   const dur = probeInfo()?.durationSec ?? 0;
+  if (multiCutEnabled()) {
+    const mc = validateMultiCutRanges(dur, extraCuts());
+    outputName.set(buildMultiCutOutputName(videoPath(), mc.ok ? mc.keptSegments.length : extraCuts().length));
+    return;
+  }
   const s = Number.parseFloat(startSecText()) || 0;
   const e = Number.parseFloat(endSecText()) || dur;
   const cs = Number.parseFloat(cutStartText()) || 0;
   const ce = Number.parseFloat(cutEndText()) || 0;
   outputName.set(buildDefaultOutputName(videoPath(), clipMode(), s, e, cs, ce));
+}
+
+function updateExtraCut(index: number, field: "startText" | "endText", value: string) {
+  extraCuts.update((list) =>
+    list.map((cut, i) => (i === index ? { ...cut, [field]: value } : cut)),
+  );
+  syncAutoOutputName();
+}
+
+function addExtraCut() {
+  const dur = probeInfo()?.durationSec ?? 0;
+  const list = extraCuts();
+  const lastEnd = Number.parseFloat(list[list.length - 1]?.endText ?? "0") || 0;
+  const start = Math.min(Math.max(0.1, lastEnd + 0.2), Math.max(0.1, dur - 0.3));
+  const end = Math.min(Math.max(start + 0.5, start + 0.1), Math.max(start + 0.1, dur - 0.1));
+  extraCuts.update((items) => [
+    ...items,
+    { startText: start.toFixed(1), endText: end.toFixed(1) },
+  ]);
+  syncAutoOutputName();
+}
+
+function removeExtraCut(index: number) {
+  extraCuts.update((list) => list.filter((_, i) => i !== index));
+  syncAutoOutputName();
+}
+
+function downsampleAudioPeaks(peaks: readonly number[], buckets: number): number[] {
+  if (!peaks || peaks.length === 0 || buckets <= 0) return [];
+  const count = Math.min(buckets, peaks.length);
+  const result: number[] = [];
+  for (let i = 0; i < count; i += 1) {
+    const from = Math.floor((i * peaks.length) / count);
+    const to = Math.max(from + 1, Math.floor(((i + 1) * peaks.length) / count));
+    let max = 0;
+    for (let j = from; j < to && j < peaks.length; j += 1) {
+      if (peaks[j] > max) max = peaks[j];
+    }
+    result.push(Math.max(0, Math.min(1, max)));
+  }
+  return result;
+}
+
+function requestVideoTimeline(path: string, durationSec: number) {
+  const token = ++activeTimelineToken;
+  timelineExtracting.set(true);
+  setTimeout(() => {
+    if (videoPath() !== path || token !== activeTimelineToken) return;
+    let res: VideoTimelineResult = {
+      ok: false,
+      path,
+      durationSec,
+      keyframesSec: [],
+      audioPeaks: [],
+      peaksPerSec: 20,
+      message: "时间线提取失败",
+    };
+    try {
+      res = parseJson<VideoTimelineResult>(
+        PixWitCore.extractVideoTimeline(path, durationSec),
+        res,
+      );
+    } catch {
+      res = { ...res, message: "时间线提取调用失败" };
+    }
+    if (videoPath() !== path || token !== activeTimelineToken) return;
+    timelineExtracting.set(false);
+    if (res.ok) {
+      timelineKeyframes.set(Array.isArray(res.keyframesSec) ? res.keyframesSec : []);
+      timelineAudioPeaks.set(Array.isArray(res.audioPeaks) ? res.audioPeaks : []);
+      timelinePeaksPerSec.set(res.peaksPerSec > 0 ? res.peaksPerSec : 20);
+    } else {
+      timelineKeyframes.set([]);
+      timelineAudioPeaks.set([]);
+    }
+  }, 60);
 }
 
 function stopProbePollTimer() {
@@ -365,7 +473,14 @@ function togglePlayback() {
     return;
   }
   let next = playheadSec();
-  if (next >= dur - 0.05) {
+  if (multiCutEnabled()) {
+    const mc = validateMultiCutRanges(dur, extraCuts());
+    if (mc.ok) {
+      const inside = mc.cuts.find((c) => next >= c.startSec - 0.02 && next < c.endSec - 0.02);
+      if (inside) next = inside.endSec;
+      if (next >= dur - 0.05) next = mc.keptSegments[0]?.startSec ?? 0;
+    }
+  } else if (next >= dur - 0.05) {
     next = 0;
   }
   const val = validateClipRange({
@@ -376,7 +491,7 @@ function togglePlayback() {
     cutStartText: cutStartText(),
     cutEndText: cutEndText(),
   });
-  if (val.ok) {
+  if (!multiCutEnabled() && val.ok) {
     if (clipMode() === "keep") {
       if (next < val.startSec || next >= val.endSec) next = val.startSec;
     } else if (next >= val.cutStart && next < val.cutEnd) {
@@ -428,7 +543,7 @@ function handleNativeProgress(e: { currentTime: number; duration: number }) {
       cutEndText: cutEndText(),
     });
     const now = Date.now();
-    if (val.ok && now - lastLoopSeekTs >= 280) {
+    if (!multiCutEnabled() && val.ok && now - lastLoopSeekTs >= 280) {
       if (clipMode() === "keep") {
         if (nowT < val.startSec - 0.05) {
           lastLoopSeekTs = now;
@@ -444,6 +559,22 @@ function handleNativeProgress(e: { currentTime: number; duration: number }) {
         lastLoopSeekTs = now;
         seekPlayhead(val.cutEnd, true);
         return;
+      }
+    }
+    if (multiCutEnabled()) {
+      const mc = validateMultiCutRanges(dur, extraCuts());
+      if (mc.ok && now - lastLoopSeekTs >= 280) {
+        const insideCut = mc.cuts.find((c) => nowT >= c.startSec - 0.02 && nowT < c.endSec - 0.02);
+        if (insideCut) {
+          lastLoopSeekTs = now;
+          seekPlayhead(insideCut.endSec, true);
+          return;
+        }
+        if (nowT >= dur - 0.02) {
+          lastLoopSeekTs = now;
+          seekPlayhead(mc.keptSegments[0]?.startSec ?? 0, true);
+          return;
+        }
       }
     }
   }
@@ -539,6 +670,12 @@ export function prepareEditorSession(
   previewFrameUrl.set("");
   previewError.set(null);
   filmstripFrames.set([]);
+  timelineKeyframes.set([]);
+  timelineAudioPeaks.set([]);
+  timelineExtracting.set(false);
+  multiCutEnabled.set(false);
+  editorSpeed.set(1);
+  extraCuts.set([{ startText: "1.0", endText: "2.0" }]);
   undoHistory.set([]);
   redoHistory.set([]);
   outputNameEdited.set(false);
@@ -595,6 +732,9 @@ export function prepareEditorSession(
       );
       cutStartText.set(`${midStart.toFixed(1)}`);
       cutEndText.set(`${midEnd.toFixed(1)}`);
+      extraCuts.set([
+        { startText: midStart.toFixed(1), endText: Math.max(midStart + 0.1, midEnd).toFixed(1) },
+      ]);
       const resumed = Math.max(0, Math.min(probe.durationSec, initialTime));
       pendingNativeSeekSec = resumed;
       playheadSec.set(resumed);
@@ -605,6 +745,7 @@ export function prepareEditorSession(
       setTimeout(() => {
         if (videoPath() !== trimmed) return;
         requestFilmstripAsync(trimmed, probe.durationSec);
+        requestVideoTimeline(trimmed, probe.durationSec);
       }, 10);
     } else {
       studioError.set(true);
@@ -633,7 +774,14 @@ function handleStartExport() {
     cutStartText: cutStartText(),
     cutEndText: cutEndText(),
   });
-  if (!val.ok) {
+  const useMulti = multiCutEnabled();
+  const multiVal = validateMultiCutRanges(dur, extraCuts());
+  if (useMulti && !multiVal.ok) {
+    studioError.set(true);
+    studioStatus.set(multiVal.error ?? "请修正多段删减区间后再导出");
+    return;
+  }
+  if (!useMulti && !val.ok) {
     studioError.set(true);
     studioStatus.set(val.startError ?? val.endError ?? "请修正时间范围后再导出");
     return;
@@ -641,14 +789,19 @@ function handleStartExport() {
 
   stopPlayback();
   studioError.set(false);
+  const speed = normalizeEditorSpeed(editorSpeed());
   const req = {
     inputPath: path,
     format: exportFormat(),
-    mode: clipMode(),
-    startSec: val.startSec,
-    endSec: val.endSec,
-    cutStart: val.cutStart,
-    cutEnd: val.cutEnd,
+    mode: useMulti ? ("keep" as const) : clipMode(),
+    startSec: useMulti ? 0 : val.startSec,
+    endSec: useMulti ? dur : val.endSec,
+    cutStart: useMulti ? 0 : val.cutStart,
+    cutEnd: useMulti ? 0 : val.cutEnd,
+    segments: useMulti
+      ? multiVal.keptSegments.map((seg) => ({ startSec: seg.startSec, endSec: seg.endSec }))
+      : [],
+    speed,
     fps: gifFps(),
     maxWidth: gifWidth(),
     mp4Crf: mp4Crf(),
@@ -733,6 +886,8 @@ export function cleanupEditorSession(cancelExportIfBusy = true) {
   activeProbeReqId = 0;
   activePreviewReqId = 0;
   activeFilmstripReqId = 0;
+  activeTimelineToken += 1;
+  timelineExtracting.set(false);
   previewBusy = false;
   probeLoading.set(false);
   isPlaying.set(false);
@@ -807,16 +962,26 @@ export function MediaEditorPanel() {
       cutEndText: cutEndText(),
     });
 
+  const multiVal = () => validateMultiCutRanges(dur(), extraCuts());
+  const activeDurationSec = () => {
+    if (multiCutEnabled()) {
+      const mv = multiVal();
+      return mv.ok ? mv.totalKeptSec : 0;
+    }
+    return rangeVal().ok ? rangeVal().expectedDurationSec : 0;
+  };
   const est = () =>
     estimateExportMetrics({
       format: exportFormat(),
-      durationSec: rangeVal().ok ? rangeVal().expectedDurationSec : 0,
+      durationSec: durationAtSpeed(activeDurationSec(), editorSpeed()),
       width: p()?.width ?? 0,
       height: p()?.height ?? 0,
       fps: gifFps(),
       maxWidth: gifWidth(),
       mp4Crf: mp4Crf(),
     });
+  const exportReady = () =>
+    Boolean(p()?.ok) && (multiCutEnabled() ? multiVal().ok : rangeVal().ok);
 
   const job = () => exportJob();
   const isBusy = () => Boolean(job()?.active);
@@ -824,10 +989,12 @@ export function MediaEditorPanel() {
 
   const activeStartSec = () => {
     const v = rangeVal();
+    if (multiCutEnabled()) return 0;
     return clipMode() === "keep" ? v.startSec : v.cutStart;
   };
   const activeEndSec = () => {
     const v = rangeVal();
+    if (multiCutEnabled()) return dur();
     return clipMode() === "keep" ? v.endSec : v.cutEnd;
   };
 
@@ -841,8 +1008,11 @@ export function MediaEditorPanel() {
   const updateBoundaryFromX = (x: number) => {
     const total = dur();
     if (total <= 0.1) return;
-    const sec = Number(secFromX(x).toFixed(1));
-    if (activeDragTarget === "playhead") {
+    const rawSec = Number(secFromX(x).toFixed(1));
+    const sec = snapKeyframes()
+      ? Number(snapToKeyframe(rawSec, timelineKeyframes(), 0.35, total).toFixed(1))
+      : rawSec;
+    if (activeDragTarget === "playhead" || multiCutEnabled()) {
       seekPlayhead(sec, false);
       return;
     }
@@ -877,7 +1047,9 @@ export function MediaEditorPanel() {
       const w = Math.max(120, timelineWidth());
       const inX = (activeStartSec() / total) * w;
       const outX = (activeEndSec() / total) * w;
-      if (Math.abs(e.locationX - inX) <= 12) {
+      if (multiCutEnabled()) {
+        activeDragTarget = "playhead";
+      } else if (Math.abs(e.locationX - inX) <= 12) {
         pushUndoSnapshot();
         activeDragTarget = "in";
       } else if (Math.abs(e.locationX - outX) <= 12) {
@@ -1095,6 +1267,7 @@ export function MediaEditorPanel() {
                 }}
                 src={videoPath()}
                 paused={!isPlaying()}
+                rate={normalizeEditorSpeed(editorSpeed())}
                 progressUpdateInterval={100}
                 style={{ width: "100%", height: "100%", objectFit: "contain" }}
                 onLoadStart={() => videoLoaded.set(false)}
@@ -1242,7 +1415,7 @@ export function MediaEditorPanel() {
             </View>
 
             <Text style={{ color: M.textPrimary, fontSize: 12, fontWeight: "600", fontVariant: ["tabular-nums"] }}>
-              {`${formatMediaTime(playheadSec())} / ${formatMediaTime(dur())}${rangeVal().ok ? ` · 成片 ${rangeVal().expectedDurationSec.toFixed(1)}s` : ""}`}
+              {`${formatMediaTime(playheadSec())} / ${formatMediaTime(dur())}${activeDurationSec() > 0 ? ` · 成片 ${durationAtSpeed(activeDurationSec(), editorSpeed()).toFixed(1)}s${editorSpeed() !== 1 ? ` (${editorSpeed()}x)` : ""}` : ""}`}
             </Text>
           </View>
         </View>
@@ -1308,9 +1481,87 @@ export function MediaEditorPanel() {
             </View>
 
             <Text style={{ color: M.textMuted, fontSize: 11 }}>
-              {clipMode() === "keep"
-                ? "保留高亮区间（MP4 与 GIF 共用同一选区）"
-                : "删去中间红区并拼接前后两段（MP4 与 GIF 均支持）"}
+              {multiCutEnabled()
+                ? "多段删减：红色区间将被删除，其余片段按时间顺序拼接"
+                : clipMode() === "keep"
+                  ? "保留高亮区间（MP4 与 GIF 共用同一选区）"
+                  : "删去中间红区并拼接前后两段（MP4 与 GIF 均支持）"}
+            </Text>
+          </View>
+
+          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+              <Text style={{ color: M.textSecondary, fontSize: 11.5 }}>倍速:</Text>
+              {EDITOR_SPEED_OPTIONS.map((sp) => {
+                const active = Math.abs(editorSpeed() - sp) < 1e-6;
+                return (
+                  <Button
+                    onPress={() => {
+                      editorSpeed.set(sp);
+                      studioStatus.set(`播放与导出倍速已设为 ${sp}x`);
+                    }}
+                    hoverStyle={{ backgroundColor: active ? M.accentSegBg : M.ghostHover }}
+                    style={{
+                      height: 24,
+                      paddingLeft: 9,
+                      paddingRight: 9,
+                      borderRadius: 6,
+                      backgroundColor: active ? M.accentSegBg : M.bgWell,
+                      borderWidth: 1,
+                      borderColor: active ? M.borderViolet : M.borderHairline,
+                      justifyContent: "center",
+                    }}
+                  >
+                    <Text style={{ color: active ? M.textPrimary : M.textSecondary, fontSize: 11, fontVariant: ["tabular-nums"] }}>{`${sp}x`}</Text>
+                  </Button>
+                );
+              })}
+              <Button
+                onPress={() => {
+                  multiCutEnabled.set(!multiCutEnabled());
+                  syncAutoOutputName();
+                  studioStatus.set(multiCutEnabled() ? "已启用多段删减" : "已切换回单段剪辑");
+                }}
+                hoverStyle={{ backgroundColor: multiCutEnabled() ? M.accentHover : M.ghostHover }}
+                style={{
+                  height: 24,
+                  paddingLeft: 10,
+                  paddingRight: 10,
+                  borderRadius: 6,
+                  backgroundColor: multiCutEnabled() ? M.accentSolid : M.bgCard,
+                  borderWidth: 1,
+                  borderColor: multiCutEnabled() ? M.accentSolid : M.borderHairline,
+                  justifyContent: "center",
+                  marginLeft: 6,
+                }}
+              >
+                <Text style={{ color: multiCutEnabled() ? "#FFFFFF" : M.textPrimary, fontSize: 11, fontWeight: multiCutEnabled() ? "600" : "500" }}>
+                  {multiCutEnabled() ? "多段删减：开" : "多段删减"}
+                </Text>
+              </Button>
+              <Button
+                onPress={() => snapKeyframes.set(!snapKeyframes())}
+                hoverStyle={{ backgroundColor: snapKeyframes() ? M.accentHover : M.ghostHover }}
+                style={{
+                  height: 24,
+                  paddingLeft: 9,
+                  paddingRight: 9,
+                  borderRadius: 6,
+                  backgroundColor: snapKeyframes() ? M.accentSoft : M.bgCard,
+                  borderWidth: 1,
+                  borderColor: snapKeyframes() ? M.borderViolet : M.borderHairline,
+                  justifyContent: "center",
+                }}
+              >
+                <Text style={{ color: snapKeyframes() ? M.violetTint : M.textSecondary, fontSize: 11 }}>
+                  {`关键帧吸附：${snapKeyframes() ? "开" : "关"}`}
+                </Text>
+              </Button>
+            </View>
+            <Text style={{ color: M.textMuted, fontSize: 10.5, fontVariant: ["tabular-nums"] }}>
+              {timelineExtracting()
+                ? "正在提取波形与关键帧..."
+                : `关键帧 ${timelineKeyframes().length} · 音频波形 ${timelineAudioPeaks().length > 0 ? `${timelineAudioPeaks().length} 点` : (p()?.hasAudio ? "未提取/无音轨" : "无音轨")}`}
             </Text>
           </View>
 
@@ -1321,7 +1572,7 @@ export function MediaEditorPanel() {
             }}
             {...timelinePan.panHandlers}
             style={{
-              height: 54,
+              height: 76,
               borderRadius: 8,
               backgroundColor: M.bgWell,
               borderWidth: 1,
@@ -1332,15 +1583,108 @@ export function MediaEditorPanel() {
             }}
           >
             {/* 缩略图胶片条 */}
-            <View style={{ position: "absolute", left: 0, right: 0, top: 0, bottom: 0, flexDirection: "row" }}>
+            <View style={{ position: "absolute", left: 0, right: 0, top: 0, bottom: 28, flexDirection: "row" }}>
               {filmstripFrames().map((frame) => (
                 <Image src={frame.dataUrl} style={{ flex: 1, height: "100%", objectFit: "cover" }} />
               ))}
             </View>
 
+            {/* 音频波形条 */}
+            <View
+              style={{
+                position: "absolute",
+                left: 0,
+                right: 0,
+                bottom: 0,
+                height: 28,
+                backgroundColor: "rgba(10, 10, 14, 0.72)",
+                flexDirection: "row",
+                alignItems: "flex-end",
+                gap: 1,
+                paddingLeft: 2,
+                paddingRight: 2,
+                pointerEvents: "none",
+              }}
+            >
+              {downsampleAudioPeaks(timelineAudioPeaks(), 120).map((peak) => (
+                <View
+                  style={{
+                    flex: 1,
+                    height: Math.max(1, Math.round(peak * 24)),
+                    borderRadius: 1,
+                    backgroundColor: "#A78BFA",
+                  }}
+                />
+              ))}
+            </View>
+
+            {/* 关键帧刻度 */}
+            {dur() > 0
+              ? timelineKeyframes().slice(0, 200).map((kf) => (
+                  <View
+                    style={{
+                      position: "absolute",
+                      left: pxFromSec(kf),
+                      top: 0,
+                      height: 48,
+                      width: 1,
+                      backgroundColor: "rgba(196, 181, 253, 0.55)",
+                      pointerEvents: "none",
+                    }}
+                  />
+                ))
+              : null}
+
             {/* 保留 / 删段可视化遮罩 */}
             {dur() > 0 ? (() => {
               const totalW = Math.max(120, timelineWidth());
+              if (multiCutEnabled()) {
+                const mv = multiVal();
+                return (
+                  <>
+                    {mv.ok
+                      ? mv.keptSegments.map((seg) => (
+                          <View
+                            style={{
+                              position: "absolute",
+                              left: pxFromSec(seg.startSec),
+                              width: Math.max(2, pxFromSec(seg.endSec) - pxFromSec(seg.startSec)),
+                              top: 0,
+                              bottom: 0,
+                              borderTopWidth: 2,
+                              borderBottomWidth: 2,
+                              borderColor: M.accentHover,
+                              backgroundColor: "rgba(255,255,255,0.04)",
+                              pointerEvents: "none",
+                            }}
+                          />
+                        ))
+                      : null}
+                    {mv.ok
+                      ? mv.cuts.map((cut) => (
+                          <View
+                            style={{
+                              position: "absolute",
+                              left: pxFromSec(cut.startSec),
+                              width: Math.max(3, pxFromSec(cut.endSec) - pxFromSec(cut.startSec)),
+                              top: 0,
+                              bottom: 0,
+                              backgroundColor: "rgba(244, 63, 94, 0.42)",
+                              borderLeftWidth: 2,
+                              borderRightWidth: 2,
+                              borderColor: "#FB7185",
+                              alignItems: "center",
+                              justifyContent: "center",
+                              pointerEvents: "none",
+                            }}
+                          >
+                            <Text style={{ color: "#FFFFFF", fontSize: 10, fontWeight: "600" }}>删</Text>
+                          </View>
+                        ))
+                      : null}
+                  </>
+                );
+              }
               const leftPx = pxFromSec(activeStartSec());
               const rightPx = pxFromSec(activeEndSec());
               const spanPx = Math.max(4, rightPx - leftPx);
@@ -1411,7 +1755,94 @@ export function MediaEditorPanel() {
             ) : null}
           </View>
 
-          {/* 精调秒数输入与显式报错 */}
+          {/* 精调秒数输入与显式报错（多段模式下编辑删减区间） */}
+          {multiCutEnabled() ? (
+            <View style={{ gap: 8 }}>
+              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+                <Text style={{ color: M.textSecondary, fontSize: 12 }}>删减区间列表（秒，按时间顺序且不重叠）</Text>
+                <Button
+                  onPress={addExtraCut}
+                  disabled={!p()?.ok}
+                  hoverStyle={{ backgroundColor: M.accentHover }}
+                  style={{
+                    height: 26,
+                    paddingLeft: 10,
+                    paddingRight: 10,
+                    borderRadius: 6,
+                    backgroundColor: M.accentSolid,
+                    justifyContent: "center",
+                    opacity: p()?.ok ? 1 : 0.45,
+                  }}
+                >
+                  <Text style={{ color: "#FFFFFF", fontSize: 11, fontWeight: "600" }}>+ 添加删减段</Text>
+                </Button>
+              </View>
+              {extraCuts().map((cut, idx) => (
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                  <Text style={{ color: M.textSecondary, fontSize: 11.5, width: 62 }}>{`第 ${idx + 1} 段`}</Text>
+                  <Input
+                    value={cut.startText}
+                    onChange={(e: { value: string }) => updateExtraCut(idx, "startText", e.value)}
+                    style={{
+                      width: 92,
+                      height: 30,
+                      paddingLeft: 10,
+                      paddingRight: 10,
+                      borderRadius: 6,
+                      backgroundColor: M.bgWell,
+                      borderWidth: 1,
+                      borderColor: M.borderHairline,
+                      color: M.textPrimary,
+                      fontSize: 12,
+                    }}
+                  />
+                  <Text style={{ color: M.textMuted, fontSize: 12 }}>→</Text>
+                  <Input
+                    value={cut.endText}
+                    onChange={(e: { value: string }) => updateExtraCut(idx, "endText", e.value)}
+                    style={{
+                      width: 92,
+                      height: 30,
+                      paddingLeft: 10,
+                      paddingRight: 10,
+                      borderRadius: 6,
+                      backgroundColor: M.bgWell,
+                      borderWidth: 1,
+                      borderColor: M.borderHairline,
+                      color: M.textPrimary,
+                      fontSize: 12,
+                    }}
+                  />
+                  <Text style={{ color: M.textMuted, fontSize: 11.5 }}>秒</Text>
+                  <Button
+                    onPress={() => removeExtraCut(idx)}
+                    disabled={extraCuts().length <= 1}
+                    hoverStyle={{ backgroundColor: M.ghostHover }}
+                    style={{
+                      height: 26,
+                      paddingLeft: 9,
+                      paddingRight: 9,
+                      borderRadius: 6,
+                      backgroundColor: M.bgCard,
+                      borderWidth: 1,
+                      borderColor: M.borderHairline,
+                      justifyContent: "center",
+                      opacity: extraCuts().length > 1 ? 1 : 0.4,
+                    }}
+                  >
+                    <Text style={{ color: M.textSecondary, fontSize: 11 }}>移除</Text>
+                  </Button>
+                </View>
+              ))}
+              {!multiVal().ok ? (
+                <Text style={{ color: M.dangerText, fontSize: 11 }}>{multiVal().error}</Text>
+              ) : (
+                <Text style={{ color: M.textMuted, fontSize: 11 }}>
+                  {`将保留 ${multiVal().keptSegments.length} 段，共 ${multiVal().totalKeptSec.toFixed(1)}s；${editorSpeed() !== 1 ? `按 ${editorSpeed()}x 输出约 ${durationAtSpeed(multiVal().totalKeptSec, editorSpeed()).toFixed(1)}s` : "按原速输出"}`}
+                </Text>
+              )}
+            </View>
+          ) : (
           <View style={{ flexDirection: "row", alignItems: "flex-start", justifyContent: "space-between", gap: 16 }}>
             <View style={{ flex: 1, gap: 4 }}>
               <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
@@ -1475,6 +1906,7 @@ export function MediaEditorPanel() {
               </View>
             </View>
           </View>
+          )}
         </View>
 
         {/* 5. 输出格式、按格式展开的参数与目标路径 */}
@@ -1751,7 +2183,7 @@ export function MediaEditorPanel() {
               ) : (
                 <View style={{ gap: 2 }}>
                   <Text style={{ color: studioError() ? M.dangerText : M.textSecondary, fontSize: 11.5 }}>
-                    {p()?.ok && rangeVal().ok
+                    {exportReady()
                       ? `估算产物：成片 ${est().durationSec.toFixed(1)}s · 约 ${est().frames} 帧 · 体积约 ${formatFileSize(est().minSizeKb * 1024)} – ${formatFileSize(est().maxSizeKb * 1024)}`
                       : studioStatus()}
                   </Text>
@@ -1783,7 +2215,7 @@ export function MediaEditorPanel() {
               ) : (
                 <Button
                   onPress={handleStartExport}
-                  disabled={!p()?.ok || !rangeVal().ok}
+                  disabled={!exportReady()}
                   hoverStyle={{ backgroundColor: M.accentHover }}
                   activeStyle={{ backgroundColor: M.accentActive }}
                   style={{
@@ -1793,7 +2225,7 @@ export function MediaEditorPanel() {
                     borderRadius: 8,
                     backgroundColor: M.accentSolid,
                     justifyContent: "center",
-                    opacity: p()?.ok && rangeVal().ok ? 1 : 0.45,
+                    opacity: exportReady() ? 1 : 0.45,
                   }}
                 >
                   <Text style={{ color: "#FFFFFF", fontSize: 12.5, fontWeight: "600" }}>

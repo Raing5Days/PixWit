@@ -27,6 +27,7 @@ pub struct OcrBox {
 pub struct OcrResult {
     pub ok: bool,
     pub text: String,
+    pub markdown: String,
     pub blocks: Vec<OcrBox>,
     pub elapsed_ms: f64,
     pub error: Option<String>,
@@ -360,6 +361,7 @@ pub fn ocr_bgra_bottom_up(width: i32, height: i32, bgra: &[u8]) -> OcrResult {
             ok: false,
             text: String::new(),
             blocks: Vec::new(),
+            markdown: String::new(),
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
             error: Some(err),
         };
@@ -372,6 +374,7 @@ pub fn ocr_bgra_bottom_up(width: i32, height: i32, bgra: &[u8]) -> OcrResult {
                 ok: false,
                 text: String::new(),
                 blocks: Vec::new(),
+            markdown: String::new(),
                 elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
                 error: Some(err),
             };
@@ -385,6 +388,7 @@ pub fn ocr_bgra_bottom_up(width: i32, height: i32, bgra: &[u8]) -> OcrResult {
                 ok: false,
                 text: String::new(),
                 blocks: Vec::new(),
+            markdown: String::new(),
                 elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
                 error: Some("OCR 引擎锁异常".to_owned()),
             };
@@ -395,6 +399,7 @@ pub fn ocr_bgra_bottom_up(width: i32, height: i32, bgra: &[u8]) -> OcrResult {
             ok: false,
             text: String::new(),
             blocks: Vec::new(),
+            markdown: String::new(),
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
             error: Some("OCR 引擎未初始化".to_owned()),
         };
@@ -408,6 +413,7 @@ pub fn ocr_bgra_bottom_up(width: i32, height: i32, bgra: &[u8]) -> OcrResult {
                 ok: false,
                 text: String::new(),
                 blocks: Vec::new(),
+            markdown: String::new(),
                 elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
                 error: Some(format!("构建 DET 张量失败: {e}")),
             };
@@ -422,6 +428,7 @@ pub fn ocr_bgra_bottom_up(width: i32, height: i32, bgra: &[u8]) -> OcrResult {
                     ok: false,
                     text: String::new(),
                     blocks: Vec::new(),
+            markdown: String::new(),
                     elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
                     error: Some(format!("DET 推理失败: {e}")),
                 };
@@ -434,6 +441,7 @@ pub fn ocr_bgra_bottom_up(width: i32, height: i32, bgra: &[u8]) -> OcrResult {
                     ok: false,
                     text: String::new(),
                     blocks: Vec::new(),
+            markdown: String::new(),
                     elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
                     error: Some(format!("提取 DET 输出失败: {e}")),
                 };
@@ -487,9 +495,11 @@ pub fn ocr_bgra_bottom_up(width: i32, height: i32, bgra: &[u8]) -> OcrResult {
         .collect::<Vec<_>>()
         .join("\n");
 
+    let markdown = super::ocr_markdown::markdown_from_blocks(&results);
     OcrResult {
         ok: true,
         text: joined,
+        markdown,
         blocks: results,
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
         error: None,
@@ -505,6 +515,7 @@ pub fn ocr_image_file(db_path: &Path, path: &Path) -> OcrResult {
                 ok: false,
                 text: String::new(),
                 blocks: Vec::new(),
+            markdown: String::new(),
                 elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
                 error: Some(err),
             };

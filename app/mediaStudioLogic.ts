@@ -201,3 +201,120 @@ export function buildDefaultOutputName(
   }
   return `${safeStem}_${startSec.toFixed(1)}-${endSec.toFixed(1)}`;
 }
+
+export interface CutRangeInput {
+  startText: string;
+  endText: string;
+}
+
+export interface TimeSegment {
+  startSec: number;
+  endSec: number;
+}
+
+export interface MultiCutValidation {
+  ok: boolean;
+  cuts: TimeSegment[];
+  keptSegments: TimeSegment[];
+  totalKeptSec: number;
+  error: string | null;
+}
+
+/**
+ * Validates multi-cut ranges (must be ordered, non-overlapping, within the
+ * video bounds) and derives the kept segments as the complement on [0, dur].
+ */
+export function validateMultiCutRanges(durationSec: number, cuts: readonly CutRangeInput[]): MultiCutValidation {
+  const fail = (error: string): MultiCutValidation => ({
+    ok: false,
+    cuts: [],
+    keptSegments: [],
+    totalKeptSec: 0,
+    error,
+  });
+  if (!Number.isFinite(durationSec) || durationSec <= 0.05) {
+    return fail("未加载有效视频或时长过短");
+  }
+  if (!cuts || cuts.length === 0) {
+    return fail("请至少添加一个删减区间");
+  }
+  const parsed: TimeSegment[] = [];
+  let prevEnd = -1;
+  for (let i = 0; i < cuts.length; i += 1) {
+    const s = parseStrictSeconds(cuts[i].startText);
+    const e = parseStrictSeconds(cuts[i].endText);
+    if (s === null || e === null) {
+      return fail(`第 ${i + 1} 段请输入有效起止秒数`);
+    }
+    if (s < 0) return fail(`第 ${i + 1} 段起点不能小于 0 秒`);
+    if (e > durationSec + 0.05) return fail(`第 ${i + 1} 段终点不能超过 ${durationSec.toFixed(2)}s`);
+    const clampedEnd = Math.min(durationSec, e);
+    if (clampedEnd <= s + 0.05) return fail(`第 ${i + 1} 段时长至少 0.05 秒`);
+    if (i > 0 && s < prevEnd - 1e-4) {
+      return fail(`第 ${i + 1} 段与上一段重叠或未按时间顺序排列`);
+    }
+    parsed.push({ startSec: s, endSec: clampedEnd });
+    prevEnd = clampedEnd;
+  }
+
+  const kept: TimeSegment[] = [];
+  let cursor = 0;
+  for (const cut of parsed) {
+    if (cut.startSec > cursor + 0.05) {
+      kept.push({ startSec: cursor, endSec: cut.startSec });
+    }
+    cursor = Math.max(cursor, cut.endSec);
+  }
+  if (durationSec > cursor + 0.05) {
+    kept.push({ startSec: cursor, endSec: durationSec });
+  }
+  const totalKeptSec = kept.reduce((sum, seg) => sum + (seg.endSec - seg.startSec), 0);
+  if (kept.length === 0 || totalKeptSec <= 0.05) {
+    return fail("删减后至少需保留一段大于 0.05 秒的画面");
+  }
+  return { ok: true, cuts: parsed, keptSegments: kept, totalKeptSec, error: null };
+}
+
+/** Snaps a seek target to a nearby keyframe when within the tolerance. */
+export function snapToKeyframe(
+  sec: number,
+  keyframesSec: readonly number[],
+  toleranceSec = 0.35,
+  durationSec = 0,
+): number {
+  const base = durationSec > 0 ? Math.max(0, Math.min(durationSec, sec)) : Math.max(0, sec);
+  if (!Number.isFinite(base) || !keyframesSec || keyframesSec.length === 0 || toleranceSec <= 0) {
+    return base;
+  }
+  let best = base;
+  let bestDist = Number.POSITIVE_INFINITY;
+  for (const k of keyframesSec) {
+    if (!Number.isFinite(k) || k < 0) continue;
+    if (durationSec > 0 && k > durationSec + 1e-3) continue;
+    const d = Math.abs(k - base);
+    if (d < bestDist) {
+      bestDist = d;
+      best = k;
+    }
+  }
+  return bestDist <= toleranceSec ? Number(best.toFixed(2)) : base;
+}
+
+export const EDITOR_SPEED_OPTIONS = [0.5, 1, 1.5, 2] as const;
+
+export function normalizeEditorSpeed(raw: number): number {
+  if (!Number.isFinite(raw)) return 1;
+  return Math.max(0.25, Math.min(4, raw));
+}
+
+export function durationAtSpeed(durationSec: number, speed: number): number {
+  const d = Math.max(0, durationSec);
+  const s = normalizeEditorSpeed(speed);
+  return d / s;
+}
+
+export function buildMultiCutOutputName(inputPath: string, cutCount: number): string {
+  const { stem } = splitFilePath(inputPath);
+  const safeStem = stem || "video";
+  return `${safeStem}_multi_${Math.max(1, cutCount)}cuts`;
+}

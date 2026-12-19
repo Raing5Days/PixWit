@@ -1,4 +1,4 @@
-import { Image, Scroll, signal, Text, View } from "nsh";
+import { Image, Scroll, signal, Text, View, type ViewRef } from "nsh";
 import type { JSX } from "nsh/jsx-runtime";
 import { Button } from "nsh/base";
 import { Application, isAvailable, Window } from "nsh/desktop";
@@ -6,14 +6,26 @@ import { PixWitCore } from "pixwit-native";
 
 import closeIcon from "./assets/icons/close.svg";
 import folderIcon from "./assets/icons/folder.svg";
+import {
+  activeCaptureShortcut,
+  captureShortcutKeycaps,
+  DEFAULT_CAPTURE_SHORTCUT,
+  normalizeCaptureShortcut,
+  shortcutFromKeyEvent,
+} from "./captureShortcut";
 import { openFolderPicker } from "./FolderPickerWindow";
+import { activeLocale, normalizeLocale, t, type AppLocale } from "./i18n";
 import { classifyMediaPath } from "./mediaKinds";
 import {
   activeThemeId,
+  activeThemeMode,
   applyAppTheme,
+  applyThemeMode,
   getTheme,
   normalizeThemeId,
+  normalizeThemeMode,
   THEME_LIST,
+  type ThemeMode,
 } from "./theme";
 
 interface SettingsPayload {
@@ -25,6 +37,9 @@ interface SettingsPayload {
   recordSystemAudio: boolean;
   recordMicAudio: boolean;
   themeId?: string;
+  captureShortcut?: string;
+  themeMode?: string;
+  locale?: string;
 }
 
 interface SaveSettingsResult {
@@ -36,6 +51,9 @@ interface SaveSettingsResult {
   recordSystemAudio: boolean;
   recordMicAudio: boolean;
   themeId?: string;
+  captureShortcut?: string;
+  themeMode?: string;
+  locale?: string;
   message: string;
 }
 
@@ -79,6 +97,10 @@ const recordFps = signal<number>(30);
 const showFloatingCapsule = signal<boolean>(true);
 const recordSystemAudio = signal<boolean>(true);
 const recordMicAudio = signal<boolean>(true);
+const captureShortcutInput = signal<string>(DEFAULT_CAPTURE_SHORTCUT);
+const shortcutRecording = signal<boolean>(false);
+const shortcutHint = signal<string>("");
+let settingsRootRef: ViewRef | null = null;
 const assocEntries = signal<ExtAssocEntry[]>([
   { ext: ".png", registered: false, activeProgId: "", isSystemDefault: false },
   { ext: ".jpg", registered: false, activeProgId: "", isSystemDefault: false },
@@ -131,6 +153,9 @@ export function loadPreferences() {
     recordSystemAudio: true,
     recordMicAudio: true,
     themeId: "violet",
+    captureShortcut: DEFAULT_CAPTURE_SHORTCUT,
+    themeMode: "dark",
+    locale: "zh-CN",
   });
   historyDirInput.set(payload.historyDir);
   effectiveHistoryDir.set(payload.effectiveHistoryDir);
@@ -139,7 +164,15 @@ export function loadPreferences() {
   showFloatingCapsule.set(payload.showFloatingCapsule);
   recordSystemAudio.set(payload.recordSystemAudio !== false);
   recordMicAudio.set(payload.recordMicAudio !== false);
+  const normalizedShortcut = normalizeCaptureShortcut(payload.captureShortcut);
+  captureShortcutInput.set(normalizedShortcut);
+  activeCaptureShortcut.set(normalizedShortcut);
+  activeLocale.set(normalizeLocale(payload.locale));
+  const mode = normalizeThemeMode(payload.themeMode);
+  applyThemeMode(mode, { syncNative: false });
   applyAppTheme(normalizeThemeId(payload.themeId), { syncNative: true });
+  shortcutRecording.set(false);
+  shortcutHint.set("");
 
   refreshAssocStatus();
 
@@ -176,6 +209,9 @@ function persistSettingsNow(hintText?: string) {
         recordSystemAudio: recordSystemAudio(),
         recordMicAudio: recordMicAudio(),
         themeId: activeThemeId(),
+        captureShortcut: captureShortcutInput(),
+        themeMode: activeThemeMode(),
+        locale: activeLocale(),
       }),
     ),
     {
@@ -187,6 +223,9 @@ function persistSettingsNow(hintText?: string) {
       recordSystemAudio: recordSystemAudio(),
       recordMicAudio: recordMicAudio(),
       themeId: activeThemeId(),
+      captureShortcut: captureShortcutInput(),
+      themeMode: activeThemeMode(),
+      locale: activeLocale(),
       message: "保存失败",
     },
   );
@@ -197,8 +236,23 @@ function persistSettingsNow(hintText?: string) {
     showFloatingCapsule.set(res.showFloatingCapsule);
     recordSystemAudio.set(res.recordSystemAudio !== false);
     recordMicAudio.set(res.recordMicAudio !== false);
+    if (res.captureShortcut) {
+      const applied = normalizeCaptureShortcut(res.captureShortcut);
+      captureShortcutInput.set(applied);
+      activeCaptureShortcut.set(applied);
+    }
+    if (res.locale) activeLocale.set(normalizeLocale(res.locale));
   }
   settingsStatus.set(hintText && res.ok ? hintText : res.message);
+}
+
+/** Persists a fallback capture shortcut chosen by the main process after a
+ * failed registration, keeping the stored preference in sync with runtime. */
+export function persistCaptureShortcutValue(raw: string) {
+  const normalized = normalizeCaptureShortcut(raw);
+  captureShortcutInput.set(normalized);
+  activeCaptureShortcut.set(normalized);
+  persistSettingsNow();
 }
 
 async function handleToggleLaunchAtLogin() {
@@ -274,6 +328,28 @@ export function SettingsWindow() {
         const S = getTheme();
         return (
           <View
+      ref={(node) => {
+        settingsRootRef = node;
+      }}
+      focusable
+      onKeyDown={(e) => {
+        if (!shortcutRecording()) return;
+        if (e.key === "Escape") {
+          shortcutRecording.set(false);
+          shortcutHint.set("");
+          return;
+        }
+        const captured = shortcutFromKeyEvent(e);
+        if (!captured) {
+          shortcutHint.set("请同时按下 Ctrl / Alt / Shift / Win 与一个按键；Esc 取消");
+          return;
+        }
+        const normalized = normalizeCaptureShortcut(captured);
+        captureShortcutInput.set(normalized);
+        shortcutRecording.set(false);
+        shortcutHint.set("");
+        persistSettingsNow(`已更新截图快捷键为 ${captureShortcutKeycaps(normalized).join("+")}`);
+      }}
       style={{
         flex: 1,
         backgroundColor: S.bgCanvas,
@@ -292,7 +368,7 @@ export function SettingsWindow() {
           paddingLeft: 20,
           paddingRight: 14,
           borderBottomWidth: 1,
-          borderBottomColor: "rgba(255, 255, 255, 0.06)",
+          borderBottomColor: S.borderDivider,
           flexDirection: "row",
           alignItems: "center",
           justifyContent: "space-between",
@@ -300,7 +376,7 @@ export function SettingsWindow() {
       >
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
           <Image src={S.brandIcon} style={{ width: 18, height: 18 }} />
-          <Text style={{ color: S.textPrimary, fontSize: 13.5, fontWeight: "600" }}>偏好设置</Text>
+          <Text style={{ color: S.textPrimary, fontSize: 13.5, fontWeight: "600" }}>{t("settings.title")}</Text>
           <Text style={{ color: S.textMuted, fontSize: 11 }}>PixWit</Text>
         </View>
         <Button
@@ -328,7 +404,7 @@ export function SettingsWindow() {
         {/* 分组零：外观与主题 */}
         <View style={{ gap: 7 }}>
           <Text style={{ color: S.textSection, fontSize: 11, fontWeight: "600", letterSpacing: 0.4, paddingLeft: 4 }}>
-            外观与主题
+             {t("settings.appearance")}
           </Text>
           <View
             style={{
@@ -345,10 +421,10 @@ export function SettingsWindow() {
               <Image src={S.brandIcon} style={{ width: 32, height: 32 }} />
               <View style={{ flex: 1, gap: 2 }}>
                 <Text style={{ color: S.textPrimary, fontSize: 13, fontWeight: "600" }}>
-                  {`当前主题：${S.name}`}
+                  {t("settings.theme.title").replace("%{name}", S.name)}
                 </Text>
                 <Text style={{ color: S.textSecondary, fontSize: 11.5, lineHeight: 16 }}>
-                  同步切换应用配色、托盘图标、任务栏图标与媒体关联图标
+                  {t("settings.theme.desc")}
                 </Text>
               </View>
             </View>
@@ -360,8 +436,7 @@ export function SettingsWindow() {
                   <Button
                     onPress={() => {
                       applyAppTheme(t.id);
-                      persistSettingsNow(`已切换为「${t.name}」主题并更新图标`);
-                    }}
+                      persistSettingsNow(`已切换为「${t.name}」主题并更新图标`);                    }}
                     accessibilityLabel={`主题 ${t.name}`}
                     hoverStyle={{ backgroundColor: active ? S.accentSegBg : S.bgSubtle }}
                     style={{
@@ -384,7 +459,7 @@ export function SettingsWindow() {
                         borderRadius: 999,
                         backgroundColor: t.swatch,
                         borderWidth: 1,
-                        borderColor: "rgba(255,255,255,0.45)",
+                        borderColor: S.borderCard,
                       }}
                     />
                     <Text
@@ -399,6 +474,92 @@ export function SettingsWindow() {
                   </Button>
                 );
               })}
+            </View>
+
+            <View style={{ height: 1, backgroundColor: S.borderDivider }} />
+
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
+              <Text style={{ color: S.textSecondary, fontSize: 11.5 }}>{t("settings.themeMode")}</Text>
+              <View
+                style={{
+                  flexDirection: "row",
+                  padding: 3,
+                  gap: 2,
+                  borderRadius: 8,
+                  backgroundColor: S.bgWell,
+                  borderWidth: 1,
+                  borderColor: S.borderHairline,
+                }}
+              >
+                {(["dark", "light", "system"] as ThemeMode[]).map((mode) => {
+                  const active = activeThemeMode() === mode;
+                  return (
+                    <Button
+                      onPress={() => {
+                        applyThemeMode(mode, { syncNative: false });
+                        persistSettingsNow(`外观模式已切换为「${t(`settings.mode.${mode}`)}」`);
+                      }}
+                      accessibilityLabel={t(`settings.mode.${mode}`)}
+                      hoverStyle={{ backgroundColor: active ? S.accentSegBg : S.ghostHover }}
+                      style={{
+                        height: 24,
+                        paddingLeft: 10,
+                        paddingRight: 10,
+                        borderRadius: 6,
+                        backgroundColor: active ? S.accentSegBg : "transparent",
+                        borderWidth: active ? 1 : 0,
+                        borderColor: active ? S.borderViolet : "transparent",
+                        justifyContent: "center",
+                      }}
+                    >
+                      <Text
+                        style={{
+                          color: active ? S.textPrimary : S.textSecondary,
+                          fontSize: 11,
+                          fontWeight: active ? "600" : "500",
+                        }}
+                      >
+                        {t(`settings.mode.${mode}`)}
+                      </Text>
+                    </Button>
+                  );
+                })}
+              </View>
+            </View>
+
+            <View style={{ height: 1, backgroundColor: S.borderDivider }} />
+
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
+              <Text style={{ color: S.textSecondary, fontSize: 11.5 }}>{t("settings.language")}</Text>
+              <View style={{ flexDirection: "row", gap: 6 }}>
+                {(["zh-CN", "en-US"] as AppLocale[]).map((loc) => {
+                  const active = activeLocale() === loc;
+                  return (
+                    <Button
+                      onPress={() => {
+                        activeLocale.set(loc);
+                        persistSettingsNow(loc === "en-US" ? "Language: English" : "界面语言：简体中文");
+                      }}
+                      accessibilityLabel={t(loc === "zh-CN" ? "settings.language.zh" : "settings.language.en")}
+                      hoverStyle={{ backgroundColor: active ? S.accentSegBg : S.ghostHover }}
+                      style={{
+                        height: 26,
+                        paddingLeft: 10,
+                        paddingRight: 10,
+                        borderRadius: 7,
+                        backgroundColor: active ? S.accentSegBg : S.bgRow,
+                        borderWidth: 1,
+                        borderColor: active ? S.borderViolet : S.borderHairline,
+                        justifyContent: "center",
+                      }}
+                    >
+                      <Text style={{ color: active ? S.textPrimary : S.textSecondary, fontSize: 11.5, fontWeight: active ? "600" : "500" }}>
+                        {t(loc === "zh-CN" ? "settings.language.zh" : "settings.language.en")}
+                      </Text>
+                    </Button>
+                  );
+                })}
+              </View>
             </View>
           </View>
         </View>
@@ -422,12 +583,12 @@ export function SettingsWindow() {
             }}
           >
             <SettingRow
-              title="显示桌面右侧悬浮胶囊"
-              desc="关闭后彻底隐藏悬浮胶囊，仅通过 Alt+W 与托盘使用"
+              title={t("settings.capsule")}
+              desc={t("settings.capsule.desc")}
               right={
                 <PillSwitch
                   checked={showFloatingCapsule}
-                  label="显示桌面右侧悬浮胶囊"
+                  label={t("settings.capsule")}
                   onToggle={() => {
                     const next = !showFloatingCapsule();
                     showFloatingCapsule.set(next);
@@ -444,45 +605,84 @@ export function SettingsWindow() {
             <View style={{ height: 1, backgroundColor: S.borderDivider }} />
 
             <SettingRow
-              title="全局截图快捷键"
-              desc="触发冻结遮罩、窗口探测与区域选区"
+              title={t("settings.captureShortcut")}
+              desc={
+                shortcutRecording()
+                  ? t("settings.captureShortcut.hint")
+                  : shortcutHint() || t("settings.captureShortcut.desc")
+              }
               right={
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-                  <View
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+                    {captureShortcutKeycaps(captureShortcutInput()).map((cap, idx, caps) => (
+                      <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+                        {idx > 0 ? <Text style={{ color: S.textMuted, fontSize: 11 }}>+</Text> : null}
+                        <View
+                          style={{
+                            height: 24,
+                            minWidth: 26,
+                            paddingLeft: 8,
+                            paddingRight: 8,
+                            borderRadius: 6,
+                            backgroundColor: S.bgSubtle,
+                            borderWidth: 1,
+                            borderBottomWidth: 2,
+                            borderColor: S.borderCard,
+                            alignItems: "center",
+                            justifyContent: "center",
+                          }}
+                        >
+                          <Text style={{ color: S.textPrimary, fontSize: 11, fontWeight: "600" }}>{cap}</Text>
+                        </View>
+                      </View>
+                    ))}
+                  </View>
+                  <Button
+                    onPress={() => {
+                      shortcutRecording.set(true);
+                      shortcutHint.set(t("settings.captureShortcut.hint"));
+                      setTimeout(() => settingsRootRef?.focus(), 0);
+                    }}
+                    accessibilityLabel={t("settings.captureShortcut.change")}
+                    hoverStyle={{ backgroundColor: S.accentHover }}
                     style={{
-                      height: 24,
-                      minWidth: 26,
-                      paddingLeft: 8,
-                      paddingRight: 8,
-                      borderRadius: 6,
-                      backgroundColor: S.bgSubtle,
+                      height: 26,
+                      paddingLeft: 9,
+                      paddingRight: 9,
+                      borderRadius: 7,
+                      backgroundColor: shortcutRecording() ? S.accentSegBg : S.accentSolid,
                       borderWidth: 1,
-                      borderBottomWidth: 2,
-                      borderColor: "rgba(255, 255, 255, 0.14)",
-                      alignItems: "center",
+                      borderColor: S.borderViolet,
                       justifyContent: "center",
                     }}
                   >
-                    <Text style={{ color: "#E4E4E7", fontSize: 11, fontWeight: "600" }}>Alt</Text>
-                  </View>
-                  <Text style={{ color: S.textMuted, fontSize: 11 }}>+</Text>
-                  <View
-                    style={{
-                      height: 24,
-                      minWidth: 26,
-                      paddingLeft: 8,
-                      paddingRight: 8,
-                      borderRadius: 6,
-                      backgroundColor: S.bgSubtle,
-                      borderWidth: 1,
-                      borderBottomWidth: 2,
-                      borderColor: "rgba(255, 255, 255, 0.14)",
-                      alignItems: "center",
-                      justifyContent: "center",
-                    }}
-                  >
-                    <Text style={{ color: "#E4E4E7", fontSize: 11, fontWeight: "600" }}>W</Text>
-                  </View>
+                    <Text style={{ color: shortcutRecording() ? S.violetTint : "#FFFFFF", fontSize: 11, fontWeight: "600" }}>
+                      {shortcutRecording() ? t("settings.captureShortcut.recording") : t("settings.captureShortcut.change")}
+                    </Text>
+                  </Button>
+                  {captureShortcutInput() !== DEFAULT_CAPTURE_SHORTCUT ? (
+                    <Button
+                      onPress={() => {
+                        shortcutRecording.set(false);
+                        captureShortcutInput.set(DEFAULT_CAPTURE_SHORTCUT);
+                        activeCaptureShortcut.set(DEFAULT_CAPTURE_SHORTCUT);
+                        shortcutHint.set("");
+                        persistSettingsNow("已恢复默认截图快捷键 Alt+W");
+                      }}
+                      accessibilityLabel={t("settings.captureShortcut.reset")}
+                      hoverStyle={{ backgroundColor: S.ghostHover }}
+                      style={{
+                        height: 26,
+                        paddingLeft: 8,
+                        paddingRight: 8,
+                        borderRadius: 7,
+                        backgroundColor: "transparent",
+                        justifyContent: "center",
+                      }}
+                    >
+                      <Text style={{ color: S.textSecondary, fontSize: 11 }}>{t("settings.captureShortcut.reset")}</Text>
+                    </Button>
+                  ) : null}
                 </View>
               }
             />
@@ -490,12 +690,12 @@ export function SettingsWindow() {
             <View style={{ height: 1, backgroundColor: S.borderDivider }} />
 
             <SettingRow
-              title="开机自动启动"
-              desc="登录 Windows 后静默常驻系统托盘"
+              title={t("settings.launchAtLogin")}
+              desc={t("settings.launchAtLogin.desc")}
               right={
                 <PillSwitch
                   checked={launchAtLogin}
-                  label="开机自动启动"
+                  label={t("settings.launchAtLogin")}
                   onToggle={() => void handleToggleLaunchAtLogin()}
                 />
               }
