@@ -1,4 +1,33 @@
 export const VIDEO_PLAYBACK_RATES = [1, 1.5, 2] as const;
+export const VIDEO_SEEK_SETTLE_MS = 600;
+export const VIDEO_SEEK_MATCH_TOLERANCE_SEC = 0.5;
+
+export interface VideoSeekGate {
+  targetSec: number;
+  untilMs: number;
+}
+
+export interface VideoProgressGateInput {
+  dragging: boolean;
+  pendingSeek: number | null;
+  gate: VideoSeekGate | null;
+  currentSec: number;
+  nowMs: number;
+}
+
+export function createVideoSeekGate(targetSec: number, nowMs: number): VideoSeekGate {
+  return {
+    targetSec: Number.isFinite(targetSec) ? targetSec : 0,
+    untilMs: nowMs + VIDEO_SEEK_SETTLE_MS,
+  };
+}
+
+export function shouldApplyVideoProgress(input: VideoProgressGateInput): boolean {
+  if (input.dragging || input.pendingSeek !== null) return false;
+  if (!Number.isFinite(input.currentSec)) return false;
+  if (!input.gate || input.nowMs >= input.gate.untilMs) return true;
+  return Math.abs(input.currentSec - input.gate.targetSec) <= VIDEO_SEEK_MATCH_TOLERANCE_SEC;
+}
 
 export function clampPlaybackTime(sec: number, durationSec: number): number {
   if (!Number.isFinite(sec)) return 0;
