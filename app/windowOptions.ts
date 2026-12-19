@@ -283,7 +283,8 @@ export function createSettingsWindowOptions(): WindowOptions {
     closable: true,
     focusable: true,
     activate: true,
-    closeOnEscape: true,
+    // SettingsWindow consumes Esc in layers (recording cancels first; normal state closes).
+    closeOnEscape: false,
     defaultSize: { width: 560, height: 640 },
     minSize: { width: 520, height: 540 },
     defaultPosition: "center",

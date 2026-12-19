@@ -36,9 +36,15 @@ import {
   REGION_OVERLAY_WINDOW_OPTIONS,
 } from "./windowOptions";
 import { formatRecordingMeta, physicalRectToLogicalRect } from "./recordingLogic";
+import { resolveSettingsEscapeAction } from "./settingsWindowLogic";
 import {
   computeGridColumns,
+  createGalleryGridContentStyle,
+  createGalleryGridRowStyle,
+  GALLERY_GRID_GAP,
+  GALLERY_GRID_PADDING,
   groupItemsIntoRows,
+  isThumbRequestablePath,
   mergeFolderMediaItems,
   type GalleryItem,
 } from "./ViewerWindow";
@@ -171,7 +177,7 @@ test("region overlay, sticky note, and edit window options allow input, focus, a
   expect(settings.shadow).toBe(false);
   expect(settings.defaultSize?.height).toBeGreaterThanOrEqual(500);
   expect(settings.resizable).toBe(true);
-  expect(settings.closeOnEscape).toBe(true);
+  expect(settings.closeOnEscape).toBe(false);
 
   const folderPicker = createFolderPickerWindowOptions();
   expect(folderPicker.id).toBe("folder-picker");
@@ -225,6 +231,12 @@ test("nsh.json grants overlay, screenSaver, singleInstance, and desktop capabili
 
 test("built-in capture shortcut remains the single default alt+w", () => {
   expect([...CAPTURE_SHORTCUTS]).toEqual(["alt+w"]);
+});
+
+test("settings escape layers shortcut cancellation ahead of closing the window", () => {
+  expect(createSettingsWindowOptions().closeOnEscape).toBe(false);
+  expect(resolveSettingsEscapeAction(true)).toBe("cancel-recording");
+  expect(resolveSettingsEscapeAction(false)).toBe("close-window");
 });
 
 test("hitTestSelection and applySelectionDrag handle 8 resize handles and clamped moves", () => {
@@ -330,6 +342,23 @@ test("computeGridColumns adapts responsively across viewport widths", () => {
   expect(computeGridColumns(760)).toBe(3);
   expect(computeGridColumns(1080)).toBe(4);
   expect(computeGridColumns(1500)).toBe(6);
+});
+
+test("gallery grid uses List content spacing and requests both image and video thumbnails", () => {
+  const content = createGalleryGridContentStyle();
+  expect(content.padding).toBe(GALLERY_GRID_PADDING);
+  expect(content.gap).toBe(GALLERY_GRID_GAP);
+  expect(content.padding).toBeGreaterThanOrEqual(12);
+  expect(content.gap).toBeGreaterThanOrEqual(12);
+
+  const row = createGalleryGridRowStyle();
+  expect(row.flexDirection).toBe("row");
+  expect(row.gap).toBe(content.gap);
+  expect("marginBottom" in row).toBe(false);
+
+  expect(isThumbRequestablePath("C:\\videos\\clip.mp4")).toBe(true);
+  expect(isThumbRequestablePath("C:\\shots\\screen.png")).toBe(true);
+  expect(isThumbRequestablePath("C:\\notes\\readme.txt")).toBe(false);
 });
 
 test("computeArrowWings returns null for tiny drags and symmetric wings for directional arrows", () => {

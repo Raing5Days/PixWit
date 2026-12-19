@@ -2079,16 +2079,11 @@ pub fn probe_video(path: &Path) -> VideoProbeResult {
 
 static NEXT_FRAME_SEQ: AtomicU64 = AtomicU64::new(1);
 
-pub fn extract_video_frame(input: &Path, time_sec: f64, max_width: u32) -> FramePreviewResult {
+pub fn extract_video_frame_bytes(input: &Path, time_sec: f64, max_width: u32) -> Result<Vec<u8>, String> {
     let safe_t = time_sec.max(0.0);
     let safe_w = max_width.clamp(120, 1280);
     let Some(ffmpeg) = discover_tool("ffmpeg.exe") else {
-        return FramePreviewResult {
-            ok: false,
-            time_sec: safe_t,
-            data_url: String::new(),
-            error: Some("未找到 ffmpeg.exe".to_owned()),
-        };
+        return Err("未找到 ffmpeg.exe".to_owned());
     };
 
     let seq = NEXT_FRAME_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -2120,44 +2115,41 @@ pub fn extract_video_frame(input: &Path, time_sec: f64, max_width: u32) -> Frame
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
 
-    let out = cmd.output();
-    let res = match out {
+    let result = match cmd.output() {
         Ok(o) if o.status.success() && tmp_jpg.is_file() => match fs::read(&tmp_jpg) {
-            Ok(bytes) if !bytes.is_empty() => FramePreviewResult {
-                ok: true,
-                time_sec: safe_t,
-                data_url: format!("data:image/jpeg;base64,{}", crate::base64_encode(&bytes)),
-                error: None,
-            },
-            _ => FramePreviewResult {
-                ok: false,
-                time_sec: safe_t,
-                data_url: String::new(),
-                error: Some("无法读取预览帧文件".to_owned()),
-            },
+            Ok(bytes) if !bytes.is_empty() => Ok(bytes),
+            _ => Err("无法读取预览帧文件".to_owned()),
         },
         Ok(o) => {
             let err_msg = String::from_utf8_lossy(&o.stderr).trim().to_owned();
-            FramePreviewResult {
-                ok: false,
-                time_sec: safe_t,
-                data_url: String::new(),
-                error: Some(if err_msg.is_empty() {
-                    "无法解码该时间点画面".to_owned()
-                } else {
-                    err_msg
-                }),
-            }
+            Err(if err_msg.is_empty() {
+                "无法解码该时间点画面".to_owned()
+            } else {
+                err_msg
+            })
         }
-        Err(e) => FramePreviewResult {
+        Err(e) => Err(format!("抽帧失败: {e}")),
+    };
+    let _ = fs::remove_file(&tmp_jpg);
+    result
+}
+
+pub fn extract_video_frame(input: &Path, time_sec: f64, max_width: u32) -> FramePreviewResult {
+    let safe_t = time_sec.max(0.0);
+    match extract_video_frame_bytes(input, safe_t, max_width) {
+        Ok(bytes) => FramePreviewResult {
+            ok: true,
+            time_sec: safe_t,
+            data_url: format!("data:image/jpeg;base64,{}", crate::base64_encode(&bytes)),
+            error: None,
+        },
+        Err(err) => FramePreviewResult {
             ok: false,
             time_sec: safe_t,
             data_url: String::new(),
-            error: Some(format!("抽帧失败: {e}")),
+            error: Some(err),
         },
-    };
-    let _ = fs::remove_file(&tmp_jpg);
-    res
+    }
 }
 
 pub fn extract_video_filmstrip(input: &Path, duration_sec: f64, count: u32) -> FilmstripResult {

@@ -71,6 +71,7 @@ import {
 import { formatRecordingMeta, physicalRectToLogicalRect } from "./recordingLogic";
 import { cleanupEditorSession } from "./MediaEditor";
 import {
+  focusSettingsRoot,
   getConfiguredRecordAudio,
   getConfiguredRecordFps,
   isFloatingCapsuleEnabled,
@@ -1496,7 +1497,10 @@ function openSettingsWindow() {
   if (!isAvailable) return;
   loadPreferences();
   const win = openWindowSafely(SettingsWindow, createSettingsWindowOptions(), "设置窗口打开失败");
-  win?.focus();
+  if (win) {
+    win.focus();
+    focusSettingsRoot();
+  }
 }
 
 function syncTrayMenu() {

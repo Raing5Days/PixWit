@@ -57,6 +57,7 @@ pub struct ThumbResult {
 #[serde(rename_all = "camelCase")]
 pub struct ThumbBatchResult {
     pub ready: HashMap<String, String>,
+    pub failed: Vec<String>,
     pub queued: usize,
     pub pending: usize,
 }
@@ -925,12 +926,80 @@ pub fn prefetch_viewer_images(paths: Vec<String>) {
     });
 }
 
+fn thumbnail_cache_key(path_str: &str, mtime: i64, dim: u32) -> String {
+    format!("{}_{}_{}", fnv1a_hex(path_str), mtime, dim)
+}
+
+fn encode_thumbnail_jpeg(dyn_img: image::DynamicImage, dim: u32) -> Result<Vec<u8>, String> {
+    let thumb = if dyn_img.width() > dim || dyn_img.height() > dim {
+        dyn_img.resize(dim, dim, FilterType::Triangle)
+    } else {
+        dyn_img
+    };
+
+    let rgb = thumb.into_rgb8();
+    let (tw, th) = rgb.dimensions();
+    let mut jpg_bytes = Vec::new();
+    let encoder = JpegEncoder::new_with_quality(&mut jpg_bytes, 80);
+    encoder
+        .write_image(&rgb, tw, th, ColorType::Rgb8.into())
+        .map_err(|e| format!("编码缩略图失败: {e}"))?;
+    Ok(jpg_bytes)
+}
+
+fn extract_video_cover_jpeg(path: &Path, max_dim: u32) -> Result<Vec<u8>, String> {
+    if crate::media::discover_tool("ffmpeg.exe").is_none() {
+        return Err("未找到 ffmpeg.exe".to_owned());
+    }
+    let mut last_err = String::new();
+    for time_sec in [1.0_f64, 0.0_f64] {
+        match crate::media::extract_video_frame_bytes(path, time_sec, max_dim) {
+            Ok(bytes) if !bytes.is_empty() => {
+                match image::load_from_memory_with_format(&bytes, ImageFormat::Jpeg) {
+                    Ok(img) => {
+                        if img.width() <= max_dim && img.height() <= max_dim {
+                            return Ok(bytes);
+                        }
+                        return encode_thumbnail_jpeg(img, max_dim)
+                            .map_err(|e| format!("编码视频封面失败: {e}"));
+                    }
+                    Err(e) => {
+                        last_err = format!("解码视频封面失败: {e}");
+                    }
+                }
+            }
+            Ok(_) => {
+                last_err = "视频封面帧为空".to_owned();
+            }
+            Err(e) => {
+                last_err = e;
+            }
+        }
+    }
+    if last_err.is_empty() {
+        Err("无法生成视频封面".to_owned())
+    } else {
+        Err(last_err)
+    }
+}
+
+fn thumbnail_jpeg_bytes(path: &Path, dim: u32) -> Result<Vec<u8>, String> {
+    if crate::media_kinds::is_image_path(path) {
+        let dyn_img = image::open(path).map_err(|e| format!("解码缩略图失败: {e}"))?;
+        encode_thumbnail_jpeg(dyn_img, dim)
+    } else if crate::media_kinds::is_video_path(path) {
+        extract_video_cover_jpeg(path, dim)
+    } else {
+        Err("不支持的缩略图格式".to_owned())
+    }
+}
+
 pub fn get_thumbnail_data_url(path: &Path, cache_dir: &Path, max_dim: u32) -> ThumbResult {
     let t0 = Instant::now();
     let path_str = path.to_string_lossy().into_owned();
     let dim = max_dim.clamp(64, 512);
     let (mtime, _) = file_mtime_and_size(path);
-    let cache_key = format!("{}_{}_{}", fnv1a_hex(&path_str), mtime, dim);
+    let cache_key = thumbnail_cache_key(&path_str, mtime, dim);
 
     if let Ok(mut guard) = caches().lock()
         && let Some(hit) = guard.get_thumb(&cache_key)
@@ -961,40 +1030,19 @@ pub fn get_thumbnail_data_url(path: &Path, cache_dir: &Path, max_dim: u32) -> Th
         };
     }
 
-    let dyn_img = match image::open(path) {
-        Ok(img) => img,
-        Err(e) => {
+    let jpg_bytes = match thumbnail_jpeg_bytes(path, dim) {
+        Ok(bytes) => bytes,
+        Err(err) => {
             return ThumbResult {
                 ok: false,
                 path: path_str,
                 data_url: String::new(),
                 cached: false,
                 elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
-                error: Some(format!("解码缩略图失败: {e}")),
+                error: Some(err),
             };
         }
     };
-
-    let thumb = if dyn_img.width() > dim || dyn_img.height() > dim {
-        dyn_img.resize(dim, dim, FilterType::Triangle)
-    } else {
-        dyn_img
-    };
-
-    let rgb = thumb.into_rgb8();
-    let (tw, th) = rgb.dimensions();
-    let mut jpg_bytes = Vec::new();
-    let encoder = JpegEncoder::new_with_quality(&mut jpg_bytes, 80);
-    if let Err(e) = encoder.write_image(&rgb, tw, th, ColorType::Rgb8.into()) {
-        return ThumbResult {
-            ok: false,
-            path: path_str,
-            data_url: String::new(),
-            cached: false,
-            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
-            error: Some(format!("编码缩略图失败: {e}")),
-        };
-    }
 
     if fs::create_dir_all(cache_dir).is_ok() {
         let _ = fs::write(&disk_thumb, &jpg_bytes);
@@ -1024,6 +1072,7 @@ struct ThumbJob {
 struct AsyncThumbState {
     inflight: HashSet<String>,
     ready: Vec<(String, String)>,
+    failed: Vec<String>,
 }
 
 static THUMB_STATE: OnceLock<Mutex<AsyncThumbState>> = OnceLock::new();
@@ -1034,6 +1083,7 @@ fn async_thumb_state() -> &'static Mutex<AsyncThumbState> {
         Mutex::new(AsyncThumbState {
             inflight: HashSet::new(),
             ready: Vec::new(),
+            failed: Vec::new(),
         })
     })
 }
@@ -1049,6 +1099,8 @@ fn thumb_sender() -> &'static mpsc::Sender<ThumbJob> {
                     state.inflight.remove(&path_str);
                     if res.ok && !res.data_url.is_empty() {
                         state.ready.push((path_str, res.data_url));
+                    } else if !state.failed.contains(&path_str) {
+                        state.failed.push(path_str);
                     }
                 }
             }
@@ -1070,7 +1122,7 @@ pub fn request_thumbnails(paths: Vec<String>, cache_dir: PathBuf, max_dim: u32) 
         }
         let path = Path::new(trimmed);
         let (mtime, _) = file_mtime_and_size(path);
-        let cache_key = format!("{}_{}_{}", fnv1a_hex(trimmed), mtime, dim);
+        let cache_key = thumbnail_cache_key(trimmed, mtime, dim);
         if let Ok(mut guard) = caches().lock()
             && let Some(hit) = guard.get_thumb(&cache_key)
         {
@@ -1103,32 +1155,40 @@ pub fn request_thumbnails(paths: Vec<String>, cache_dir: PathBuf, max_dim: u32) 
 
     let pending = async_thumb_state()
         .lock()
-        .map(|s| s.inflight.len() + s.ready.len())
+        .map(|s| s.inflight.len() + s.ready.len() + s.failed.len())
         .unwrap_or(0);
 
     ThumbBatchResult {
         ready,
+        failed: Vec::new(),
         queued,
         pending,
     }
 }
 
-/// Drains completed background thumbnails without blocking the UI thread.
+/// Drains completed background thumbnails (and failures) without blocking the UI thread.
 pub fn poll_ready_thumbnails(max_items: usize) -> ThumbBatchResult {
     let cap = max_items.clamp(1, 64);
     let mut ready = HashMap::new();
+    let mut failed = Vec::new();
     let pending = if let Ok(mut state) = async_thumb_state().lock() {
         let drain_count = cap.min(state.ready.len());
         for (p, url) in state.ready.drain(0..drain_count) {
             ready.insert(p, url);
         }
-        state.inflight.len() + state.ready.len()
+        let remaining = cap.saturating_sub(drain_count);
+        if remaining > 0 {
+            let fail_count = remaining.min(state.failed.len());
+            failed.extend(state.failed.drain(0..fail_count));
+        }
+        state.inflight.len() + state.ready.len() + state.failed.len()
     } else {
         0
     };
 
     ThumbBatchResult {
         ready,
+        failed,
         queued: 0,
         pending,
     }
@@ -1293,6 +1353,7 @@ pub fn analyze_image_locally(path: &Path) -> LocalImageInsight {
 mod tests {
     use super::*;
     use image::{ImageBuffer, Rgba};
+    use std::io::Write;
 
     fn write_test_png(path: &Path, w: u32, h: u32) {
         let img: ImageBuffer<Rgba<u8>, Vec<u8>> =
@@ -1379,6 +1440,62 @@ mod tests {
     }
 
     #[test]
+    fn test_thumbnail_cache_key_tracks_path_mtime_and_dim() {
+        let base = thumbnail_cache_key("C:\\pics\\a.png", 100, 240);
+        assert_eq!(base, thumbnail_cache_key("C:\\pics\\a.png", 100, 240));
+        assert_ne!(base, thumbnail_cache_key("C:\\pics\\b.png", 100, 240));
+        assert_ne!(base, thumbnail_cache_key("C:\\pics\\a.png", 101, 240));
+        assert_ne!(base, thumbnail_cache_key("C:\\pics\\a.png", 100, 320));
+    }
+
+    #[test]
+    fn test_video_thumbnail_cover_generation_and_cache() {
+        let Some(ffmpeg) = crate::media::discover_tool("ffmpeg.exe") else {
+            return;
+        };
+        let base = std::env::temp_dir().join("pixwit_gallery_video_thumb_test");
+        let _ = fs::remove_dir_all(&base);
+        let cache_dir = base.join("thumb_cache");
+        fs::create_dir_all(&base).unwrap();
+        let mp4_path = base.join("cover_clip.mp4");
+        let (w, h) = (160i32, 90i32);
+
+        let mut child = crate::media::spawn_ffmpeg_raw_mp4(&ffmpeg, w, h, 20, &mp4_path)
+            .expect("spawn ffmpeg for video cover test");
+        {
+            let mut stdin = child.stdin.take().expect("ffmpeg stdin piped");
+            for frame_i in 0..40u32 {
+                let mut frame = vec![0u8; (w * h * 4) as usize];
+                let shade = (frame_i * 6).min(255) as u8;
+                for px in frame.chunks_exact_mut(4) {
+                    px[0] = shade;
+                    px[1] = shade.wrapping_add(60);
+                    px[2] = 180;
+                    px[3] = 255;
+                }
+                stdin.write_all(&frame).expect("write bgra frame");
+            }
+        }
+        let status = child.wait().expect("wait ffmpeg");
+        assert!(status.success(), "ffmpeg should produce cover test video");
+
+        let t1 = get_thumbnail_data_url(&mp4_path, &cache_dir, 240);
+        assert!(t1.ok, "video cover failed: {:?}", t1.error);
+        assert!(!t1.cached);
+        assert!(t1.data_url.starts_with("data:image/jpeg;base64,"));
+
+        let cached_files: Vec<_> = fs::read_dir(&cache_dir).unwrap().flatten().collect();
+        assert_eq!(cached_files.len(), 1);
+
+        let t2 = get_thumbnail_data_url(&mp4_path, &cache_dir, 240);
+        assert!(t2.ok, "cached video cover failed: {:?}", t2.error);
+        assert!(t2.cached);
+        assert_eq!(t2.data_url, t1.data_url);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn test_async_thumbnail_worker_pipeline() {
         let base = std::env::temp_dir().join("pixwit_gallery_async_thumb_test");
         let _ = fs::remove_dir_all(&base);
@@ -1405,9 +1522,25 @@ mod tests {
         let url = received.expect("background worker should finish thumbnail");
         assert!(url.starts_with("data:image/jpeg;base64,"));
 
-        let req_hit = request_thumbnails(vec![path_str.clone()], cache_dir, 200);
+        let req_hit = request_thumbnails(vec![path_str.clone()], cache_dir.clone(), 200);
         assert_eq!(req_hit.queued, 0);
         assert_eq!(req_hit.ready.get(&path_str), Some(&url));
+
+        let broken_path = base.join("broken_clip.mp4");
+        fs::write(&broken_path, b"not a real video").unwrap();
+        let broken_str = broken_path.to_string_lossy().into_owned();
+        let req_broken = request_thumbnails(vec![broken_str.clone()], cache_dir, 200);
+        assert_eq!(req_broken.queued, 1);
+        let mut saw_failure = false;
+        for _ in 0..150 {
+            let polled = poll_ready_thumbnails(16);
+            if polled.failed.iter().any(|p| p == &broken_str) {
+                saw_failure = true;
+                break;
+            }
+            thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(saw_failure, "broken video should report a thumbnail failure");
 
         let _ = fs::remove_dir_all(&base);
     }
