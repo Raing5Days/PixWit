@@ -13,7 +13,8 @@
 
 ## P1 — 下一阶段功能与体验优化（不含扫码）
 
-- [ ] **视频查看器进度条拖动无效（v2.1.7 实机反馈）**：在统一视频查看器播放录屏文件（如 `rec_20261219_181648.mp4`，时长 `01:48`）时，拖动底部进度条不会改变播放位置/当前时间（界面显示 `00:51 / 01:48`）。待定位 `<Video>` seek 控件/事件绑定与状态回写链路并修复，补充拖动 seek、播放中拖动、暂停态拖动与切项后的回归测试。（Issue [#1](https://github.com/Raing5Days/PixWit/issues/1)）
+- [x] **视频查看器进度条拖动无效（v2.1.7 实机反馈）**：在统一视频查看器播放录屏文件（如 `rec_20261219_181648.mp4`，时长 `01:48`）时，拖动底部进度条不会改变播放位置/当前时间（界面显示 `00:51 / 01:48`）。（Issue [#1](https://github.com/Raing5Days/PixWit/issues/1)）
+  - 已实现（已实机验收，PR [#9](https://github.com/Raing5Days/PixWit/pull/9) / merge `3805b2d`）：根因是 NSH 触摸 `locationX` 相对命中的最内层视图计算，拖到 10px 滑块时坐标退化为相对滑块而非 150px 轨道；进度条外层补 `pointerEvents: "box-only"` 后统一按轨道坐标映射。seek 回写改为目标匹配门控（引擎回报接近目标前忽略旧进度，600ms 兜底），并在停止、切项、离开查看器和重试时清理 pending 与门控。`nsh check` 通过；`nsh test` 85/85 通过（新增 seek 门控回归测试）；用户实机确认拖动与切项状态正常。
 - [ ] **统一查看器（图片/视频）与编辑链路体验问题（抽象待细化）**：用户反馈视频查看（包括图片查看）与编辑功能仍存在问题，具体复现场景与期望行为待用户后续补充；暂作为一个统一的质量跟踪项保留，细化后再拆分具体缺陷与验收条件，不提前臆测范围。（Issue [#2](https://github.com/Raing5Days/PixWit/issues/2)）
 - [x] **GitHub Issues 入口与公开协作配置（已完成）**：仓库 `Raing5Days/PixWit` 为公开仓库（`visibility=PUBLIC`、`private=false`），默认分支 `perf/optimization`；fork 的 Issues 开关曾为关闭状态（`has_issues=false`），已于 2026-12-19 由管理员开启（`has_issues=true`，Discussions 暂未开启）；开启后看板中 8 个未关闭条目已同步创建 GitHub Issues #1–#8，后续以 Issues 跟踪并保留本看板。上游 `yun-cun-li/PixWit` 的 Issues 为开启状态。
   - 处理记录：执行 `PATCH repos/Raing5Days/PixWit -F has_issues=true` 成功，Issues 入口已可用；后续无需再执行启用步骤。
