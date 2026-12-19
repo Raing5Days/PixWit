@@ -1,49 +1,43 @@
 ---
-title: 使用手册 - PixWit 官方文档
-description: PixWit 完整使用手册，包括快速入门、核心功能、快捷键设置等。帮助您快速上手 PixWit 截图、录屏、视频编辑等功能。
-head:
-  - - meta
-    - name: keywords
-      content: PixWit教程,使用手册,快速入门,功能介绍,操作指南
+title: 使用手册
+description: PixWit v2.1.7-nsh.1 使用手册导航与快速上手
 ---
 
-# PixWit 使用手册
+# 使用手册
 
-欢迎使用 PixWit！
+本手册适用于 **PixWit `v2.1.7-nsh.1`**（Windows 10 1809+ x64 / Windows 11 x64）。PixWit 使用 NSH 界面与 Rust 原生引擎，提供 `Alt+W` 截图、滚动长截图、贴图、WGC/WASAPI 录屏、高性能历史画廊、统一图片/视频查看器与本地离线 OCR。
 
-**适用版本**：PixWit 1.1.x 及以上
+## 30 秒上手
 
+1. 从 [下载页](/download) 获取 Windows x64 便携 ZIP，解压后运行 `PixWit.exe`。
+2. 程序驻留系统托盘；按 **`Alt+W`** 或在托盘右键选择「区域截图 (Alt+W)」。
+3. 拖动选区并使用工具栏完成标注、OCR、录屏或贴图；`Enter` / `Ctrl+C` 复制完成，`Esc` / 右键逐级退出。
+4. 托盘菜单还提供全屏截图、剪贴板贴图、当前显示器/虚拟桌面录屏、历史画廊/媒体查看器与偏好设置。
+5. 首次使用建议打开「偏好设置」，选择主题、检查「运行环境与离线依赖」，并按需应用文件关联。
 
-## 🚀 快速入门
+## 功能导航
 
-### 首次使用
+| 功能 | 入口 | 详细说明 |
+| --- | --- | --- |
+| 截图、标注、拾色、滚动长截图、贴图 | `Alt+W` / 托盘 | [截图与贴图](/guide/screenshot) |
+| 历史画廊、搜索、收藏与统一查看器 | 托盘「历史画廊 / 媒体查看器」 | [历史画廊与查看器](/guide/screenshot-hist) |
+| WGC 硬件捕获 + WASAPI 混音录屏 | 托盘 / 截图选区工具栏 | [录屏](/guide/recording) |
+| 图片查看、导出、尺寸压缩与快速裁剪 | 画廊 / 拖放打开 | [图片查看与快编](/guide/image) |
+| 视频原生播放与按需内嵌剪辑 | 画廊 / 拖放视频文件 | [视频查看与剪辑](/guide/video) |
+| 本地离线 OCR | 截图工具栏 / 图片查看器 | [离线 OCR](/guide/ocr) |
 
-1. **启动程序**：运行 `PixWit.exe`，程序会最小化到系统托盘
-2. **查看托盘图标**：在任务栏右下角找到 PixWit 图标
-3. **右键菜单**：右键点击托盘图标，查看所有功能
-4. **开始使用**：按 **F1** 开始第一次截图！
+## 核心约定
 
-### 核心快捷键
+- **唯一全局捕获快捷键**：`Alt+W`，固定不可自定义；录屏实时标注仅在标注模式临时注册 `Esc`/右键退出。
+- **图片/视频统一查看**：打开媒体默认查看或原生播放，不自动启动编辑器；点击「编辑」或按 `E` 才进入剪辑。
+- **文件关联**：图片 7 项 + 视频 6 项共 13 种后缀，写入 HKCU，无需管理员权限。
+- **本地离线优先**：OCR 不联网；不包含二维码/条码扫描和云端 AI 服务。
+- **当前未实现（P2）**：透视矫正、打印、多段删减、音频波形/关键帧吸附、倍速调速、GIF 逐帧编辑、表格/公式识别、翻译、AI 图像解读、多语言 i18n 与明暗主题切换。
 
-| 快捷键 | 功能 |
-|--------|------|
-| **F1** | 区域截图 |
-| **F3** | 启动区域录制 |
-| **F6** | 暂停/继续录制 |
-| **F7** | 停止录制 |
+## 进一步阅读
 
-*所有快捷键可在托盘菜单"快捷键设置"中自定义*
-
-
-## 📞 获取帮助
-
-- **QQ 交流群**：133125470
-- **项目主页**：[GitHub](https://github.com/yun-cun-li/PixWit) / [Gitee](https://gitee.com/bjs1999/PixWit)
-- **问题反馈**：[GitHub Issues](https://github.com/yun-cun-li/PixWit/issues) / [Gitee Issues](https://gitee.com/bjs1999/PixWit/issues)
-
----
-
-**感谢使用 PixWit！** 🎉
-
-*如有任何问题或建议，欢迎随时反馈！*
-
+- [安装与运行](/guide/installation)
+- [快捷键总表](/guide/shortcuts)
+- [使用技巧](/guide/tips)
+- [常见问题](/guide/faq)
+- 仓库完整手册与项目看板：[USER_GUIDE.md](https://github.com/Raing5Days/PixWit/blob/perf/optimization/docs/USER_GUIDE.md)、[KANBAN.md](https://github.com/Raing5Days/PixWit/blob/perf/optimization/KANBAN.md)

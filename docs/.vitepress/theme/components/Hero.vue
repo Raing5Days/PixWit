@@ -1,31 +1,26 @@
+<script setup lang="ts">
+import { withBase } from 'vitepress'
+</script>
+
 <template>
   <div class="hero-section">
     <h1 class="hero-title">PixWit</h1>
-    <p class="hero-tagline">从像素到无限可能</p>
-    <p class="hero-description">
-      一个<strong>免费免登录</strong>工具，无限视觉洞察
+    <p class="hero-tagline">Windows 截图 · 录屏 · 高性能媒体查看器</p>
+    <p class="hero-desc">
+      基于 NSH + Rust 重构：<code>Alt+W</code> 极速截图与控件吸附、WGC/WASAPI 录屏、本地离线 OCR，以及图片与视频统一查看和按需剪辑。
     </p>
-    <p class="hero-description hero-features">
-      截图、录屏、剪辑、OCR、图像翻译、提取表格、图片解读、单词解释…
-    </p>
-
+    <div class="hero-actions">
+      <a
+        class="hero-btn hero-btn-primary"
+        href="https://github.com/Raing5Days/PixWit/releases/tag/v2.1.7-nsh.1"
+        target="_blank"
+        rel="noopener"
+      >
+        下载 v2.1.7-nsh.1
+      </a>
+      <a class="hero-btn hero-btn-secondary" :href="withBase('/guide/')">
+        阅读使用手册
+      </a>
+    </div>
   </div>
 </template>
-
-<style>
-.hero-description {
-  font-size: 1rem;
-  color: var(--vp-c-text-2);
-  margin: 0 auto 0.5rem;
-  line-height: 1.6;
-  max-width: 800px;
-  text-align: center;
-  position: relative;
-  z-index: 1;
-}
-
-.hero-features {
-  margin-bottom: 2rem;
-}
-</style>
-

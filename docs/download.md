@@ -1,50 +1,46 @@
 ---
-title: 下载 PixWit - 免费截图录屏工具
-description: 下载 PixWit 最新版本，提供便携版和安装版。免费开源的截图、录屏、视频编辑工具，支持 Windows 10/11 系统，无需注册登录。
-head:
-  - - meta
-    - name: keywords
-      content: PixWit下载,免费截图工具下载,录屏软件下载,绿色便携版,Windows截图工具
+title: 下载
+description: 下载 PixWit v2.1.7-nsh.1 Windows x64 便携包
 ---
 
-# 📥 下载 PixWit
+# 下载 PixWit
 
-::: tip 当前版本
-PixWit v0.2.x - 持续更新中
-:::
+当前正式版本为 **v2.1.7-nsh.1**，提供 Windows x64 便携 ZIP 包，解压即可运行。
 
 <Download />
 
-::: warning ⚠️ 安全提醒
-由于本软件未购买代码签名证书，部分杀毒软件可能会误报。本软件不包含任何恶意行为，请放心使用。
-:::
+## 系统要求
 
-## 📦 版本说明
+- Windows 10 1809 及以上 x64，或 Windows 11 x64。
+- 需要可用的显卡驱动与系统媒体组件；录屏会优先尝试 WGC 硬件捕获与硬件编码，失败时自动回退到 GDI / 软件编码。
 
-### 便携版 vs 安装版
+## 第一次运行
 
-| 特性 | 便携版 💚 | 安装版 |
-|------|---------|--------|
-| 安装方式 | 解压即用 | 需要安装 |
-| 杀软拦截 | 较少 | 可能较多 |
-| 适用场景 | 快速体验、临时使用 | 长期使用 |
+1. 解压 ZIP 到任意目录（不要直接在压缩包内运行）。
+2. 双击 `PixWit.exe`。程序默认驻留系统托盘。
+3. 按 `Alt+W` 开始截图，或右键托盘图标使用截图、录屏、历史画廊与偏好设置。
+4. 在「偏好设置」中按需开启开机自启动、关闭/显示悬浮胶囊、选择主题与设置文件关联。
 
-::: info 推荐选择
-**大多数用户推荐下载便携版**，无需处理杀毒软件问题，使用更方便。
-:::
+## 本地依赖
 
+程序本体不捆绑 FFmpeg 与 OCR 模型，相关功能依赖以下本地文件（可放在程序目录或 `%LOCALAPPDATA%\PixWit`）：
 
+| 功能 | 依赖 |
+| --- | --- |
+| 录屏封装、视频剪辑/抽帧、GIF 导出 | `ffmpeg.exe`、`ffprobe.exe` |
+| 本地离线 OCR | `onnxruntime.dll`、PP-OCR 模型与字典、VC++ x64 运行库 |
 
+在「偏好设置 → 运行环境与离线依赖」中可以查看缺项、打开依赖目录；详见 [安装与运行](/guide/installation)。
 
-## 📞 获取支持
+## 校验下载
 
-如果您在下载或安装过程中遇到问题：
+Release 页面附带 ZIP 的 SHA-256。可在 PowerShell 中核对：
 
-- 📖 查看 [使用手册](./guide/)
-- 💬 加入 QQ 群：**133125470**
-- 🐛 提交 Issue：[GitHub](https://github.com/yun-cun-li/PixWit/issues) / [Gitee](https://gitee.com/bjs1999/PixWit/issues)
+```powershell
+Get-FileHash .\PixWit-v2.1.7-nsh.1-windows-x64.zip -Algorithm SHA256
+```
 
----
+本版本校验值：`a03073451acab18277bc2cc7c78880ccd925711f1d29d7a3407d421fe243e085`。
 
-**感谢下载 PixWit！** 🎉
-
+- [查看 GitHub Release](https://github.com/Raing5Days/PixWit/releases/tag/v2.1.7-nsh.1)
+- [全部历史版本](https://github.com/Raing5Days/PixWit/releases)

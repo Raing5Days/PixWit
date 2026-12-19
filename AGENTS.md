@@ -3,7 +3,7 @@
 - **Capture Shortcut**: `alt+w` is the **sole** global capture shortcut (`CAPTURE_SHORTCUTS = ["alt+w"]`). Never add extra capture hotkeys unless explicitly requested.
 - **Feature Scope**: Keep local offline OCR enabled; do **not** add QR/barcode scanning; honor persistent `showFloatingCapsule`.
 - **Protected Targets** (also hard-guarded by `.agents/hooks.json`):
-  - Never delete or overwrite `C:\Users\wty80\AppData\Local\PixWit\PixWit.exe`.
+  - The legacy closed-source `C:\Users\wty80\AppData\Local\PixWit\PixWit.exe` was uninstalled with explicit user authorization; never recreate, restore, or overwrite it. The current production installation is `C:\Users\wty80\AppData\Local\Programs\PixWit\PixWit.exe`.
   - Never revert, stage, or commit pre-existing root `.gitignore` `.openbitfun/` entries unless asked.
 - **Verification**: Verify headlessly via `nsh check` & `nsh test`; reserve `nsh run` strictly for user-requested live inspection.
 

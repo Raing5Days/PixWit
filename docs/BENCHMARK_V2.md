@@ -1,12 +1,12 @@
-# PixWit NSH Fork 性能与内存基准对比 (`v2.1.5-nsh.1`)
+# PixWit NSH Fork 历史性能与内存基准对比 (`v2.1.5-nsh.1` 留档)
 
-> 对比对象：本机闭源原版 `C:\Users\wty80\AppData\Local\PixWit\PixWit.exe`（仅作只读对比基准） vs 自研紫/主题定制 Fork `PixWit NSH (v2.1.5-nsh.1)`。
+> 历史留档：下表记录 `v2.1.4` / `v2.1.5` 时期基准数据。对比对象曾为本机闭源原版 `C:\Users\wty80\AppData\Local\PixWit\PixWit.exe`；该闭源程序已于 2026-12-19 按用户授权卸载清理，不再作为当前基准或保留目标。当前版本为 `v2.1.7-nsh.1`。
 
 ---
 
 ## 1. 空载常驻内存与二进制体积
 
-| 指标 | 闭源原版 Target | NSH Fork (`v2.1.4` / `v2.1.5`) | 实测变化 |
+| 指标 | 闭源原版 Target（历史基准，已卸载） | NSH Fork (`v2.1.4` / `v2.1.5` 实测) | 实测变化 |
 | --- | --- | --- | --- |
 | 空载常驻内存（Working Set） | `~141.4 MB` | `~9.9 – 10.1 MB`（`PID 13596` / `30196` 实测） | **约 -92.9%** |
 | 主程序体积（`.exe` 单文件） | `12.34 MB` | —（NSH Release 包含打包资源） | — |

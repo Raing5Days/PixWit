@@ -1,85 +1,71 @@
-# PixWit - Screenshot · Screen Recording · Simple Editing
-Windows screenshot and screen recording tool with built-in lightweight video editing: one-screen quick capture, history, rich annotations, sticky notes; full-screen/region recording with pause/resume and completion prompts; video trimming, removing middle segments, compression and format conversion (including GIF).
+# PixWit (NSH Fork)
 
-## ✨ Highlights
+PixWit is a Windows screenshot, screen recording, and high-performance media viewer application. This repository is the NSH mixed-architecture fork of the GPL-3.0 upstream project: the UI is written in TSX and the native engine lives in the Rust `pixwit-native` extension. The legacy Qt6/C++ implementation has been removed from this branch.
 
-- 🖥️ **Single‑screen capture** – Press F1 on any monitor to capture that monitor. Simple and fast
-- 📜 **Screenshot history** – Every capture is saved automatically; open history from the tray
-- 🎯 **Smart selection** – Drag to select with precise border fine‑tuning
-- 🎨 **Visual adjustment** – 8 resize handles with real‑time preview
-- ✏️ **Rich editing tools** – Pen, line, arrow, ellipse, rectangle, mosaic, text
-- 🔍 **OCR text recognition** – One‑click to extract text from images, auto‑copy to clipboard
-- 🖼️ **SVG icons** – Crisp on any DPI
-- 📌 **Sticky notes** – Pin movable and resizable screenshots on desktop
-- 💾 **Quick save** – PNG support
-- 📋 **Clipboard** – One‑click copy to clipboard
-- ⚡ **High performance** – Robust in multi‑monitor mixed‑DPI setups
+- **Version**: `v2.1.7-nsh.1`
+- **Development branch**: `perf/optimization`
+- **Download (Windows x64 portable ZIP)**: [PixWit-v2.1.7-nsh.1-windows-x64.zip](https://github.com/Raing5Days/PixWit/releases/download/v2.1.7-nsh.1/PixWit-v2.1.7-nsh.1-windows-x64.zip)
+- **Release notes**: [GitHub Releases](https://github.com/Raing5Days/PixWit/releases/tag/v2.1.7-nsh.1)
+- **Project board**: [KANBAN.md](KANBAN.md)
+- **User guide (Chinese)**: [docs/USER_GUIDE.md](docs/USER_GUIDE.md)
+- **License**: [GPL-3.0](LICENSE), retaining upstream attribution to `yun-cun-li/PixWit`
 
-### Recording & Video
-- 🎥 **Recording modes** – Full screen or region
-- ⏸️ **Pause/Resume** – Via global hotkeys and system tray
-- 🧭 **Recording status** – Blinking border around the screen in full‑screen mode (border is not recorded)
-- ✅ **Recording complete dialog** – After finishing, a dialog with Open/Edit/Open Folder (no Close button; actions do not auto‑close)
-- 🖱️ **Recording annotations** – Toggle "Show mouse clicks" in region recording
-- 🎤 **Smart audio detection** – Auto‑detect microphone and system audio, guided setup on first recording
+> ZIP SHA-256: `a03073451acab18277bc2cc7c78880ccd925711f1d29d7a3407d421fe243e085`
 
-### Video Editing & Conversion
-- ✂️ **Trim head/tail + remove middle segments** – Mark multiple middle ranges to delete; remaining parts are concatenated automatically
-- 🧭 **Pro timeline** – Thumbnails + audio waveform overlay, zoom and scroll, highlighted selection
-- 🏷️ **Deletion markers** – Semi‑transparent red overlays for all ranges to delete; current selection highlighted
-- ▶️ **Segment preview** – Double‑click any item in the list to instantly preview on the right
-- 📜 **Scrollable list** – Bounded height with auto scroll bar
-- 🔄 **Format conversion** – MP4 / AVI / MOV / WebM / GIF (GIF uses palettegen/paletteuse two‑stage optimization)
-- 🗜️ **Compression** – Dark theme consistent with the Conversion tab
-- 🐭 **GIF open strategy** – Drag/open GIF jumps directly to video editor
+## Features
 
+- **Fast screenshot**: the sole global capture shortcut is `Alt+W`; 1:1 frozen frame, DWM window snapping plus asynchronous UIA/MSAA child-control snapping, eight resize handles, and an 8x idle color picker (`C` copies HEX, `Shift+C` copies RGB).
+- **In-place annotations**: rectangle, ellipse, arrow, line, brush, polyline, numbered step markers, mosaic, blur, smart redaction, custom tiled watermark, and text.
+- **Scrolling capture**: manually driven vertical/horizontal two-stage stitching with `Esc` to stop.
+- **Pinned notes**: 1:1 borderless always-on-top pins; wheel zoom, opacity toggle, background removal/restore, `Ctrl+X` local crop, `Esc` to close.
+- **Screen recording**: current monitor, virtual desktop or screenshot selection to MP4; WGC hardware capture with GDI fallback; encoder detection (AMF/QSV/NVENC/libx264); WASAPI system audio loopback plus microphone mix with a shared QPC A/V clock; pause/resume, non-blocking stop with background finalization, live annotation (`Esc`/right-click to exit), click/key effects, and metadata in the status bar.
+- **Gallery and unified viewer**: SQLite WAL index, zero-reencode original LRU cache, background thumbnails, search, favorites, folder opening and drag-and-drop; image viewer with rotation, copying, pinning, local OCR, info HUD, JPG/WebP/ICO/single-page PDF export, resize compression and quick crop.
+- **Video viewing and on-demand inline editing**: MP4/M4V/MKV/MOV/AVI/WebM playback in the unified viewer. Press `E` or click Edit to open the embedded editor for keep-range / remove-middle-range editing, thumbnail timeline, async MP4/GIF export, progress and cancellation.
+- **Offline OCR**: local PaddleOCR ONNX models with `onnxruntime`; no network or cloud upload.
+- **Themes and preferences**: six themes with app/icon integration; launch at login, floating capsule toggle, default recording FPS, system/microphone audio toggles, storage directory and file associations.
+- **File associations**: 13 extensions (7 image + 6 video) registered under HKCU without administrator rights, subject to Windows `UserChoice` rules for default apps.
 
-## 🚀 Quick Start
+## Quick start
 
-### 📥 Download & Install
+1. Download the Windows x64 ZIP from [Releases](https://github.com/Raing5Days/PixWit/releases) and extract it anywhere.
+2. Run `PixWit.exe`. The app stays in the system tray by default (the floating capsule can be toggled in Preferences).
+3. Press `Alt+W` to capture, or use the tray menu for capture, recording, gallery, and settings.
 
-#### 💚 Recommended: Portable version (no install, fewer AV false positives)
+## Requirements and local dependencies
 
-**Best for quick try-out or if you don't want to deal with antivirus prompts**
+- Windows 10 1809+ x64 or Windows 11 x64.
+- **Recording finalization, video editing/probing and GIF export** require `ffmpeg.exe` and `ffprobe.exe`.
+- **Offline OCR** requires `onnxruntime.dll`, PaddleOCR models/dictionary, and the VC++ x64 runtime.
+- Dependencies may live next to the app or under `%LOCALAPPDATA%\PixWit`; Preferences provides a runtime/dependency diagnostic panel.
+- User data defaults to `%LOCALAPPDATA%\PixWit` (`settings.json`, `history.db`, screenshot history, caches, logs) and the screenshot directory is configurable.
 
-**How to use:**
-1. Download the latest portable ZIP
-2. Extract to any folder
-3. Run `运行PixWit.bat` or `PixWit.exe`
-4. Done! No installation, no admin privileges required
+## Verify and package from source
 
+```powershell
+Set-Location app
+nsh check
+nsh test
+nsh run      # only for live UI verification
+```
 
-#### 🔧 Optional: Installer version
+Windows release packaging:
 
-**Best for users who want startup integration and system shortcuts**
+```powershell
+Set-Location app
+nsh package --target windows
+```
 
-#### ⚠️ About antivirus warnings
+Release finalization lives in `app/scripts/finalize-release.ps1`; see [app/README.md](app/README.md).
 
-The app is not code‑signed yet, so some antivirus products may flag it by mistake.
+## Current scope
 
-**✅ Why is it safe?**
-- 🌐 Fully open source: [GitHub](https://github.com/yun-cun-li/PixWit) / [Gitee](https://gitee.com/bjs1999/PixWit)
-- 🔒 No malicious behavior: only for screenshots; collects no data
-- 🔍 Open and transparent: anyone can review the code
-- 🔐 File integrity: verify with SHA256 checksums
+- P2 items not yet implemented: perspective correction, system printing, multi-segment deletion, audio waveforms/keyframe snapping, speed adjustment, frame-by-frame GIF editing, table extraction/export, formula recognition, translation, AI image analysis, i18n, and light theme switching. See [KANBAN.md](KANBAN.md).
+- No QR/barcode scanning, no Baidu OCR, and no cloud AI services.
+- `Alt+W` is the fixed global capture shortcut.
+- Documentation site source lives in `docs/.vitepress`; see [README_WEB.md](README_WEB.md).
 
-**🛡️ How to use safely?**
+## Feedback and upstream attribution
 
-1. **Recommended:** use the portable version (see above, fewer false positives)
-2. **If blocked:** click "Allow to run"
-   - Windows Defender: "More info" → "Run anyway"
-
-**💡 Help us improve**
-
-We are applying for antivirus software whitelists. You can:
-- ⭐ Star the project (improves credibility)
-- 📢 Share with friends (increases downloads)
-
----
-
-## 📚 Documentation
-
-- [📖 User Manual](docs/USER_GUIDE.md) – complete feature guide
-
-
-**PixWit** – Capture every moment! 📸
+- Issues: [GitHub Issues](https://github.com/Raing5Days/PixWit/issues)
+- Upstream: [yun-cun-li/PixWit](https://github.com/yun-cun-li/PixWit)
+- This fork remains distributed under GPL-3.0; keep the original copyright and license files.

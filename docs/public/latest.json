@@ -1,31 +1,15 @@
 {
-    "version": "1.5.1",
-    "releaseDate": "2025-12-06",
-    "releaseNotes": "务必升级，否则影响翻译结果显示\n识别结果markdown渲染\n截图交互体验优化",
-    "required": false,
-    "minVersion": "0.0.0",
-    "downloads": {
-        "portable_7z": {
-            "name": "便携版(Portable.7z)",
-            "description": "解压即用，体积更小",
-            "size": "19 MB",
-            "github": "https://github.com/yun-cun-li/PixWit/releases/download/v1.5.1/PixWit-1.5.1-Portable.7z",
-            "gitee": "https://gitee.com/bjs1999/PixWit/releases/download/v1.5.1/PixWit-1.5.1-Portable.7z",
-            "baiduPan": "https://pan.baidu.com/s/1HEg8L4LOZ5rNfbE51J7nVg?pwd=xa79"
-
-        },
-        "setup": {
-            "name": "安装版(Setup.exe)",
-            "description": "一键安装，自动配置",
-            "size": "21 MB",
-            "github": "https://github.com/yun-cun-li/PixWit/releases/download/v1.5.1/PixWit-1.5.1-Setup.exe",
-            "gitee": "https://gitee.com/bjs1999/PixWit/releases/download/v1.5.1/PixWit-1.5.1-Setup.exe",
-            "baiduPan": "https://pan.baidu.com/s/1Y1XOMOobukGUZUTGUUIPJg?pwd=mdwf"
-
-        }
-    },
-    "releaseUrls": {
-        "github": "https://github.com/yun-cun-li/PixWit/releases",
-        "gitee": "https://gitee.com/bjs1999/PixWit/releases"
+  "version": "2.1.7-nsh.1",
+  "releaseDate": "2026-12-19",
+  "releaseNotes": "统一视频查看器与按需内嵌剪辑、WGC/WASAPI 异步录屏、贴图局部裁剪与图片/视频 13 项文件关联。",
+  "sha256": "a03073451acab18277bc2cc7c78880ccd925711f1d29d7a3407d421fe243e085",
+  "releasePage": "https://github.com/Raing5Days/PixWit/releases/tag/v2.1.7-nsh.1",
+  "allReleases": "https://github.com/Raing5Days/PixWit/releases",
+  "downloads": {
+    "windowsPortable": {
+      "name": "Windows x64 便携包",
+      "description": "解压即用，无需安装；包含 PixWit.exe、nsh/ 与许可证文件，本地媒体依赖按需配置。",
+      "url": "https://github.com/Raing5Days/PixWit/releases/download/v2.1.7-nsh.1/PixWit-v2.1.7-nsh.1-windows-x64.zip"
     }
+  }
 }

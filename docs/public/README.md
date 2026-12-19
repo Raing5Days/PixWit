@@ -1,64 +1,36 @@
-# Public 目录说明
+# 站点静态资源
 
-此目录下的所有文件会在构建时自动复制到网站根目录。
+本目录内容由 VitePress 原样复制到生成站点根目录（当前 `base` 为 `/PixWit/`）。当前只保留：
 
-## 📄 latest.json
+- `favicon.ico`：站点图标；
+- `logo.svg`：导航栏 Logo 与 Open Graph 图片；
+- `latest.json`：下载页数据源；
+- `robots.txt`：爬虫规则。
 
-下载页面的配置文件，包含最新版本信息和下载链接。
+## `latest.json` 字段
 
-### 文件结构
+下载页组件（`docs/.vitepress/theme/components/Download.vue`）通过 `fetch(withBase('/latest.json'))` 读取本文件，并在读取失败时回退到组件内置的同一版本信息。
 
 ```json
 {
-  "version": "版本号",
-  "releaseDate": "发布日期",
-  "releaseNotes": "更新说明",
+  "version": "2.1.7-nsh.1",
+  "releaseDate": "2026-12-19",
+  "releaseNotes": "版本摘要",
+  "sha256": "发布 ZIP 的 SHA-256",
+  "releasePage": "GitHub Release 标签页 URL",
+  "allReleases": "GitHub Releases 列表 URL",
   "downloads": {
-    "portable_7z": {
-      "name": "便携版名称",
-      "description": "描述",
-      "size": "文件大小",
-      "github": "GitHub 下载链接",
-      "gitee": "Gitee 下载链接",
-      "baiduPan": "百度网盘链接"
-    },
-    "setup": {
-      // 安装版配置，结构同上
+    "windowsPortable": {
+      "name": "显示名称",
+      "description": "下载说明",
+      "url": "ZIP 直链"
     }
   }
 }
 ```
 
-### 如何更新
+## 发布更新约定
 
-1. 编辑 `docs/public/latest.json` 文件
-2. 修改版本号、下载链接等信息
-3. 运行构建部署脚本：
-   ```bash
-   /root/update_pixwit.sh
-   ```
-
-### ⚠️ 注意事项
-
-- **不要**直接修改 `/var/www/pixwit/latest.json`，它会在下次部署时被覆盖
-- **不要**将此文件放在 `docs/` 目录下，必须放在 `docs/public/` 目录
-- VitePress 会自动处理 `public/` 目录下的所有文件
-
-## 添加其他静态文件
-
-如需添加其他静态文件（如图片、PDF 等），也可以放在此目录下：
-
-```
-docs/public/
-├── latest.json
-├── images/
-│   └── screenshot.png
-└── files/
-    └── manual.pdf
-```
-
-访问路径：
-- `https://pixwit.cn/latest.json`
-- `https://pixwit.cn/images/screenshot.png`
-- `https://pixwit.cn/files/manual.pdf`
-
+1. 新版本发布后同步更新 `version`、`releaseDate`、`releaseNotes`、`sha256`、`releasePage` 与 `downloads.windowsPortable.url`；
+2. 页面文档中所有下载链接应指向 GitHub Release，不再使用旧域名、网盘或 Gitee 链接；
+3. 部署工作流不执行本目录下的旧服务器脚本。

@@ -1,17 +1,17 @@
 <template>
   <nav v-if="breadcrumbs.length > 1" class="breadcrumb" aria-label="面包屑导航">
     <ol class="breadcrumb-list" itemscope itemtype="https://schema.org/BreadcrumbList">
-      <li 
-        v-for="(item, index) in breadcrumbs" 
+      <li
+        v-for="(item, index) in breadcrumbs"
         :key="item.path"
         class="breadcrumb-item"
-        itemprop="itemListElement" 
-        itemscope 
+        itemprop="itemListElement"
+        itemscope
         itemtype="https://schema.org/ListItem"
       >
-        <a 
-          v-if="index < breadcrumbs.length - 1" 
-          :href="item.path" 
+        <a
+          v-if="index < breadcrumbs.length - 1"
+          :href="item.path"
           class="breadcrumb-link"
           itemprop="item"
         >
@@ -29,9 +29,8 @@
 
 <script setup lang="ts">
 import { computed } from 'vue'
-import { useData, useRoute } from 'vitepress'
+import { useRoute, withBase } from 'vitepress'
 
-const { page, theme } = useData()
 const route = useRoute()
 
 interface Breadcrumb {
@@ -42,52 +41,38 @@ interface Breadcrumb {
 const breadcrumbs = computed<Breadcrumb[]>(() => {
   const path = route.path
   const crumbs: Breadcrumb[] = [
-    { text: '首页', path: '/' }
+    { text: '首页', path: withBase('/') }
   ]
 
-  // 如果是首页，不显示面包屑
   if (path === '/' || path === '/index.html') {
     return []
   }
 
   const segments = path.split('/').filter(Boolean)
-  
-  // 处理路径段
+
   segments.forEach((segment, index) => {
-    // 移除 .html 后缀
     const cleanSegment = segment.replace('.html', '')
-    
-    // 构建当前路径
     const currentPath = '/' + segments.slice(0, index + 1).join('/')
-    
-    // 获取显示文本
-    let text = getPageTitle(currentPath, cleanSegment)
-    
     crumbs.push({
-      text,
-      path: currentPath
+      text: getPageTitle(currentPath, cleanSegment),
+      path: withBase(currentPath)
     })
   })
 
   return crumbs
 })
 
-// 根据路径获取页面标题
-function getPageTitle(path: string, segment: string): string {
-  // 映射关系
+function getPageTitle(_path: string, segment: string): string {
   const titleMap: Record<string, string> = {
     'guide': '使用手册',
     'download': '下载',
-    'screenshot': '截图功能',
-    'recording': '录屏功能',
-    'video': '视频处理',
-    'image': '图片处理',
-    'ocr': 'OCR 识别',
-    'translation': '图片翻译',
-    'table_extraction_guide': '表格提取',
-    'ai_analysis_guide': '智能解读',
-    'screenshot-hist': '历史截图',
-    'installation': '安装指南',
+    'screenshot': '截图与贴图',
+    'screenshot-hist': '历史画廊与查看器',
+    'recording': '录屏',
+    'video': '视频查看与剪辑',
+    'image': '图片查看与快编',
+    'ocr': '离线 OCR',
+    'installation': '安装与运行',
     'shortcuts': '快捷键',
     'tips': '使用技巧',
     'faq': '常见问题'
@@ -143,7 +128,6 @@ function getPageTitle(path: string, segment: string): string {
   user-select: none;
 }
 
-/* 响应式设计 */
 @media (max-width: 768px) {
   .breadcrumb {
     padding: 8px 16px;
@@ -151,9 +135,7 @@ function getPageTitle(path: string, segment: string): string {
   }
 }
 
-/* 暗色模式优化 */
 .dark .breadcrumb {
   background-color: var(--vp-c-bg-soft);
 }
 </style>
-

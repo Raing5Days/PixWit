@@ -1,175 +1,48 @@
-# PixWit 官方网站
+# PixWit 文档站（VitePress）
 
-基于 VitePress 构建的 PixWit 官方网站，包含产品介绍、使用文档和下载页面。
+本目录根部的 VitePress 工程用于生成 PixWit 使用手册站点；文档正文与静态资源位于 `docs/`，主题组件位于 `docs/.vitepress/theme/`。
 
-## 🚀 快速开始
-
-### 安装依赖
+## 本地开发与构建
 
 ```bash
 npm install
+npm run dev       # 本地预览，默认地址 http://localhost:5173/PixWit/
+npm run build     # 生成静态站点到 docs/.vitepress/dist
+npm run preview   # 本地预览构建产物
 ```
 
-### 本地开发
+站点 `base` 在 `docs/.vitepress/config.ts` 中配置为 `/PixWit/`，对应 GitHub Pages 项目页 `https://raing5days.github.io/PixWit/`。
 
-```bash
-npm run dev
-```
+## 内容结构
 
-访问 http://localhost:5173 查看网站。
+- `docs/index.md`：首页
+- `docs/download.md`：下载页（读取 `docs/public/latest.json`）
+- `docs/guide/index.md`：手册导航与快速上手
+- `docs/guide/installation.md`：安装、本地依赖与数据路径
+- `docs/guide/screenshot.md`：截图、标注、拾色、滚动长截图与贴图
+- `docs/guide/screenshot-hist.md`：历史画廊与统一查看器
+- `docs/guide/recording.md`：WGC/WASAPI 录屏
+- `docs/guide/image.md`：图片查看器与快编
+- `docs/guide/video.md`：视频查看与内嵌剪辑
+- `docs/guide/ocr.md`：本地离线 OCR
+- `docs/guide/shortcuts.md`：快捷键总表
+- `docs/guide/tips.md`：使用技巧
+- `docs/guide/faq.md`：常见问题
+- `docs/USER_GUIDE.md`：仓库内的完整中文使用手册
+- `docs/public/latest.json`：下载页版本与链接数据（结构说明见 `docs/public/README.md`）
 
-### 构建生产版本
+旧版 Qt/CMake/Inno Setup 构建发布脚本、旧网站静态页、百度 OCR/云端 AI/翻译/表格提取/智能解读页面，以及 `F1`/`F3`/`F6`/`F7` 快捷键说明均已从当前分支移除。当前功能以应用实际实现和 [KANBAN.md](KANBAN.md) 为准。
 
-```bash
-npm run build
-```
+## 部署
 
-构建产物在 `docs/.vitepress/dist` 目录。
+`.github/workflows/deploy.yml` 在推送到 `perf/optimization` 时构建并部署到 GitHub Pages。发布新版本时，请同步更新：
 
-### 预览生产版本
+1. `docs/public/latest.json` 与 `package.json` 中对应版本信息（如有）；
+2. README、`docs/download.md`、`docs/USER_GUIDE.md` 与相关手册页；
+3. GitHub Release 附件与 SHA-256。
 
-```bash
-npm run preview
-```
+## 链接约定
 
-## 📁 项目结构
-
-```
-pixwit-web/
-├── docs/                          # VitePress 文档目录
-│   ├── .vitepress/               # VitePress 配置
-│   │   ├── config.ts            # 网站配置
-│   │   └── theme/               # 自定义主题
-│   │       ├── index.ts         # 主题入口
-│   │       ├── style.css        # 自定义样式
-│   │       └── components/      # Vue 组件
-│   │           ├── Hero.vue     # 首页英雄区
-│   │           ├── Features.vue # 特性展示
-│   │           └── Download.vue # 下载组件
-│   ├── index.md                 # 首页
-│   ├── download.md              # 下载页面
-│   ├── guide/                   # 使用手册
-│   │   ├── index.md            # 手册首页
-│   │   ├── installation.md     # 安装指南
-│   │   ├── screenshot.md       # 截图功能
-│   │   ├── recording.md        # 录屏功能
-│   │   ├── image.md           # 图片处理
-│   │   ├── video.md           # 视频处理
-│   │   ├── ocr.md             # OCR 识别
-│   │   ├── shortcuts.md       # 快捷键
-│   │   ├── tips.md            # 使用技巧
-│   │   └── faq.md             # 常见问题
-│   └── public/                 # 静态资源
-├── package.json                # 项目配置
-└── README_WEB.md              # 本文件
-```
-
-## 🎨 自定义
-
-### 修改主题颜色
-
-编辑 `docs/.vitepress/theme/style.css`：
-
-```css
-:root {
-  --vp-c-brand-1: #3eaf7c;  /* 主色调 */
-  --vp-c-brand-2: #42b883;  /* 辅助色 */
-}
-```
-
-### 修改导航栏
-
-编辑 `docs/.vitepress/config.ts` 中的 `themeConfig.nav`。
-
-### 修改侧边栏
-
-编辑 `docs/.vitepress/config.ts` 中的 `themeConfig.sidebar`。
-
-### 添加自定义组件
-
-1. 在 `docs/.vitepress/theme/components/` 创建 Vue 组件
-2. 在 `docs/.vitepress/theme/index.ts` 中注册组件
-3. 在 Markdown 文件中使用 `<ComponentName />`
-
-## 📝 内容更新
-
-### 更新文档
-
-直接编辑 `docs/guide/` 目录下的 Markdown 文件。VitePress 会自动热更新。
-
-### 添加新页面
-
-1. 在相应目录创建 `.md` 文件
-2. 在 `config.ts` 中添加到导航或侧边栏
-3. 编写内容
-
-### 更新首页
-
-编辑 `docs/index.md` 和相关 Vue 组件。
-
-## 🚀 部署
-
-### 部署到 GitHub Pages
-
-1. 修改 `docs/.vitepress/config.ts` 中的 `base` 配置：
-   ```ts
-   export default defineConfig({
-     base: '/pixwit-web/',  // 仓库名
-     // ...
-   })
-   ```
-
-2. 构建：
-   ```bash
-   npm run build
-   ```
-
-3. 推送 `docs/.vitepress/dist` 目录到 `gh-pages` 分支
-
-### 部署到 Vercel
-
-1. 导入 GitHub 仓库
-2. 构建命令：`npm run build`
-3. 输出目录：`docs/.vitepress/dist`
-4. 自动部署
-
-### 部署到 Netlify
-
-1. 导入 GitHub 仓库
-2. 构建命令：`npm run build`
-3. 发布目录：`docs/.vitepress/dist`
-4. 自动部署
-
-### 部署到服务器
-
-```bash
-# 构建
-npm run build
-
-# 将 docs/.vitepress/dist 目录上传到服务器
-# 配置 Nginx/Apache 指向该目录
-```
-
-## 🛠️ 技术栈
-
-- **VitePress** - 静态站点生成器
-- **Vue 3** - 前端框架
-- **TypeScript** - 类型支持
-- **Vite** - 构建工具
-
-## 📖 相关链接
-
-- [VitePress 文档](https://vitepress.dev/)
-- [Vue 3 文档](https://vuejs.org/)
-- [PixWit 主仓库](https://github.com/yun-cun-li/PixWit)
-
-## 📞 联系我们
-
-- QQ 群：133125470
-- GitHub：https://github.com/yun-cun-li/PixWit
-- Gitee：https://gitee.com/bjs1999/PixWit
-
----
-
-**License:** GPL-3.0
-
+- 站内链接使用相对路径或 VitePress 路由，不要写死 `pixwit.cn` 或旧域名。
+- 项目相关外链统一指向 `https://github.com/Raing5Days/PixWit`；上游归属链接保留 `https://github.com/yun-cun-li/PixWit`。
+- 文档站配置 `appearance: 'dark'`，不提供旧文档中的独立明暗主题切换入口。

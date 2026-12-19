@@ -1,25 +1,24 @@
 {
-  "name": "pixwit-web",
-  "version": "1.0.0",
-  "description": "PixWit 官方网站 - 截图 · 录屏 · 简易剪辑",
+  "name": "pixwit-docs",
+  "version": "2.1.7",
+  "private": true,
   "type": "module",
+  "description": "PixWit NSH 文档站 - 截图、录屏与高性能媒体查看器",
+  "keywords": [
+    "pixwit",
+    "screenshot",
+    "screen-recording",
+    "documentation"
+  ],
+  "author": "Raing5Days",
+  "license": "GPL-3.0",
   "scripts": {
     "dev": "vitepress dev docs",
     "build": "vitepress build docs",
     "preview": "vitepress preview docs"
   },
-  "keywords": [
-    "pixwit",
-    "screenshot",
-    "screen-recording",
-    "video-editing",
-    "documentation"
-  ],
-  "author": "PixWit Team",
-  "license": "GPL-3.0",
   "devDependencies": {
-    "vitepress": "^1.0.0",
-    "vue": "^3.3.0"
+    "vitepress": "^1.6.4",
+    "vue": "^3.4.0"
   }
 }
-

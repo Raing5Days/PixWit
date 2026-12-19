@@ -1,75 +1,56 @@
-# PixWit
+# PixWit App（NSH TSX + Rust）
 
-A TSX app extended with Rust. `App.tsx` is the app (split it into modules under `src/` as it grows), and its Rust lives
-in `ext/`: `ext/pixwit-native` is an [nshm](https://nsh.dev/docs/nshm) of the app's own, listed in `nsh.json` `"dependencies"` by
-path, whose `#[native_module("pixwit-native")]` exports a component (`Badge`), a module (`Format`) and a class
-(`Counter`) that `App.tsx` imports from `pixwit-native`.
+这是 PixWit 的 NSH 应用工程。窗口界面由 TSX 编写，截图/录屏/查看器/关联等原生能力由 Rust 扩展 `ext/pixwit-native` 提供。
 
-```text
-App.tsx              the entry
-src/                 the app's TSX modules
-ext/                 the app's Rust: one nshm crate per directory
-└── pixwit-native/
-    ├── Cargo.toml
-    └── src/lib.rs
-nsh.json             "dependencies": { "pixwit-native": { "path": "ext/pixwit-native" } }
+## 常用命令
+
+```powershell
+Set-Location app
+nsh check        # 类型与静态检查
+nsh test         # 无头测试
+nsh run          # 启动开发实例，仅用于人工实机验收
 ```
 
-Add another crate with `cargo new --lib ext/<name>` and `nsh add --path ext/<name>`.
+Windows Release 打包与发布整理：
 
-```sh
-nsh run                      # this machine's backend; --target ios, android, web, macos, linux, windows or gpui
-nsh check                    # type checks App.tsx against the declarations generated from it
-nsh test                     # App.test.tsx, headless (cargo test in ext/<crate> for the Rust); --target to run it on a platform
-nsh package --target web     # or ios, android, macos, linux, windows
+```powershell
+Set-Location app
+nsh package --target windows
+.\scripts\finalize-release.ps1
 ```
 
-`nsh` describes the crate's exports with a small program of the crate and builds the app's hosts with it linked in.
-TSX edits are hot updates; Rust edits rebuild and restart the app. The first build writes the crate's TypeScript declarations into
-`.nsh/types/pixwit-native.d.ts`, doc comments included.
+发布脚本会整理便携 ZIP 与校验信息；详细参数以脚本内说明为准。
 
-A function or a member runs the way its Rust signature says: one that is not `async` runs inside the TSX call and
-returns its value (`Format.times(2)`, `counter.count`); an `async fn` returns a Promise and runs as a task with NSH's
-services; a module function taking `cx: &mut ModuleCx` reaches the platform in order with the UI and returns a Promise.
-Register more in `ext/pixwit-native/src/lib.rs` with `registry.register::<…>()` (components), `registry.module::<…>()` and
-`registry.class::<…>()`.
+## 目录结构
 
-The `nsh` commands build the app's hosts with the nshm linked in, from the NSH crates its `Cargo.toml` depends on: crates.io's at the version of the
-`nsh` you run (keep the `nsh-*` dependencies at that version when you upgrade `nsh`), or an NSH checkout's by path.
+- `App.tsx`：主入口、托盘菜单、捕获遮罩/标注/贴图/录屏/滚动长截屏浮层
+- `SettingsWindow.tsx`：偏好设置（主题、开机启动、悬浮胶囊、录屏音频、存储目录、文件关联、依赖诊断）
+- `ViewerWindow.tsx`：统一图片/视频查看器与历史画廊
+- `MediaEditor.tsx`：查看器内嵌视频剪辑面板与导出控件（点击「编辑」/`E` 进入）
+- `FolderPickerWindow.tsx`：自研暗色目录选择器
+- `VideoPickerWindow.tsx`：跨屏/显示区域选择器
+- `theme.ts`：6 套主题预设与图标/配色派生
+- `mediaKinds.ts`：图片与视频后缀分类、关联扩展名统一表
+- `windowOptions.ts`：各窗口的 NSH 窗口选项与契约
+- `selectionGeometry.ts`、`recordingLogic.ts`、`videoPlayerLogic.ts`：选区几何、录屏逻辑与视频播放纯函数
+- `scripts/finalize-release.ps1`：Release 目录整理与便携包打包
+- `ext/pixwit-native/`：Rust 原生引擎（Win32 FFI、截图、UIA/MSAA 控件探测、滚动长截图、媒体处理、WGC 录屏、WASAPI 音频、SQLite 画廊、文件关联、离线 OCR、GDI+ JPEG、主题图标）
 
-## A title bar of your own
+## 行为约束与规范
 
-The window keeps the system's title bar. To draw your own in its place (the window's background up to its top edge,
-your controls beside the window's), hide the system's and lay out a `TitleBar` row at the top: it moves the window
-and keeps its content clear of the window controls where it meets them, so a bar over each pane of a split view only
-steps aside on the pane at the window's edge.
+- 唯一全局捕获快捷键为 `Alt+W`（`CAPTURE_SHORTCUTS = ["alt+w"]`），不可自定义，除非需求明确变更。
+- 保留本地离线 OCR，不添加二维码/条码扫描。
+- 尊重持久化设置 `showFloatingCapsule`（默认托盘常驻、悬浮胶囊可关闭）。
+- 渲染边界、异步化和性能优化的具体约定见：
+  - [AGENTS.md](../AGENTS.md)
+  - [app/AGENTS.md](AGENTS.md)
+  - [app/ext/pixwit-native/AGENTS.md](ext/pixwit-native/AGENTS.md)
+  - [docs/NSH_KNOWLEDGE_BASE.md](../docs/NSH_KNOWLEDGE_BASE.md)
 
-```tsx
-import { mount, Text, View } from "nsh";
-import { TitleBar } from "nsh/base";
-import { Window } from "nsh/desktop";
+## 本地依赖
 
-mount(() => (
-  <Window id="main" titleBar={{ style: "hidden" }}>
-    <View class="flex-1">
-      <TitleBar class="h-11 border-b border-border">
-        <Text class="px-3 font-semibold">PixWit</Text>
-      </TitleBar>
-    </View>
-  </Window>
-));
-```
+- `ffmpeg.exe` / `ffprobe.exe`：录屏封装、视频探测/剪辑/抽帧、GIF 导出
+- `onnxruntime.dll` + PP-OCR 模型：离线 OCR
+- VC++ x64 运行库：本地依赖运行环境
 
-Its own padding goes on a view inside it; see [TitleBar](https://nsh.dev/elements/title-bar).
-
-NSH-generated files stay in `.nsh/`: runner sources in `.nsh/rust/` and default packages in `.nsh/out/`.
-Cargo keeps its normal `target/` directory and respects your existing `CARGO_TARGET_DIR`.
-
-We recommend building with [huacnlee/cargo](https://github.com/huacnlee/cargo), the Cargo NSH is developed with: a
-drop-in fork that builds each dependency once for all your projects and Git worktrees and keeps its build directory
-under a size limit on its own, with nothing to configure. It builds under `~/.cargo/targets/` and still puts the
-binaries in `target/`; it replaces `~/.cargo/bin/cargo`, and its README says how to put rustup's back.
-
-```sh
-curl -fsSL https://huacnlee.github.io/cargo/install.sh | sh     # Windows: irm https://huacnlee.github.io/cargo/install.ps1 | iex
-```
+依赖可放在程序目录或 `%LOCALAPPDATA%\PixWit`；偏好设置中的「运行环境与离线依赖」可用于检查缺项并打开依赖目录。
