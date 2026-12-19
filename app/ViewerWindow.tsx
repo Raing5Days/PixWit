@@ -19,13 +19,16 @@ import { getTheme } from "./theme";
 import { openVideoPicker } from "./VideoPickerWindow";
 import {
   clampPlaybackTime,
+  createVideoSeekGate,
   formatPlaybackTime,
   isPlaybackAtEnd,
   nextPlaybackRate,
   playheadFraction,
   seekTimeFromRatio,
+  shouldApplyVideoProgress,
   stepPlaybackTime,
   stepVolume,
+  type VideoSeekGate,
   VIDEO_PLAYBACK_RATES,
 } from "./videoPlayerLogic";
 
@@ -147,7 +150,7 @@ let deleteConfirmTimer: number | undefined;
 let viewerVideoSeekTimer: number | undefined;
 let viewerVideoDragging = false;
 let viewerVideoPendingSeek: number | null = null;
-let viewerVideoSeekGuardUntil = 0;
+let viewerVideoSeekGate: VideoSeekGate | null = null;
 let viewerVideoRef: { seek(seconds: number): void } | null = null;
 let viewerCloseUnsubscribe: (() => void) | null = null;
 let viewerBoundWindow: object | null = null;
@@ -389,7 +392,7 @@ function openImageInViewer(idx: number) {
   pendingDeletePath.set(null);
   stopViewerVideoPlayback();
   viewerVideoRef = null;
-  viewerVideoSeekGuardUntil = 0;
+  viewerVideoSeekGate = null;
 
   if (kind === "video") {
     viewerVideoSrc.set(target.path);
@@ -442,7 +445,7 @@ export function openDirectMediaFile(rawPath: string, startSec = 0) {
   stopViewerVideoPlayback();
   viewerVideoRef = null;
   viewerVideoPendingSeek = null;
-  viewerVideoSeekGuardUntil = 0;
+  viewerVideoSeekGate = null;
 
   viewMode.set("viewer");
   viewerShowsVideo.set(kind === "video");
@@ -567,6 +570,7 @@ function stopViewerVideoPlayback() {
   clearViewerVideoSeekTimer();
   viewerVideoDragging = false;
   viewerVideoPendingSeek = null;
+  viewerVideoSeekGate = null;
 }
 
 function viewerSeekTo(nextSec: number, immediate = false) {
@@ -576,13 +580,14 @@ function viewerSeekTo(nextSec: number, immediate = false) {
   viewerVideoTime.set(clamped);
   clearViewerVideoSeekTimer();
   if (!viewerVideoRef) {
+    viewerVideoPendingSeek = null;
     viewerVideoResumeSec.set(clamped);
     return;
   }
   if (immediate) {
     viewerVideoPendingSeek = null;
+    viewerVideoSeekGate = createVideoSeekGate(clamped, Date.now());
     viewerVideoRef.seek(clamped);
-    viewerVideoSeekGuardUntil = Date.now() + 180;
   } else {
     viewerVideoPendingSeek = clamped;
     viewerVideoSeekTimer = setTimeout(() => {
@@ -590,8 +595,8 @@ function viewerSeekTo(nextSec: number, immediate = false) {
       const pending = viewerVideoPendingSeek;
       viewerVideoPendingSeek = null;
       if (pending !== null && viewerVideoRef) {
+        viewerVideoSeekGate = createVideoSeekGate(pending, Date.now());
         viewerVideoRef.seek(pending);
-        viewerVideoSeekGuardUntil = Date.now() + 180;
       }
     }, 55);
   }
@@ -607,7 +612,7 @@ function toggleViewerPlayback() {
   if (isPlaybackAtEnd(viewerVideoTime(), dur)) {
     viewerSeekTo(0, true);
   }
-  viewerVideoSeekGuardUntil = Date.now() + 60;
+  viewerVideoSeekGate = createVideoSeekGate(viewerVideoTime(), Date.now());
   viewerPlaying.set(true);
 }
 
@@ -639,8 +644,8 @@ function handleViewerVideoLoad(e: { duration: number; size: { width: number; hei
   const desired = clampPlaybackTime(resume, dur);
   viewerVideoTime.set(desired);
   if (desired > 0.05) {
+    viewerVideoSeekGate = createVideoSeekGate(desired, Date.now());
     viewerVideoRef?.seek(desired);
-    viewerVideoSeekGuardUntil = Date.now() + 180;
   }
   galleryStatus.set("原生视频播放 · Space 播放/暂停 · ←/→ 跳转 1s · E 编辑");
 }
@@ -651,10 +656,19 @@ function handleViewerVideoProgress(e: { currentTime: number; duration: number })
   if (dur > 0 && Math.abs(dur - viewerVideoDuration()) > 0.05) {
     viewerVideoDuration.set(dur);
   }
-  if (Date.now() < viewerVideoSeekGuardUntil) return;
-  if (viewerVideoPendingSeek !== null) return;
-  const current = clampPlaybackTime(e.currentTime, dur);
-  viewerVideoTime.set(current);
+  if (
+    !shouldApplyVideoProgress({
+      dragging: viewerVideoDragging,
+      pendingSeek: viewerVideoPendingSeek,
+      gate: viewerVideoSeekGate,
+      currentSec: e.currentTime,
+      nowMs: Date.now(),
+    })
+  ) {
+    return;
+  }
+  viewerVideoSeekGate = null;
+  viewerVideoTime.set(clampPlaybackTime(e.currentTime, dur));
 }
 
 function handleViewerVideoEnd() {
@@ -690,7 +704,7 @@ function exitEditorToViewer(path: string, timeSec: number) {
     const resume = clampPlaybackTime(timeSec, viewerVideoDuration());
     viewerVideoTime.set(resume);
     viewerVideoResumeSec.set(resume);
-    viewerVideoSeekGuardUntil = 0;
+    viewerVideoSeekGate = null;
     viewMode.set("viewer");
     viewerShowsVideo.set(true);
     galleryStatus.set("已返回查看 · Space 播放/暂停 · E 编辑");
@@ -718,7 +732,7 @@ function handleLeaveViewerToList() {
   stopViewerVideoPlayback();
   viewerVideoRef = null;
   viewerVideoResumeSec.set(0);
-  viewerVideoSeekGuardUntil = 0;
+  viewerVideoSeekGate = null;
   showEditMenu.set(false);
   showInfoHud.set(false);
   pendingDeletePath.set(null);
@@ -932,7 +946,7 @@ function bindViewerWindowLifecycle() {
     stopViewerVideoPlayback();
     viewerVideoRef = null;
     viewerVideoResumeSec.set(0);
-    viewerVideoSeekGuardUntil = 0;
+    viewerVideoSeekGate = null;
     if (thumbPollTimer !== undefined) {
       clearTimeout(thumbPollTimer);
       thumbPollTimer = undefined;
@@ -1562,7 +1576,7 @@ export function ViewerWindow() {
                         viewerVideoLoaded.set(false);
                         viewerVideoBuffering.set(false);
                         viewerVideoResumeSec.set(resume);
-                        viewerVideoSeekGuardUntil = 0;
+                        viewerVideoSeekGate = null;
                       }}
                       hoverStyle={{ backgroundColor: V.ghostHover }}
                       style={{
@@ -1977,7 +1991,14 @@ export function ViewerWindow() {
                         if (w > 40) viewerVideoProgressWidth.set(w);
                       }}
                       {...videoProgressPan.panHandlers}
-                      style={{ width: 150, height: 22, justifyContent: "center", cursor: "pointer" }}
+                      style={{
+                        width: 150,
+                        height: 22,
+                        justifyContent: "center",
+                        cursor: "pointer",
+                        // NSH reports locationX relative to the hit target; keep visuals out of hit testing.
+                        pointerEvents: "box-only",
+                      }}
                     >
                       <View
                         style={{

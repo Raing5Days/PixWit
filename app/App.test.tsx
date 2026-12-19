@@ -45,14 +45,18 @@ import {
 import { classifyMediaPath, extractMediaPathFromArgs, fileExtension, isImagePath, isVideoPath } from "./mediaKinds";
 import {
   clampPlaybackTime,
+  createVideoSeekGate,
   formatPlaybackTime,
   isPlaybackAtEnd,
   nextPlaybackRate,
   playheadFraction,
   seekTimeFromRatio,
+  shouldApplyVideoProgress,
   stepPlaybackTime,
   stepVolume,
   VIDEO_PLAYBACK_RATES,
+  VIDEO_SEEK_MATCH_TOLERANCE_SEC,
+  VIDEO_SEEK_SETTLE_MS,
 } from "./videoPlayerLogic";
 import { activeThemeId, applyAppTheme, getTheme, normalizeThemeId, THEME_LIST } from "./theme";
 import {
@@ -604,6 +608,102 @@ test("videoPlayerLogic clamps, formats, seeks, steps rates/volume, and detects e
   expect(isPlaybackAtEnd(9.8, 10)).toBe(false);
   expect(playheadFraction(5, 20)).toBe(0.25);
   expect(playheadFraction(5, 0)).toBe(0);
+});
+
+test("video seek gate keeps drag and seek target from being overwritten by stale progress", () => {
+  const duration = 108;
+  const width = 150;
+  // Dragging from the knob would previously report locationX relative to the 10px knob.
+  // With box-only hit testing, locationX spans the whole track (e.g. 111px -> ~79.9s).
+  const target = seekTimeFromRatio(111, width, duration);
+  expect(Math.abs(target - 79.92) < 0.02).toBe(true);
+  expect(seekTimeFromRatio(0, width, duration)).toBe(0);
+  expect(seekTimeFromRatio(150, width, duration)).toBe(duration);
+
+  const gate = createVideoSeekGate(target, 1000);
+  expect(gate).toEqual({ targetSec: target, untilMs: 1000 + VIDEO_SEEK_SETTLE_MS });
+
+  // While dragging, or while a debounced seek is pending, progress events are ignored.
+  expect(
+    shouldApplyVideoProgress({
+      dragging: true,
+      pendingSeek: null,
+      gate: null,
+      currentSec: 51,
+      nowMs: 1000,
+    }),
+  ).toBe(false);
+  expect(
+    shouldApplyVideoProgress({
+      dragging: false,
+      pendingSeek: target,
+      gate: null,
+      currentSec: 51,
+      nowMs: 1000,
+    }),
+  ).toBe(false);
+
+  // Playback continues emitting the old position right after seek; keep the dragged target on screen.
+  expect(
+    shouldApplyVideoProgress({
+      dragging: false,
+      pendingSeek: null,
+      gate,
+      currentSec: 51.2,
+      nowMs: 1050,
+    }),
+  ).toBe(false);
+
+  // Once the engine reports near the target, live progress may take over again.
+  expect(
+    shouldApplyVideoProgress({
+      dragging: false,
+      pendingSeek: null,
+      gate,
+      currentSec: target - VIDEO_SEEK_MATCH_TOLERANCE_SEC + 0.05,
+      nowMs: 1200,
+    }),
+  ).toBe(true);
+  expect(
+    shouldApplyVideoProgress({
+      dragging: false,
+      pendingSeek: null,
+      gate,
+      currentSec: target + VIDEO_SEEK_MATCH_TOLERANCE_SEC + 0.05,
+      nowMs: 1200,
+    }),
+  ).toBe(false);
+
+  // Invalid progress never overwrites the displayed time; an expired gate always yields.
+  expect(
+    shouldApplyVideoProgress({
+      dragging: false,
+      pendingSeek: null,
+      gate: null,
+      currentSec: NaN,
+      nowMs: 1200,
+    }),
+  ).toBe(false);
+  expect(
+    shouldApplyVideoProgress({
+      dragging: false,
+      pendingSeek: null,
+      gate,
+      currentSec: 51.2,
+      nowMs: gate.untilMs,
+    }),
+  ).toBe(true);
+
+  // Paused-state seeks (no progress events) still accept the next live update once resumed or expired.
+  expect(
+    shouldApplyVideoProgress({
+      dragging: false,
+      pendingSeek: null,
+      gate: createVideoSeekGate(0, 2000),
+      currentSec: 0.2,
+      nowMs: 2100,
+    }),
+  ).toBe(true);
 });
 
 test("mergeFolderMediaItems keeps SQLite images, filters/sorts videos, and dedupes", () => {
