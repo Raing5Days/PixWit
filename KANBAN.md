@@ -13,6 +13,8 @@
 
 ## P1 — 下一阶段功能与体验优化（不含扫码）
 
+- [ ] **视频查看器进度条拖动无效（v2.1.7 实机反馈）**：在统一视频查看器播放录屏文件（如 `rec_20261219_181648.mp4`，时长 `01:48`）时，拖动底部进度条不会改变播放位置/当前时间（界面显示 `00:51 / 01:48`）。待定位 `<Video>` seek 控件/事件绑定与状态回写链路并修复，补充拖动 seek、播放中拖动、暂停态拖动与切项后的回归测试。
+- [ ] **统一查看器（图片/视频）与编辑链路体验问题（抽象待细化）**：用户反馈视频查看（包括图片查看）与编辑功能仍存在问题，具体复现场景与期望行为待用户后续补充；暂作为一个统一的质量跟踪项保留，细化后再拆分具体缺陷与验收条件，不提前臆测范围。
 - [ ] **GitHub Issues 入口与公开协作配置**：仓库 `Raing5Days/PixWit` 为公开仓库（`visibility=PUBLIC`、`private=false`），默认分支 `perf/optimization`；目前没有 Issues 入口不是因为没有公开，而是该 fork 的 Issues 功能开关处于关闭状态（`has_issues=false`、`has_discussions=false`），因此 GitHub 页面不显示 Issues，README/手册中的反馈链接也暂不可用。上游 `yun-cun-li/PixWit` 的 Issues 为开启状态。
   - 处理：由仓库管理员在 GitHub `Settings → General → Features` 勾选启用 Issues（可选启用 Discussions），或通过 API `PATCH repos/Raing5Days/PixWit -f has_issues=true`；启用后检查 Issue 模板、标签与文档反馈链接是否可用。
 - [ ] **录屏 `.tmp` 临时文件与原子落盘（类 Firefox 下载体验）**：录制/封装阶段先写入临时文件，成功校验后再切换为最终 `.mp4`，失败或取消时清理临时文件；避免半成品以最终文件名出现在目录中，让停止与保存过程更丝滑。
