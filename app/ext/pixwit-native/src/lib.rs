@@ -3485,6 +3485,30 @@ impl PixWitCore {
         }
     }
 
+    /// Queues a non-blocking background folder index sync + gallery query (latest request wins).
+    pub fn request_gallery_list(
+        folder: String,
+        query: String,
+        favorites_only: bool,
+        limit: i32,
+        offset: i32,
+    ) -> String {
+        let target_dir = if folder.trim().is_empty() {
+            let d = history_dir();
+            let _ = fs::create_dir_all(&d);
+            d
+        } else {
+            PathBuf::from(folder.trim())
+        };
+        let token = gallery::request_gallery_list(target_dir, query, favorites_only, limit, offset);
+        serde_json::to_string(&token).unwrap_or_default()
+    }
+
+    /// Polls background gallery indexing/query progress without blocking the UI thread.
+    pub fn poll_gallery_list() -> String {
+        serde_json::to_string(&gallery::poll_gallery_list()).unwrap_or_default()
+    }
+
     /// Queries gallery images with optional `favorites_only` filter.
     pub fn query_gallery_favorites(
         folder: String,

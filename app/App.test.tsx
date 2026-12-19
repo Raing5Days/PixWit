@@ -44,6 +44,7 @@ import {
   GALLERY_GRID_GAP,
   GALLERY_GRID_PADDING,
   groupItemsIntoRows,
+  isLatestGalleryResponse,
   isThumbRequestablePath,
   mergeFolderMediaItems,
   type GalleryItem,
@@ -316,6 +317,15 @@ test("findWindowRectAtPoint maps DWM physical coords to overlay coords and skips
 
   const miss = findWindowRectAtPoint(windows, 10, 10, 0, 0, 1280, 720, 2560, 1440);
   expect(miss).toBeNull();
+});
+
+test("gallery async polling only accepts the latest ready response", () => {
+  expect(isLatestGalleryResponse(7, 7, true, false)).toBe(true);
+  // Still indexing or stale request ids must be ignored by the viewer.
+  expect(isLatestGalleryResponse(7, 7, false, false)).toBe(false);
+  expect(isLatestGalleryResponse(7, 7, true, true)).toBe(false);
+  expect(isLatestGalleryResponse(7, 6, true, false)).toBe(false);
+  expect(isLatestGalleryResponse(0, 0, true, false)).toBe(false);
 });
 
 test("groupItemsIntoRows chunks gallery items into 4-column rows with stable indices", () => {

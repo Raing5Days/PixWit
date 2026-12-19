@@ -78,6 +78,30 @@ interface GalleryListResult {
   error?: string | null;
 }
 
+interface GalleryRequestToken {
+  requestId: number;
+}
+
+interface AsyncGalleryListResult {
+  ready: boolean;
+  inFlight: boolean;
+  requestId: number;
+  syncMs: number;
+  result?: GalleryListResult | null;
+}
+
+export function isLatestGalleryResponse(
+  activeRequestId: number,
+  responseRequestId: number,
+  ready: boolean,
+  inFlight: boolean,
+): boolean {
+  return activeRequestId > 0
+    && responseRequestId === activeRequestId
+    && ready
+    && !inFlight;
+}
+
 interface ThumbBatchResult {
   ready: Record<string, string>;
   failed: string[];
@@ -119,6 +143,7 @@ const favoritesOnly = signal<boolean>(false);
 const galleryItems = signal<GalleryItem[]>([]);
 const galleryTotal = signal<number>(0);
 const galleryStatus = signal<string>("就绪");
+const galleryLoading = signal<boolean>(false);
 const viewMode = signal<"grid" | "viewer" | "editor">("grid");
 
 const thumbUrlMap = signal<Record<string, string>>({});
@@ -164,6 +189,8 @@ const panStartPointer = signal<{ x: number; y: number }>({ x: 0, y: 0 });
 
 let initialized = false;
 let thumbPollTimer: number | undefined;
+let galleryPollTimer: number | undefined;
+let activeGalleryRequestId = 0;
 let deleteConfirmTimer: number | undefined;
 let viewerVideoSeekTimer: number | undefined;
 let viewerVideoDragging = false;
@@ -379,54 +406,122 @@ function prefetchImageNeighbors(items: ReadonlyArray<GalleryItem>, idx: number, 
   }
 }
 
+function clearGalleryPollTimer() {
+  if (galleryPollTimer !== undefined) {
+    clearTimeout(galleryPollTimer);
+    galleryPollTimer = undefined;
+  }
+}
+
+function invalidateGalleryRequests() {
+  clearGalleryPollTimer();
+  activeGalleryRequestId = 0;
+  galleryLoading.set(false);
+}
+
+interface GalleryAsyncRequestSpec {
+  folder: string;
+  query: string;
+  favOnly: boolean;
+  limit: number;
+  offset: number;
+  updateStatus: boolean;
+  onReady: (res: GalleryListResult) => void;
+}
+
+function requestGalleryAsync(spec: GalleryAsyncRequestSpec) {
+  clearGalleryPollTimer();
+  const token = parseJson<GalleryRequestToken>(
+    PixWitCore.requestGalleryList(spec.folder, spec.query, spec.favOnly, spec.limit, spec.offset),
+    { requestId: 0 },
+  );
+  if (!(token.requestId > 0)) {
+    activeGalleryRequestId = 0;
+    galleryLoading.set(false);
+    if (spec.updateStatus) galleryStatus.set("后台画廊索引不可用");
+    return;
+  }
+  const requestId = token.requestId;
+  activeGalleryRequestId = requestId;
+  galleryLoading.set(true);
+  if (spec.updateStatus) galleryStatus.set("正在后台索引当前文件夹...");
+
+  const fallbackResult: GalleryListResult = {
+    ok: false,
+    total: 0,
+    folder: spec.folder,
+    items: [],
+    elapsedMs: 0,
+    error: "读取画廊索引失败",
+  };
+  const poll = () => {
+    galleryPollTimer = undefined;
+    if (activeGalleryRequestId !== requestId) return;
+    const polled = parseJson<AsyncGalleryListResult>(PixWitCore.pollGalleryList(), {
+      ready: false,
+      inFlight: true,
+      requestId: 0,
+      syncMs: 0,
+      result: null,
+    });
+    if (activeGalleryRequestId !== requestId) return;
+    if (isLatestGalleryResponse(activeGalleryRequestId, polled.requestId, polled.ready, polled.inFlight)) {
+      galleryLoading.set(false);
+      spec.onReady(polled.result ?? fallbackResult);
+      return;
+    }
+    galleryPollTimer = setTimeout(poll, 24);
+  };
+  galleryPollTimer = setTimeout(poll, 24);
+}
+
 export function refreshGallery(
   folder = currentFolder(),
   query = searchQuery(),
   favOnly = favoritesOnly(),
 ) {
-  const res = parseJson<GalleryListResult>(
-    PixWitCore.queryGalleryFavorites(folder, query, favOnly, 400, 0),
-    {
-      ok: false,
-      total: 0,
-      folder,
-      items: [],
-      elapsedMs: 0,
-      error: "读取画廊索引失败",
+  requestGalleryAsync({
+    folder,
+    query,
+    favOnly,
+    limit: 400,
+    offset: 0,
+    updateStatus: true,
+    onReady: (res) => {
+      if (!res.ok) {
+        galleryStatus.set(res.error ?? "读取画廊失败");
+        return;
+      }
+      const imageItems = res.items.map((it) => ({ ...it, mediaKind: "image" as const }));
+      let items: GalleryItem[] = imageItems;
+      let videoCount = 0;
+      let total = res.total;
+
+      if (folder && !favOnly) {
+        const videos = listVideoEntriesForFolder(folder);
+        items = mergeFolderMediaItems(imageItems, videos, query);
+        videoCount = items.filter((it) => itemMediaKind(it) === "video").length;
+        total = Math.max(res.total + videoCount, items.length);
+      } else {
+        // History mode stays on the indexed SQLite order; annotate kinds only.
+        items = imageItems;
+      }
+
+      galleryItems.set(items);
+      galleryTotal.set(total);
+      galleryStatus.set(
+        videoCount > 0
+          ? `SQLite 索引耗时 ${res.elapsedMs.toFixed(1)} ms · 视频 ${videoCount} 项`
+          : `SQLite 索引耗时 ${res.elapsedMs.toFixed(1)} ms`,
+      );
+
+      thumbFailureMap.set({});
+      const initialPaths = items.slice(0, gridCols() * 5).map((it) => it.path);
+      if (initialPaths.length > 0) {
+        requestThumbnailsAsync(initialPaths);
+      }
     },
-  );
-  if (!res.ok) {
-    galleryStatus.set(res.error ?? "读取画廊失败");
-    return;
-  }
-  const imageItems = res.items.map((it) => ({ ...it, mediaKind: "image" as const }));
-  let items: GalleryItem[] = imageItems;
-  let videoCount = 0;
-  let total = res.total;
-
-  if (folder && !favOnly) {
-    const videos = listVideoEntriesForFolder(folder);
-    items = mergeFolderMediaItems(imageItems, videos, query);
-    videoCount = items.filter((it) => itemMediaKind(it) === "video").length;
-    total = Math.max(res.total + videoCount, items.length);
-  } else {
-    // History mode stays on the indexed SQLite order; annotate kinds only.
-    items = imageItems;
-  }
-
-  galleryItems.set(items);
-  galleryTotal.set(total);
-  galleryStatus.set(
-    videoCount > 0
-      ? `SQLite 索引耗时 ${res.elapsedMs.toFixed(1)} ms · 视频 ${videoCount} 项`
-      : `SQLite 索引耗时 ${res.elapsedMs.toFixed(1)} ms`,
-  );
-
-  thumbFailureMap.set({});
-  const initialPaths = items.slice(0, gridCols() * 5).map((it) => it.path);
-  if (initialPaths.length > 0) {
-    requestThumbnailsAsync(initialPaths);
-  }
+  });
 }
 
 function openImageInViewer(idx: number) {
@@ -588,31 +683,39 @@ export function openDirectMediaFile(rawPath: string, startSec = 0) {
   selectedIndex.set(0);
 
   if (!parentDir) return;
-  setTimeout(() => {
-    const imgRes = parseJson<GalleryListResult>(PixWitCore.listGalleryImages(parentDir, "", 1000, 0), {
-      ok: false,
-      total: 0,
-      folder: parentDir,
-      items: [],
-      elapsedMs: 0,
-    });
-    const imageItems = imgRes.ok ? imgRes.items : [];
-    const videoEntries = listVideoEntriesForFolder(parentDir);
-    if (imageItems.length === 0 && videoEntries.length === 0) return;
+  requestGalleryAsync({
+    folder: parentDir,
+    query: "",
+    favOnly: false,
+    limit: 1000,
+    offset: 0,
+    updateStatus: false,
+    onReady: (imgRes) => {
+      if (!imgRes.ok) return;
+      const imageItems = imgRes.items;
+      const videoEntries = listVideoEntriesForFolder(parentDir);
+      if (imageItems.length === 0 && videoEntries.length === 0) return;
 
-    const targetKey = normalizePathKey(filePath);
-    const merged = mergeFolderMediaItems(imageItems, videoEntries, "");
-    let idx = merged.findIndex((it) => normalizePathKey(it.path) === targetKey);
-    let items = merged;
-    if (idx < 0) {
-      items = [fallbackItem, ...merged];
-      idx = 0;
-    }
-    galleryItems.set(items);
-    galleryTotal.set(Math.max(imgRes.total, items.length));
-    selectedIndex.set(idx);
-    prefetchImageNeighbors(items, idx, [1, -1, 2]);
-  }, 0);
+      const targetKey = normalizePathKey(filePath);
+      const merged = mergeFolderMediaItems(imageItems, videoEntries, "");
+      let idx = merged.findIndex((it) => normalizePathKey(it.path) === targetKey);
+      let items = merged;
+      if (idx < 0) {
+        items = [fallbackItem, ...merged];
+        idx = 0;
+      }
+      const current = galleryItems()[selectedIndex()];
+      const currentKey = current ? normalizePathKey(current.path) : "";
+      if (currentKey && currentKey !== targetKey) {
+        const currentIdx = items.findIndex((it) => normalizePathKey(it.path) === currentKey);
+        if (currentIdx >= 0) idx = currentIdx;
+      }
+      galleryItems.set(items);
+      galleryTotal.set(Math.max(imgRes.total, items.length));
+      selectedIndex.set(idx);
+      prefetchImageNeighbors(items, idx, [1, -1, 2]);
+    },
+  });
 }
 
 export function openDirectImageFile(rawPath: string) {
@@ -1140,6 +1243,7 @@ function bindViewerWindowLifecycle() {
     viewerVideoRef = null;
     viewerVideoResumeSec.set(0);
     viewerVideoSeekGate = null;
+    invalidateGalleryRequests();
     if (thumbPollTimer !== undefined) {
       clearTimeout(thumbPollTimer);
       thumbPollTimer = undefined;
@@ -1158,6 +1262,7 @@ function bindViewerWindowLifecycle() {
 function closeViewerWindow() {
   stopViewerVideoPlayback();
   viewerVideoRef = null;
+  invalidateGalleryRequests();
   if (viewMode() === "editor") {
     cleanupEditorSession(true);
     viewMode.set("grid");
@@ -1680,12 +1785,18 @@ export function ViewerWindow() {
             empty={
               <View style={{ flex: 1, minHeight: 420, alignItems: "center", justifyContent: "center", gap: 8 }}>
                 <Text style={{ color: V.textPrimary, fontSize: 15, fontWeight: "600" }}>
-                  {searchQuery().trim() ? `未找到匹配「${searchQuery().trim()}」的图片或视频` : "当前目录暂无图片或视频"}
+                  {galleryLoading()
+                    ? "正在后台索引当前文件夹..."
+                    : searchQuery().trim()
+                      ? `未找到匹配「${searchQuery().trim()}」的图片或视频`
+                      : "当前目录暂无图片或视频"}
                 </Text>
                 <Text style={{ color: V.textSecondary, fontSize: 12 }}>
-                  {searchQuery().trim()
-                    ? "请尝试更换文件名/OCR 关键词，或清空搜索框"
-                    : "使用 Alt+W 截图后将自动录入 SQLite 索引，或直接拖入图片 / 视频 / 文件夹"}
+                  {galleryLoading()
+                    ? "目录扫描不会阻塞界面，完成后将自动显示结果"
+                    : searchQuery().trim()
+                      ? "请尝试更换文件名/OCR 关键词，或清空搜索框"
+                      : "使用 Alt+W 截图后将自动录入 SQLite 索引，或直接拖入图片 / 视频 / 文件夹"}
                 </Text>
               </View>
             }
