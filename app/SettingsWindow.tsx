@@ -16,6 +16,7 @@ import {
 import { openFolderPicker } from "./FolderPickerWindow";
 import { activeLocale, normalizeLocale, t, type AppLocale } from "./i18n";
 import { classifyMediaPath } from "./mediaKinds";
+import { resolveSettingsEscapeAction } from "./settingsWindowLogic";
 import {
   activeThemeId,
   activeThemeMode,
@@ -101,6 +102,18 @@ const captureShortcutInput = signal<string>(DEFAULT_CAPTURE_SHORTCUT);
 const shortcutRecording = signal<boolean>(false);
 const shortcutHint = signal<string>("");
 let settingsRootRef: ViewRef | null = null;
+
+/** Focuses the mounted settings root, retrying briefly while a new window attaches. */
+export function focusSettingsRoot(attempts = 4) {
+  if (settingsRootRef) {
+    settingsRootRef.focus();
+    return;
+  }
+  if (attempts > 0) {
+    setTimeout(() => focusSettingsRoot(attempts - 1), 20);
+  }
+}
+
 const assocEntries = signal<ExtAssocEntry[]>([
   { ext: ".png", registered: false, activeProgId: "", isSystemDefault: false },
   { ext: ".jpg", registered: false, activeProgId: "", isSystemDefault: false },
@@ -332,13 +345,18 @@ export function SettingsWindow() {
         settingsRootRef = node;
       }}
       focusable
+      captureKeys={["escape"]}
       onKeyDown={(e) => {
-        if (!shortcutRecording()) return;
         if (e.key === "Escape") {
-          shortcutRecording.set(false);
-          shortcutHint.set("");
+          if (resolveSettingsEscapeAction(shortcutRecording()) === "cancel-recording") {
+            shortcutRecording.set(false);
+            shortcutHint.set("");
+          } else if (isAvailable) {
+            Window.get("settings-window")?.close();
+          }
           return;
         }
+        if (!shortcutRecording()) return;
         const captured = shortcutFromKeyEvent(e);
         if (!captured) {
           shortcutHint.set("请同时按下 Ctrl / Alt / Shift / Win 与一个按键；Esc 取消");

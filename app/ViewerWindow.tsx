@@ -11,7 +11,6 @@ import {
   classifyMediaPath,
   extractMediaPathFromArgs,
   fileExtension,
-  isImagePath,
   type MediaKind,
 } from "./mediaKinds";
 import { cleanupEditorSession, handleEditorKeyDown, MediaEditorPanel, prepareEditorSession } from "./MediaEditor";
@@ -81,6 +80,7 @@ interface GalleryListResult {
 
 interface ThumbBatchResult {
   ready: Record<string, string>;
+  failed: string[];
   queued: number;
   pending: number;
 }
@@ -122,6 +122,7 @@ const galleryStatus = signal<string>("就绪");
 const viewMode = signal<"grid" | "viewer" | "editor">("grid");
 
 const thumbUrlMap = signal<Record<string, string>>({});
+const thumbFailureMap = signal<Record<string, boolean>>({});
 const gridCols = signal<number>(4);
 const selectedIndex = signal<number>(0);
 const viewerImage = signal<ViewerLoadResult | null>(null);
@@ -196,9 +197,27 @@ function normalizePathKey(p: string): string {
   return p.trim().replace(/\//g, "\\").toLowerCase();
 }
 
+export const GALLERY_GRID_PADDING = 16;
+export const GALLERY_GRID_GAP = 14;
+
+export function createGalleryGridContentStyle() {
+  return { padding: GALLERY_GRID_PADDING, gap: GALLERY_GRID_GAP };
+}
+
+export function createGalleryGridRowStyle() {
+  return { flexDirection: "row" as const, gap: GALLERY_GRID_GAP };
+}
+
+export function isThumbRequestablePath(path: string): boolean {
+  return classifyMediaPath(path) !== null;
+}
+
 export function computeGridColumns(viewportWidth: number): number {
   if (viewportWidth <= 0) return 4;
-  return Math.max(2, Math.min(6, Math.floor((viewportWidth - 28 + 12) / 240)));
+  return Math.max(
+    2,
+    Math.min(6, Math.floor((viewportWidth - GALLERY_GRID_PADDING * 2 + GALLERY_GRID_GAP) / 240)),
+  );
 }
 
 function parseJson<T>(raw: string, fallback: T): T {
@@ -224,21 +243,40 @@ export function groupItemsIntoRows(items: ReadonlyArray<GalleryItem>, cols = 4):
   return rows;
 }
 
+function emptyThumbBatch(): ThumbBatchResult {
+  return { ready: {}, failed: [], queued: 0, pending: 0 };
+}
+
+function applyThumbBatch(batch: ThumbBatchResult) {
+  const ready = batch.ready ?? {};
+  const readyKeys = Object.keys(ready);
+  if (readyKeys.length > 0) {
+    thumbUrlMap.update((prev) => ({ ...prev, ...ready }));
+    thumbFailureMap.update((prev) => {
+      const next = { ...prev };
+      for (const key of readyKeys) delete next[key];
+      return next;
+    });
+  }
+  const failed = Array.isArray(batch.failed) ? batch.failed.filter((path) => path && !(path in ready)) : [];
+  if (failed.length > 0) {
+    thumbFailureMap.update((prev) => {
+      const next = { ...prev };
+      for (const path of failed) next[path] = true;
+      return next;
+    });
+  }
+}
+
 function scheduleThumbPolling() {
   if (thumbPollTimer !== undefined) {
     return;
   }
   const tick = () => {
     thumbPollTimer = undefined;
-    const polled = parseJson<ThumbBatchResult>(PixWitCore.pollReadyThumbnails(), {
-      ready: {},
-      queued: 0,
-      pending: 0,
-    });
-    if (Object.keys(polled.ready).length > 0) {
-      thumbUrlMap.update((prev) => ({ ...prev, ...polled.ready }));
-    }
-    if (polled.pending > 0) {
+    const polled = parseJson<ThumbBatchResult>(PixWitCore.pollReadyThumbnails(), emptyThumbBatch());
+    applyThumbBatch(polled);
+    if ((polled.pending ?? 0) > 0) {
       thumbPollTimer = setTimeout(tick, 32);
     }
   };
@@ -247,18 +285,18 @@ function scheduleThumbPolling() {
 
 function requestThumbnailsAsync(paths: string[]) {
   const map = thumbUrlMap();
-  const missing = paths.filter((p) => p && isImagePath(p) && !map[p]);
+  const failedMap = thumbFailureMap();
+  const missing = Array.from(
+    new Set(paths.filter((p) => p && isThumbRequestablePath(p) && !map[p] && !failedMap[p])),
+  );
   if (missing.length === 0) return;
 
-  const res = parseJson<ThumbBatchResult>(PixWitCore.requestThumbnails(JSON.stringify(missing), 260), {
-    ready: {},
-    queued: 0,
-    pending: 0,
-  });
-  if (Object.keys(res.ready).length > 0) {
-    thumbUrlMap.update((prev) => ({ ...prev, ...res.ready }));
-  }
-  if (res.pending > 0) {
+  const res = parseJson<ThumbBatchResult>(
+    PixWitCore.requestThumbnails(JSON.stringify(missing), 260),
+    emptyThumbBatch(),
+  );
+  applyThumbBatch(res);
+  if ((res.pending ?? 0) > 0) {
     scheduleThumbPolling();
   }
 }
@@ -280,8 +318,8 @@ function listVideoEntriesForFolder(folder: string): VideoListEntry[] {
 /**
  * Merges folder images from SQLite with filesystem video entries. Images keep
  * their SQLite order/OCR query semantics; videos are filtered by filename and
- * sorted with images by modification time. Video entries never request image
- * thumbnails.
+ * sorted with images by modification time. Both media kinds lazily request
+ * cached thumbnails, with video covers generated on demand by the native worker.
  */
 export function mergeFolderMediaItems(
   imageItems: ReadonlyArray<GalleryItem>,
@@ -384,12 +422,10 @@ export function refreshGallery(
       : `SQLite 索引耗时 ${res.elapsedMs.toFixed(1)} ms`,
   );
 
-  const imagePaths = items
-    .filter((it) => itemMediaKind(it) === "image")
-    .slice(0, gridCols() * 5)
-    .map((i) => i.path);
-  if (imagePaths.length > 0) {
-    requestThumbnailsAsync(imagePaths);
+  thumbFailureMap.set({});
+  const initialPaths = items.slice(0, gridCols() * 5).map((it) => it.path);
+  if (initialPaths.length > 0) {
+    requestThumbnailsAsync(initialPaths);
   }
 }
 
@@ -1639,7 +1675,8 @@ export function ViewerWindow() {
               }
               requestThumbnailsAsync(paths);
             }}
-            style={{ flex: 1, padding: 14 }}
+            style={{ flex: 1 }}
+            contentStyle={createGalleryGridContentStyle()}
             empty={
               <View style={{ flex: 1, minHeight: 420, alignItems: "center", justifyContent: "center", gap: 8 }}>
                 <Text style={{ color: V.textPrimary, fontSize: 15, fontWeight: "600" }}>
@@ -1654,10 +1691,11 @@ export function ViewerWindow() {
             }
           >
             {(rowAccessor) => (
-              <View style={{ flexDirection: "row", gap: 12, marginBottom: 12 }}>
+              <View style={createGalleryGridRowStyle()}>
                 {() =>
                   rowAccessor().cells.map((cell) => {
                     const thumb = () => thumbUrlMap()[cell.item.path] ?? "";
+                    const thumbFailed = () => Boolean(thumbFailureMap()[cell.item.path]);
                     const kind = itemMediaKind(cell.item);
                     const extLabel = fileExtension(cell.item.path).toUpperCase() || (kind === "video" ? "VIDEO" : "IMAGE");
                     return (
@@ -1682,37 +1720,119 @@ export function ViewerWindow() {
                           style={{
                             flex: 1,
                             borderRadius: 6,
-                            backgroundColor: "rgba(0, 0, 0, 0.36)",
+                            backgroundColor: kind === "video" ? V.bgWell : "rgba(0, 0, 0, 0.36)",
                             alignItems: "center",
                             justifyContent: "center",
                             overflow: "hidden",
                           }}
                         >
                           {kind === "video" ? (
-                            <View style={{ alignItems: "center", justifyContent: "center", gap: 4 }}>
+                            thumb() ? (
+                              <View style={{ width: "100%", height: "100%" }}>
+                                <Image
+                                  src={thumb()}
+                                  style={{ width: "100%", height: "100%", objectFit: "cover" }}
+                                />
+                                <View
+                                  style={{
+                                    position: "absolute",
+                                    left: 6,
+                                    bottom: 6,
+                                    flexDirection: "row",
+                                    alignItems: "center",
+                                    gap: 4,
+                                    paddingLeft: 6,
+                                    paddingRight: 7,
+                                    paddingTop: 3,
+                                    paddingBottom: 3,
+                                    borderRadius: 10,
+                                    backgroundColor: "rgba(0, 0, 0, 0.64)",
+                                  }}
+                                >
+                                  <Text style={{ color: V.violetTint, fontSize: 9, marginLeft: 1 }}>▶</Text>
+                                  <Text style={{ color: V.textPrimary, fontSize: 10, fontWeight: "600" }}>
+                                    {extLabel}
+                                  </Text>
+                                </View>
+                                {(cell.item.durationSec ?? 0) > 0 ? (
+                                  <View
+                                    style={{
+                                      position: "absolute",
+                                      right: 6,
+                                      bottom: 6,
+                                      paddingLeft: 5,
+                                      paddingRight: 5,
+                                      paddingTop: 3,
+                                      paddingBottom: 3,
+                                      borderRadius: 6,
+                                      backgroundColor: "rgba(0, 0, 0, 0.64)",
+                                    }}
+                                  >
+                                    <Text
+                                      style={{
+                                        color: V.textPrimary,
+                                        fontSize: 10,
+                                        fontVariant: ["tabular-nums"],
+                                      }}
+                                    >
+                                      {formatPlaybackTime(cell.item.durationSec ?? 0)}
+                                    </Text>
+                                  </View>
+                                ) : null}
+                              </View>
+                            ) : (
                               <View
                                 style={{
-                                  width: 38,
-                                  height: 38,
-                                  borderRadius: 19,
-                                  backgroundColor: "rgba(139, 92, 246, 0.24)",
-                                  borderWidth: 1,
-                                  borderColor: V.borderViolet,
                                   alignItems: "center",
                                   justifyContent: "center",
+                                  gap: 5,
+                                  paddingLeft: 8,
+                                  paddingRight: 8,
                                 }}
                               >
-                                <Text style={{ color: V.violetTint, fontSize: 16, marginLeft: 2 }}>▶</Text>
+                                <View
+                                  style={{
+                                    width: 34,
+                                    height: 34,
+                                    borderRadius: 17,
+                                    backgroundColor: V.accentSoftBg,
+                                    borderWidth: 1,
+                                    borderColor: thumbFailed() ? V.borderHairline : V.borderViolet,
+                                    alignItems: "center",
+                                    justifyContent: "center",
+                                  }}
+                                >
+                                  <Text
+                                    style={{
+                                      color: thumbFailed() ? V.textSecondary : V.violetTint,
+                                      fontSize: 14,
+                                      marginLeft: 2,
+                                    }}
+                                  >
+                                    ▶
+                                  </Text>
+                                </View>
+                                <Text
+                                  style={{
+                                    color: V.textSecondary,
+                                    fontSize: 10.5,
+                                    numberOfLines: 1,
+                                    textOverflow: "ellipsis",
+                                  }}
+                                >
+                                  {thumbFailed() ? `${extLabel} · 暂无封面` : "正在生成封面..."}
+                                </Text>
                               </View>
-                              <Text style={{ color: V.textSecondary, fontSize: 10.5 }}>{`${extLabel} 视频`}</Text>
-                            </View>
+                            )
                           ) : thumb() ? (
                             <Image
                               src={thumb()}
                               style={{ width: "100%", height: "100%", objectFit: "contain" }}
                             />
                           ) : (
-                            <Text style={{ color: V.textSecondary, fontSize: 11 }}>生成缩略图...</Text>
+                            <Text style={{ color: V.textSecondary, fontSize: 11 }}>
+                              {thumbFailed() ? "缩略图不可用" : "生成缩略图..."}
+                            </Text>
                           )}
                         </View>
                         <View style={{ gap: 2 }}>
