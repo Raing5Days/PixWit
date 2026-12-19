@@ -171,7 +171,73 @@ pub struct AppSettings {
     pub locale: String,
 }
 
-pub fn normalize_capture_shortcut(raw: &str) -> String {
+/// Named non-letter keys accepted by the frontend `captureShortcut.ts` catalog.
+fn canonical_capture_key(raw: &str) -> Option<String> {
+    let k = raw.trim().to_ascii_lowercase();
+    if k.is_empty() {
+        return None;
+    }
+    if k.chars().count() == 1 && k.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return Some(k);
+    }
+    if let Some(rest) = k.strip_prefix('f')
+        && k.len() <= 3
+        && !rest.is_empty()
+        && rest.chars().all(|c| c.is_ascii_digit())
+        && rest.parse::<u32>().map(|n| (1..=24).contains(&n)).unwrap_or(false)
+    {
+        return Some(k);
+    }
+    let named = match k.as_str() {
+        "space" => "space",
+        "equal" | "numpadadd" => "plus",
+        "minus" | "numpadsubtract" => "minus",
+        "comma" => "comma",
+        "period" => "period",
+        "slash" => "slash",
+        "backslash" => "backslash",
+        "semicolon" => "semicolon",
+        "quote" => "quote",
+        "backquote" => "backquote",
+        "bracketleft" => "bracketleft",
+        "bracketright" => "bracketright",
+        _ => return None,
+    };
+    Some(named.to_owned())
+}
+
+fn reserved_capture_shortcut_reason(ctrl: bool, alt: bool, shift: bool, win: bool, key: &str) -> Option<&'static str> {
+    if alt && key == "f4" {
+        return Some("Alt+F4 是系统关闭窗口组合，不能用于截图");
+    }
+    if alt && !ctrl && key == "space" {
+        return Some("Alt+Space 是系统窗口菜单组合，不能用于截图");
+    }
+    if alt && !ctrl && key == "tab" {
+        return Some("Alt+Tab 是系统窗口切换组合，不能用于截图");
+    }
+    if ctrl && shift && key == "escape" {
+        return Some("Ctrl+Shift+Esc 是系统任务管理器组合，不能用于截图");
+    }
+    if win {
+        let os_reserved = matches!(
+            key,
+            "a" | "d" | "e" | "i" | "l" | "p" | "r" | "s" | "t" | "v" | "x" | "tab" | "space"
+                | "period" | "comma" | "minus" | "plus" | "bracketleft" | "bracketright"
+                | "backquote" | "semicolon" | "quote"
+        );
+        // Allow experimental Alt+Win+digit/test chords but refuse common
+        // Win+<letter> shell shortcuts that Windows intercepts globally.
+        if os_reserved && !(alt && key.len() == 1 && key.chars().all(|c| c.is_ascii_digit())) {
+            return Some("Win 组合多被 Windows 全局保留（开始菜单/桌面/截图等），请换用 Ctrl/Alt 组合");
+        }
+    }
+    None
+}
+
+/// Validates and canonicalizes a capture accelerator. Returns actionable errors
+/// shared (parity-tested) with the frontend settings recorder.
+pub fn validate_capture_shortcut(raw: &str) -> Result<String, String> {
     let parts: Vec<String> = raw
         .trim()
         .to_ascii_lowercase()
@@ -180,7 +246,7 @@ pub fn normalize_capture_shortcut(raw: &str) -> String {
         .filter(|p| !p.is_empty())
         .collect();
     if parts.is_empty() {
-        return default_capture_shortcut();
+        return Err("快捷键不能为空，需要至少一个修饰键加一个主键".to_owned());
     }
     let mut ctrl = false;
     let mut alt = false;
@@ -193,26 +259,28 @@ pub fn normalize_capture_shortcut(raw: &str) -> String {
             "alt" | "option" | "opt" => alt = true,
             "shift" => shift = true,
             "win" | "super" | "meta" | "cmd" | "command" => win = true,
-            _ => {
+            other => {
+                if other == "escape" || other == "esc" || other == "tab" || other == "delete" || other == "del" {
+                    return Err(format!("主键 {other} 是系统保留键或不受支持，请换用字母/数字/F1-F24/标点"));
+                }
+                let Some(canonical) = canonical_capture_key(other) else {
+                    return Err(format!("不支持的主键: {other}（支持字母、数字、F1-F24 与常用标点）"));
+                };
                 if key.is_some() {
-                    return default_capture_shortcut();
+                    return Err("只能包含一个主键（修饰键 + 单个主键）".to_owned());
                 }
-                let valid_single = p.len() == 1 && p.chars().all(|c| c.is_ascii_alphanumeric());
-                let valid_fn = p.starts_with('f')
-                    && p.len() <= 3
-                    && p[1..].parse::<u32>().map(|n| (1..=24).contains(&n)).unwrap_or(false);
-                if !valid_single && !valid_fn {
-                    return default_capture_shortcut();
-                }
-                key = Some(p);
+                key = Some(canonical);
             }
         }
     }
     let Some(key) = key else {
-        return default_capture_shortcut();
+        return Err("缺少主键，仅按修饰键不能作为截图快捷键".to_owned());
     };
     if !(ctrl || alt || shift || win) {
-        return default_capture_shortcut();
+        return Err("至少需要一个修饰键（Ctrl/Alt/Shift/Win），避免占用单个普通按键".to_owned());
+    }
+    if let Some(reason) = reserved_capture_shortcut_reason(ctrl, alt, shift, win, &key) {
+        return Err(reason.to_owned());
     }
     let mut out: Vec<&str> = Vec::new();
     if ctrl {
@@ -228,7 +296,11 @@ pub fn normalize_capture_shortcut(raw: &str) -> String {
         out.push("win");
     }
     out.push(&key);
-    out.join("+")
+    Ok(out.join("+"))
+}
+
+pub fn normalize_capture_shortcut(raw: &str) -> String {
+    validate_capture_shortcut(raw).unwrap_or_else(|_| default_capture_shortcut())
 }
 
 pub fn normalize_theme_mode(raw: &str) -> String {
@@ -256,8 +328,28 @@ fn default_theme_mode() -> String {
     "dark".to_owned()
 }
 
-fn default_locale() -> String {
+fn detect_system_locale() -> String {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Globalization::GetUserDefaultLocaleName;
+        let mut buf = [0u16; 128];
+        let len = unsafe { GetUserDefaultLocaleName(buf.as_mut_ptr(), buf.len() as i32) };
+        if len > 1 {
+            let name = String::from_utf16_lossy(&buf[..(len as usize - 1)]);
+            return normalize_locale(&name);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Ok(lang) = std::env::var("LANG") {
+            return normalize_locale(&lang);
+        }
+    }
     "zh-CN".to_owned()
+}
+
+fn default_locale() -> String {
+    detect_system_locale()
 }
 
 fn default_auto_copy() -> bool {
@@ -3783,6 +3875,8 @@ impl PixWitCore {
                     text: String::new(),
                     blocks: Vec::new(),
                     markdown: String::new(),
+                    layout: Vec::new(),
+                    figures: Vec::new(),
                     elapsed_ms: 0.0,
                     error: Some("内部状态锁异常".to_owned()),
                 })
@@ -3794,6 +3888,8 @@ impl PixWitCore {
                     text: String::new(),
                     blocks: Vec::new(),
                     markdown: String::new(),
+                    layout: Vec::new(),
+                    figures: Vec::new(),
                     elapsed_ms: 0.0,
                     error: Some("尚无截图".to_owned()),
                 })
@@ -3814,8 +3910,45 @@ impl PixWitCore {
         serde_json::to_string(&res).unwrap_or_default()
     }
 
-    /// Writes UTF-8 Markdown (no BOM) next to the source file using a unique
-    /// `<stem>_ocr*.md` sibling name.
+    /// Queues non-blocking local OCR (latest request wins) so the viewer UI
+    /// never blocks while PaddleOCR runs.
+    pub fn request_ocr_image_async(path: String, persist_to_history: bool) -> String {
+        let token = ocr::request_ocr_image_async(Path::new(path.trim()), persist_to_history);
+        serde_json::to_string(&token).unwrap_or_default()
+    }
+
+    /// Polls the background OCR worker for progress and the latest result.
+    pub fn poll_ocr_image() -> String {
+        serde_json::to_string(&ocr::poll_ocr_image()).unwrap_or_default()
+    }
+
+    /// Validates and canonicalizes a capture shortcut using the same key
+    /// catalog as `captureShortcut.ts`. Returns `{ok, shortcut, error}`.
+    pub fn validate_capture_shortcut(raw: String) -> String {
+        match validate_capture_shortcut(&raw) {
+            Ok(shortcut) => serde_json::json!({
+                "ok": true,
+                "shortcut": shortcut,
+                "error": null,
+            })
+            .to_string(),
+            Err(err) => serde_json::json!({
+                "ok": false,
+                "shortcut": load_app_settings_from_path(&settings_file_path()).capture_shortcut,
+                "error": err,
+            })
+            .to_string(),
+        }
+    }
+
+    /// Returns the Windows user preferred UI locale normalized to the app's
+    /// supported catalog (`zh-CN` / `en-US`).
+    pub fn get_system_locale() -> String {
+        detect_system_locale()
+    }
+
+    /// Writes UTF-8 Markdown (no BOM) atomically next to the source with a
+    /// unique `<stem>_ocr*.md` sibling name. Empty Markdown is rejected.
     pub fn export_ocr_markdown(path: String, markdown: String) -> String {
         #[derive(Serialize)]
         #[serde(rename_all = "camelCase")]
@@ -3833,46 +3966,241 @@ impl PixWitCore {
             })
             .unwrap_or_default();
         }
+        if markdown.trim().is_empty() {
+            return serde_json::to_string(&ExportMdResult {
+                ok: false,
+                output_path: String::new(),
+                message: "没有可导出的 OCR 内容".to_owned(),
+            })
+            .unwrap_or_default();
+        }
         let out_path = gallery::unique_sibling_path(src, "ocr", "md");
-        let result = match fs::write(&out_path, markdown.as_bytes()) {
+        let tmp_path = out_path.with_file_name(format!(
+            ".{}.pixwit-part-{}",
+            out_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "ocr.md".to_owned()),
+            std::process::id()
+        ));
+        let result = match fs::write(&tmp_path, markdown.as_bytes())
+            .and_then(|_| fs::rename(&tmp_path, &out_path))
+        {
             Ok(()) => ExportMdResult {
                 ok: true,
                 output_path: out_path.to_string_lossy().into_owned(),
                 message: "已导出 OCR Markdown".to_owned(),
             },
-            Err(e) => ExportMdResult {
-                ok: false,
-                output_path: String::new(),
-                message: format!("写入 Markdown 失败: {e}"),
-            },
+            Err(e) => {
+                let _ = fs::remove_file(&tmp_path);
+                ExportMdResult {
+                    ok: false,
+                    output_path: String::new(),
+                    message: format!("写入 Markdown 失败: {e}"),
+                }
+            }
         };
         serde_json::to_string(&result).unwrap_or_default()
+    }
+
+    /// Exports structured OCR Markdown with cropped figure assets in a unique
+    /// `<stem>_ocr*_assets` folder and appends relative image references.
+    pub fn export_ocr_document(path: String, markdown: String, figures_json: String) -> String {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct ExportDocResult {
+            ok: bool,
+            output_path: String,
+            assets: Vec<String>,
+            message: String,
+        }
+        let fail = |msg: String| {
+            serde_json::to_string(&ExportDocResult {
+                ok: false,
+                output_path: String::new(),
+                assets: Vec::new(),
+                message: msg,
+            })
+            .unwrap_or_default()
+        };
+        let src = Path::new(path.trim());
+        if !src.is_file() {
+            return fail(format!("源文件不存在: {}", path.trim()));
+        }
+        if markdown.trim().is_empty() {
+            return fail("没有可导出的 OCR 内容".to_owned());
+        }
+        let figures: Vec<ocr::OcrFigure> = if figures_json.trim().is_empty() {
+            Vec::new()
+        } else {
+            match serde_json::from_str(&figures_json) {
+                Ok(v) => v,
+                Err(e) => return fail(format!("图区块参数格式错误: {e}")),
+            }
+        };
+        let parent = src.parent().unwrap_or_else(|| Path::new("."));
+        let stem = src
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "image".to_owned());
+        let pid = std::process::id();
+        let mut assets_dir: Option<PathBuf> = None;
+        let mut assets: Vec<String> = Vec::new();
+        let mut refs = String::new();
+        if !figures.is_empty() {
+            let img = match image::open(src) {
+                Ok(i) => i,
+                Err(e) => return fail(format!("读取源图失败: {e}")),
+            };
+            let iw = img.width() as i32;
+            let ih = img.height() as i32;
+            let dir = (1..1000)
+                .map(|n| {
+                    let name = if n == 1 {
+                        format!("{stem}_ocr_assets")
+                    } else {
+                        format!("{stem}_ocr_assets_{n}")
+                    };
+                    parent.join(name)
+                })
+                .find(|p| !p.exists());
+            let Some(dir) = dir else {
+                return fail("无法分配图区块资产目录".to_owned());
+            };
+            if let Err(e) = fs::create_dir_all(&dir) {
+                return fail(format!("创建资产目录失败: {e}"));
+            }
+            assets_dir = Some(dir.clone());
+            let dir_name = dir
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let build = (|| -> Result<(Vec<String>, String), String> {
+                let mut built_assets = Vec::new();
+                let mut built_refs = String::new();
+                for (n, f) in figures.iter().enumerate() {
+                    let x = f.x.clamp(0, (iw - 1).max(0));
+                    let y = f.y.clamp(0, (ih - 1).max(0));
+                    let x2 = (f.x.saturating_add(f.width)).clamp(x + 1, iw.max(1));
+                    let y2 = (f.y.saturating_add(f.height)).clamp(y + 1, ih.max(1));
+                    let cw = x2 - x;
+                    let ch = y2 - y;
+                    if cw <= 0 || ch <= 0 {
+                        return Err(format!("图区块 {} 裁剪范围无效", f.index));
+                    }
+                    let crop = img.crop_imm(x as u32, y as u32, cw as u32, ch as u32);
+                    let file_name = format!("figure_{}.png", n + 1);
+                    let target = dir.join(&file_name);
+                    let tmp = dir.join(format!(".{file_name}.pixwit-part-{pid}"));
+                    crop.save_with_format(&tmp, image::ImageFormat::Png)
+                        .map_err(|e| format!("写入图区块 {} 失败: {e}", f.index))?;
+                    if let Err(e) = fs::rename(&tmp, &target) {
+                        let _ = fs::remove_file(&tmp);
+                        return Err(format!("提交图区块 {} 失败: {e}", f.index));
+                    }
+                    built_assets.push(target.to_string_lossy().into_owned());
+                    built_refs.push_str(&format!(
+                        "![图 {}](<{}/{}>)\n\n",
+                        f.index.max(1),
+                        dir_name,
+                        file_name
+                    ));
+                }
+                Ok((built_assets, built_refs))
+            })();
+            match build {
+                Ok((a, r)) => {
+                    assets = a;
+                    refs = r;
+                }
+                Err(e) => {
+                    if let Some(d) = assets_dir.take() {
+                        let _ = fs::remove_dir_all(d);
+                    }
+                    return fail(e);
+                }
+            }
+        }
+        let out_path = gallery::unique_sibling_path(src, "ocr", "md");
+        let out_name = out_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "ocr.md".to_owned());
+        let tmp_md = parent.join(format!(".{out_name}.pixwit-part-{pid}"));
+        let mut content = markdown;
+        if !refs.is_empty() {
+            content.push_str("\n\n## 图区块\n\n");
+            content.push_str(&refs);
+        }
+        let write_res = fs::write(&tmp_md, content.as_bytes())
+            .and_then(|_| fs::rename(&tmp_md, &out_path));
+        match write_res {
+            Ok(()) => {
+                let asset_count = assets.len();
+                serde_json::to_string(&ExportDocResult {
+                    ok: true,
+                    output_path: out_path.to_string_lossy().into_owned(),
+                    assets,
+                    message: if asset_count == 0 {
+                        "已导出 OCR Markdown".to_owned()
+                    } else {
+                        format!("已导出 OCR Markdown 与 {asset_count} 个图区块")
+                    },
+                })
+                .unwrap_or_default()
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&tmp_md);
+                if let Some(d) = assets_dir.take() {
+                    let _ = fs::remove_dir_all(d);
+                }
+                fail(format!("写入 Markdown 失败: {e}"))
+            }
+        }
     }
 
     /// Rectifies a convex quadrilateral (TL, TR, BR, BL) to a rectangular image
     /// saved as a `_warp` sibling next to the source.
     pub fn perspective_image_file(path: String, corners_json: String) -> String {
-        let res = match serde_json::from_str::<Vec<perspective::Point>>(&corners_json) {
-            Ok(points) if points.len() == 4 => {
-                let corners = [points[0], points[1], points[2], points[3]];
-                perspective::perspective_image_file(Path::new(path.trim()), &corners)
-            }
-            Ok(_) => perspective::PerspectiveResult {
+        let res = match perspective::parse_quad_json(&corners_json) {
+            Ok(corners) => perspective::perspective_image_file(Path::new(path.trim()), &corners),
+            Err(message) => perspective::PerspectiveResult {
                 ok: false,
                 output_path: String::new(),
                 width: 0,
                 height: 0,
-                message: "透视校正需要恰好 4 个角点".to_owned(),
-            },
-            Err(e) => perspective::PerspectiveResult {
-                ok: false,
-                output_path: String::new(),
-                width: 0,
-                height: 0,
-                message: format!("角点 JSON 无效: {e}"),
+                message,
             },
         };
         serde_json::to_string(&res).unwrap_or_default()
+    }
+
+    /// Queues non-blocking perspective rectification (latest request wins).
+    pub fn request_perspective_async(path: String, corners_json: String) -> String {
+        match perspective::parse_quad_json(&corners_json) {
+            Ok(corners) => {
+                let token = perspective::request_perspective_async(Path::new(path.trim()), corners);
+                serde_json::to_string(&token).unwrap_or_default()
+            }
+            Err(message) => serde_json::to_string(&perspective::AsyncPerspectiveResult {
+                ready: true,
+                in_flight: false,
+                request_id: 0,
+                result: Some(perspective::PerspectiveResult {
+                    ok: false,
+                    output_path: String::new(),
+                    width: 0,
+                    height: 0,
+                    message,
+                }),
+            })
+            .unwrap_or_default(),
+        }
+    }
+
+    /// Polls the background perspective worker.
+    pub fn poll_perspective() -> String {
+        serde_json::to_string(&perspective::poll_perspective()).unwrap_or_default()
     }
 
     /// Sends an image to the Windows default print handler.
@@ -3881,10 +4209,33 @@ impl PixWitCore {
         serde_json::to_string(&res).unwrap_or_default()
     }
 
+    /// Queues non-blocking print handling (ShellExecuteW `/w` shell wait never
+    /// blocks the viewer UI thread).
+    pub fn request_print_async(path: String) -> String {
+        let token = perspective::request_print_async(Path::new(path.trim()));
+        serde_json::to_string(&token).unwrap_or_default()
+    }
+
+    /// Polls the background print worker.
+    pub fn poll_print() -> String {
+        serde_json::to_string(&perspective::poll_print()).unwrap_or_default()
+    }
+
     /// Offline image insight (dimensions/format/palette + OCR Markdown).
     pub fn analyze_image_locally(path: String) -> String {
         let res = gallery::analyze_image_locally(Path::new(path.trim()));
         serde_json::to_string(&res).unwrap_or_default()
+    }
+
+    /// Queues non-blocking offline image insight (latest request wins).
+    pub fn request_image_insight_async(path: String) -> String {
+        let token = gallery::request_image_insight_async(Path::new(path.trim()));
+        serde_json::to_string(&token).unwrap_or_default()
+    }
+
+    /// Polls the background image insight worker.
+    pub fn poll_image_insight() -> String {
+        serde_json::to_string(&gallery::poll_image_insight()).unwrap_or_default()
     }
 
     /// Copies UTF-8 text into the Win32 clipboard (`CF_UNICODETEXT`).
@@ -4027,6 +4378,56 @@ impl PixWitCore {
             duration_sec,
         );
         serde_json::to_string(&res).unwrap_or_default()
+    }
+
+    /// Queues non-blocking timeline extraction (keyframes + waveform peaks;
+    /// latest request wins) so long videos never block the editor UI thread.
+    pub fn request_video_timeline_async(path: String, duration_sec: f64) -> String {
+        let res = media::request_video_timeline_async(
+            std::path::Path::new(path.trim()),
+            duration_sec,
+        );
+        serde_json::to_string(&res).unwrap_or_default()
+    }
+
+    /// Polls background video timeline extraction status and its latest result.
+    pub fn poll_video_timeline() -> String {
+        serde_json::to_string(&media::poll_video_timeline()).unwrap_or_default()
+    }
+
+    /// Queues non-blocking GIF frame decoding with small PNG preview data URLs.
+    pub fn request_gif_frames_async(path: String) -> String {
+        let res = media::request_gif_frames_async(std::path::Path::new(path.trim()));
+        serde_json::to_string(&res).unwrap_or_default()
+    }
+
+    /// Polls background GIF frame decoding status and decoded frames.
+    pub fn poll_gif_frames() -> String {
+        serde_json::to_string(&media::poll_gif_frames()).unwrap_or_default()
+    }
+
+    /// Starts asynchronous frame-by-frame GIF re-encoding (reorder/duplicate/
+    /// delete/per-frame delay) into an atomically promoted output GIF.
+    pub fn start_gif_frame_export(request_json: String) -> String {
+        let req = match serde_json::from_str::<media::GifEditRequest>(&request_json) {
+            Ok(r) => r,
+            Err(err) => {
+                let fail = media::GifEditStatus {
+                    ok: false,
+                    active: false,
+                    output_path: String::new(),
+                    frame_count: 0,
+                    message: format!("GIF 导出参数格式错误: {err}"),
+                };
+                return serde_json::to_string(&fail).unwrap_or_default();
+            }
+        };
+        serde_json::to_string(&media::start_gif_frame_export(req)).unwrap_or_default()
+    }
+
+    /// Polls the active or most recent GIF frame-export job status.
+    pub fn get_gif_frame_export_status() -> String {
+        serde_json::to_string(&media::get_gif_frame_export_status()).unwrap_or_default()
     }
 
     /// Extracts evenly spaced JPEG thumbnails across the video for the timeline filmstrip.
@@ -4341,7 +4742,26 @@ impl PixWitCore {
             }
         };
         let normalized_theme = theme_icon::normalize_theme_id(&parsed.theme_id).to_owned();
-        let normalized_shortcut = normalize_capture_shortcut(&parsed.capture_shortcut);
+        let normalized_shortcut = match validate_capture_shortcut(&parsed.capture_shortcut) {
+            Ok(s) => s,
+            Err(reason) => {
+                return serde_json::to_string(&SaveSettingsResult {
+                    ok: false,
+                    effective_history_dir: history_dir().to_string_lossy().into_owned(),
+                    record_fps: parsed.record_fps.clamp(10, 60),
+                    auto_copy_on_capture: parsed.auto_copy_on_capture,
+                    show_floating_capsule: parsed.show_floating_capsule,
+                    record_system_audio: parsed.record_system_audio,
+                    record_mic_audio: parsed.record_mic_audio,
+                    theme_id: theme_icon::normalize_theme_id(&parsed.theme_id).to_owned(),
+                    capture_shortcut: load_app_settings_from_path(&settings_file_path()).capture_shortcut,
+                    theme_mode: normalize_theme_mode(&parsed.theme_mode),
+                    locale: normalize_locale(&parsed.locale),
+                    message: format!("快捷键无效，未保存设置：{reason}"),
+                })
+                .unwrap_or_default();
+            }
+        };
         let normalized_mode = normalize_theme_mode(&parsed.theme_mode);
         let normalized_locale = normalize_locale(&parsed.locale);
         let normalized_settings = AppSettings {
@@ -4616,6 +5036,19 @@ mod tests {
         assert_eq!(reloaded.locale, "en-US");
         assert_eq!(normalize_capture_shortcut("w"), "alt+w");
         assert_eq!(normalize_capture_shortcut("alt+ctrl+2"), "ctrl+alt+2");
+        assert_eq!(validate_capture_shortcut("Shift+Ctrl+P"), Ok("ctrl+shift+p".to_owned()));
+        assert_eq!(validate_capture_shortcut("win+alt+9"), Ok("alt+win+9".to_owned()));
+        assert_eq!(validate_capture_shortcut("alt+numpadadd"), Ok("alt+plus".to_owned()));
+        assert_eq!(validate_capture_shortcut("ctrl+alt+space"), Ok("ctrl+alt+space".to_owned()));
+        assert_eq!(normalize_capture_shortcut("ctrl+alt+comma"), "ctrl+alt+comma");
+        assert!(validate_capture_shortcut("alt+f4").is_err());
+        assert!(validate_capture_shortcut("alt+space").is_err());
+        assert!(validate_capture_shortcut("win+e").is_err());
+        assert!(validate_capture_shortcut("ctrl+shift+escape").is_err());
+        assert!(validate_capture_shortcut("ctrl+alt").is_err());
+        assert!(validate_capture_shortcut("ctrl+a+b").is_err());
+        assert!(validate_capture_shortcut("a").is_err());
+        assert_eq!(normalize_capture_shortcut("alt+f4"), "alt+w");
         assert_eq!(normalize_theme_mode("system"), "system");
         assert_eq!(normalize_theme_mode("bogus"), "dark");
 
@@ -4627,6 +5060,73 @@ mod tests {
         let reloaded_fallback = load_app_settings_from_path(&cfg);
         assert_eq!(reloaded_fallback.theme_id, "violet");
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_export_ocr_document_crops_figures_and_rejects_empty() {
+        let base = std::env::temp_dir().join("pixwit_export_ocr_document_test");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let src = base.join("page.png");
+        let mut img = image::RgbaImage::from_pixel(200, 150, image::Rgba([250, 250, 250, 255]));
+        for y in 30..70 {
+            for x in 20..80 {
+                img.put_pixel(x, y, image::Rgba([220, 40, 40, 255]));
+            }
+        }
+        img.save(&src).unwrap();
+
+        let empty = PixWitCore::export_ocr_document(
+            src.to_string_lossy().into_owned(),
+            "   ".to_owned(),
+            "[]".to_owned(),
+        );
+        let empty_json: serde_json::Value = serde_json::from_str(&empty).unwrap();
+        assert_eq!(empty_json["ok"], false);
+
+        let figures = r#"[{"index":1,"x":20,"y":30,"width":60,"height":40,"areaRatio":0.08}]"#;
+        let out = PixWitCore::export_ocr_document(
+            src.to_string_lossy().into_owned(),
+            "# 标题\n\n正文".to_owned(),
+            figures.to_owned(),
+        );
+        let json: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(json["ok"], true, "out={out}");
+        let output_path = PathBuf::from(json["outputPath"].as_str().unwrap());
+        assert!(output_path.is_file());
+        let md = fs::read_to_string(&output_path).unwrap();
+        assert!(!md.starts_with('\u{feff}'));
+        assert!(md.contains("![图 1](<page_ocr_assets/figure_1.png>)"), "md={md}");
+        let assets = json["assets"].as_array().unwrap();
+        assert_eq!(assets.len(), 1);
+        let asset = PathBuf::from(assets[0].as_str().unwrap());
+        let cropped = image::open(&asset).expect("cropped figure readable");
+        assert_eq!((cropped.width(), cropped.height()), (60, 40));
+        let px = cropped.to_rgba8().get_pixel(5, 5).0;
+        assert!(px[0] > 180 && px[1] < 90, "px={px:?}");
+
+        // A second export must allocate unique sibling names.
+        let out2 = PixWitCore::export_ocr_document(
+            src.to_string_lossy().into_owned(),
+            "正文二".to_owned(),
+            figures.to_owned(),
+        );
+        let json2: serde_json::Value = serde_json::from_str(&out2).unwrap();
+        assert_eq!(json2["ok"], true, "out2={out2}");
+        assert_ne!(json2["outputPath"], json["outputPath"]);
+        assert_ne!(json2["assets"][0], json["assets"][0]);
+
+        let sys_locale = PixWitCore::get_system_locale();
+        assert!(sys_locale == "zh-CN" || sys_locale == "en-US", "locale={sys_locale}");
+        let validation: serde_json::Value =
+            serde_json::from_str(&PixWitCore::validate_capture_shortcut("Shift+Ctrl+P".to_owned()))
+                .unwrap();
+        assert_eq!(validation["ok"], true);
+        assert_eq!(validation["shortcut"], "ctrl+shift+p");
+        let bad: serde_json::Value =
+            serde_json::from_str(&PixWitCore::validate_capture_shortcut("alt+f4".to_owned())).unwrap();
+        assert_eq!(bad["ok"], false);
         let _ = fs::remove_dir_all(&base);
     }
 

@@ -9,12 +9,16 @@ import folderIcon from "./assets/icons/folder.svg";
 import {
   activeCaptureShortcut,
   captureShortcutKeycaps,
+  captureShortcutStatus,
   DEFAULT_CAPTURE_SHORTCUT,
   normalizeCaptureShortcut,
+  setCaptureShortcutRecordingActive,
+  setCaptureShortcutStatus,
   shortcutFromKeyEvent,
+  validateCaptureShortcut,
 } from "./captureShortcut";
 import { openFolderPicker } from "./FolderPickerWindow";
-import { activeLocale, normalizeLocale, t, type AppLocale } from "./i18n";
+import { activeLocale, normalizeLocale, t, tr, type AppLocale } from "./i18n";
 import { classifyMediaPath } from "./mediaKinds";
 import { resolveSettingsEscapeAction } from "./settingsWindowLogic";
 import {
@@ -88,7 +92,7 @@ interface RuntimeDiagnostics {
 const runtimeDiag = signal<RuntimeDiagnostics | null>(null);
 
 const assocDirty = signal<boolean>(false);
-const settingsStatus = signal<string>("所有更改已自动保存");
+const settingsStatus = signal<string>("");
 
 const launchAtLogin = signal<boolean>(false);
 const historyDirInput = signal<string>("");
@@ -157,6 +161,10 @@ function refreshAssocStatus(): FileAssocStatus {
 }
 
 export function loadPreferences() {
+  let systemLocale = "zh-CN";
+  try {
+    systemLocale = normalizeLocale(PixWitCore.getSystemLocale());
+  } catch {}
   const payload = parseJson<SettingsPayload>(PixWitCore.getSettings(), {
     historyDir: "",
     effectiveHistoryDir: "",
@@ -168,7 +176,7 @@ export function loadPreferences() {
     themeId: "violet",
     captureShortcut: DEFAULT_CAPTURE_SHORTCUT,
     themeMode: "dark",
-    locale: "zh-CN",
+    locale: systemLocale,
   });
   historyDirInput.set(payload.historyDir);
   effectiveHistoryDir.set(payload.effectiveHistoryDir);
@@ -181,11 +189,14 @@ export function loadPreferences() {
   captureShortcutInput.set(normalizedShortcut);
   activeCaptureShortcut.set(normalizedShortcut);
   activeLocale.set(normalizeLocale(payload.locale));
+  settingsStatus.set(t("settings.saved"));
   const mode = normalizeThemeMode(payload.themeMode);
   applyThemeMode(mode, { syncNative: false });
   applyAppTheme(normalizeThemeId(payload.themeId), { syncNative: true });
   shortcutRecording.set(false);
+  setCaptureShortcutRecordingActive(false);
   shortcutHint.set("");
+  setCaptureShortcutStatus(null);
 
   refreshAssocStatus();
 
@@ -212,6 +223,17 @@ export function isFloatingCapsuleEnabled(): boolean {
 }
 
 function persistSettingsNow(hintText?: string) {
+  const shortcutValidation = validateCaptureShortcut(captureShortcutInput());
+  if (!shortcutValidation.ok) {
+    const msg = shortcutValidation.error ?? tr("截图快捷键无效", "Invalid capture shortcut");
+    shortcutHint.set(msg);
+    settingsStatus.set(msg);
+    setCaptureShortcutStatus({ kind: "error", message: msg });
+    return;
+  }
+  if (shortcutValidation.shortcut !== captureShortcutInput()) {
+    captureShortcutInput.set(shortcutValidation.shortcut);
+  }
   const res = parseJson<SaveSettingsResult>(
     PixWitCore.saveSettings(
       JSON.stringify({
@@ -239,7 +261,7 @@ function persistSettingsNow(hintText?: string) {
       captureShortcut: captureShortcutInput(),
       themeMode: activeThemeMode(),
       locale: activeLocale(),
-      message: "保存失败",
+      message: tr("保存失败", "Save failed"),
     },
   );
   if (res.ok) {
@@ -254,9 +276,28 @@ function persistSettingsNow(hintText?: string) {
       captureShortcutInput.set(applied);
       activeCaptureShortcut.set(applied);
     }
+    if (res.themeMode) {
+      applyThemeMode(normalizeThemeMode(res.themeMode), { syncNative: false });
+    }
+    if (res.themeId) {
+      applyAppTheme(normalizeThemeId(res.themeId), { syncNative: true });
+    }
     if (res.locale) activeLocale.set(normalizeLocale(res.locale));
+    settingsStatus.set(hintText ?? res.message);
+    if (res.captureShortcut && normalizeCaptureShortcut(res.captureShortcut) !== res.captureShortcut) {
+      shortcutHint.set(tr(
+        `快捷键已规范为 ${captureShortcutKeycaps(normalizeCaptureShortcut(res.captureShortcut)).join("+")}`,
+        `Shortcut normalized to ${captureShortcutKeycaps(normalizeCaptureShortcut(res.captureShortcut)).join("+")}`,
+      ));
+    }
+  } else {
+    settingsStatus.set(res.message);
+    const validation = validateCaptureShortcut(captureShortcutInput());
+    if (!validation.ok) {
+      shortcutHint.set(validation.error ?? res.message);
+      setCaptureShortcutStatus({ kind: "error", message: validation.error ?? res.message });
+    }
   }
-  settingsStatus.set(hintText && res.ok ? hintText : res.message);
 }
 
 /** Persists a fallback capture shortcut chosen by the main process after a
@@ -274,67 +315,90 @@ async function handleToggleLaunchAtLogin() {
   try {
     await Application.setLaunchAtLogin(next);
     launchAtLogin.set(next);
-    settingsStatus.set(next ? "已开启开机自启动" : "已关闭开机自启动");
+    settingsStatus.set(next ? tr("已开启开机自启动", "Launch at login enabled") : tr("已关闭开机自启动", "Launch at login disabled"));
   } catch {
-    settingsStatus.set("当前为开发运行态，正式打包安装后生效");
+    settingsStatus.set(tr("当前为开发运行态，正式打包安装后生效", "Unavailable in dev runtime; works in packaged builds"));
   }
 }
 
+let settingsBoundWindow: unknown = null;
+let settingsCloseUnsubscribe: (() => void) | null = null;
+
+function bindSettingsWindowLifecycle() {
+  if (!isAvailable) return;
+  const win = Window.get("settings-window");
+  if (!win || settingsBoundWindow === win) return;
+  settingsCloseUnsubscribe?.();
+  settingsBoundWindow = win;
+  settingsCloseUnsubscribe = win.on("close", () => {
+    shortcutRecording.set(false);
+    setCaptureShortcutRecordingActive(false);
+    shortcutHint.set("");
+    setCaptureShortcutStatus(null);
+    settingsRootRef = null;
+  });
+}
+
 function PillSwitch(props: { checked: () => boolean; label: string; onToggle: () => void }) {
-  const S = getTheme();
-  const on = () => props.checked();
-  return (
-    <Button
-      onPress={props.onToggle}
-      accessibilityLabel={props.label}
-      style={{
-        width: 36,
-        height: 20,
-        borderRadius: 999,
-        padding: 2,
-        backgroundColor: on() ? S.accentSolid : S.trackOff,
-        borderWidth: 1,
-        borderColor: on() ? S.borderActiveViolet : "rgba(255, 255, 255, 0.10)",
-        flexDirection: "row",
-        alignItems: "center",
-        justifyContent: on() ? "flex-end" : "flex-start",
-      }}
-    >
-      <View
+  return (() => {
+    const S = getTheme();
+    const on = () => props.checked();
+    return (
+      <Button
+        onPress={props.onToggle}
+        accessibilityLabel={props.label}
         style={{
-          width: 14,
-          height: 14,
+          width: 36,
+          height: 20,
           borderRadius: 999,
-          backgroundColor: "#FFFFFF",
+          padding: 2,
+          backgroundColor: on() ? S.accentSolid : S.trackOff,
+          borderWidth: 1,
+          borderColor: on() ? S.borderActiveViolet : S.borderHairline,
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: on() ? "flex-end" : "flex-start",
         }}
-      />
-    </Button>
-  );
+      >
+        <View
+          style={{
+            width: 14,
+            height: 14,
+            borderRadius: 999,
+            backgroundColor: S.textOnAccent,
+          }}
+        />
+      </Button>
+    );
+  })();
 }
 
 function SettingRow(props: { title: string; desc: string; right: JSX.Element }) {
-  const S = getTheme();
-  return (
-    <View
-      style={{
-        flexDirection: "row",
-        alignItems: "center",
-        justifyContent: "space-between",
-        gap: 16,
-        paddingTop: 12,
-        paddingBottom: 12,
-      }}
-    >
-      <View style={{ flex: 1, gap: 3 }}>
-        <Text style={{ color: S.textPrimary, fontSize: 13, fontWeight: "500" }}>{props.title}</Text>
-        <Text style={{ color: S.textSecondary, fontSize: 11.5, lineHeight: 16 }}>{props.desc}</Text>
+  return (() => {
+    const S = getTheme();
+    return (
+      <View
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 16,
+          paddingTop: 12,
+          paddingBottom: 12,
+        }}
+      >
+        <View style={{ flex: 1, gap: 3 }}>
+          <Text style={{ color: S.textPrimary, fontSize: 13, fontWeight: "500" }}>{props.title}</Text>
+          <Text style={{ color: S.textSecondary, fontSize: 11.5, lineHeight: 16 }}>{props.desc}</Text>
+        </View>
+        {props.right}
       </View>
-      {props.right}
-    </View>
-  );
+    );
+  })();
 }
 
 export function SettingsWindow() {
+  bindSettingsWindowLifecycle();
   return (
     <View style={{ flex: 1 }}>
       {(() => {
@@ -350,7 +414,9 @@ export function SettingsWindow() {
         if (e.key === "Escape") {
           if (resolveSettingsEscapeAction(shortcutRecording()) === "cancel-recording") {
             shortcutRecording.set(false);
+            setCaptureShortcutRecordingActive(false);
             shortcutHint.set("");
+            setCaptureShortcutStatus({ kind: "info", message: tr("已取消录制，保留当前快捷键", "Recording cancelled; current shortcut kept") });
           } else if (isAvailable) {
             Window.get("settings-window")?.close();
           }
@@ -359,14 +425,30 @@ export function SettingsWindow() {
         if (!shortcutRecording()) return;
         const captured = shortcutFromKeyEvent(e);
         if (!captured) {
-          shortcutHint.set("请同时按下 Ctrl / Alt / Shift / Win 与一个按键；Esc 取消");
+          shortcutHint.set(tr("请同时按下 Ctrl / Alt / Shift / Win 与一个按键；Esc 取消", "Hold Ctrl / Alt / Shift / Win with another key; Esc cancels"));
           return;
         }
-        const normalized = normalizeCaptureShortcut(captured);
+        const validation = validateCaptureShortcut(captured);
+        if (!validation.ok) {
+          const msg = validation.error ?? tr("该快捷键不可用，请换一个组合", "Shortcut unavailable; try another combination");
+          shortcutHint.set(tr(
+            `${msg}（仍在录制，可继续按新组合或 Esc 取消）`,
+            `${msg} (still recording; press another combination or Esc)`,
+          ));
+          setCaptureShortcutStatus({ kind: "error", message: msg });
+          return;
+        }
+        const normalized = validation.shortcut;
         captureShortcutInput.set(normalized);
+        activeCaptureShortcut.set(normalized);
         shortcutRecording.set(false);
+        setCaptureShortcutRecordingActive(false);
         shortcutHint.set("");
-        persistSettingsNow(`已更新截图快捷键为 ${captureShortcutKeycaps(normalized).join("+")}`);
+        setCaptureShortcutStatus({ kind: "info", message: tr("正在注册新快捷键…", "Registering new shortcut...") });
+        persistSettingsNow(tr(
+          `已保存截图快捷键为 ${captureShortcutKeycaps(normalized).join("+")}，正在注册`,
+          `Saved capture shortcut ${captureShortcutKeycaps(normalized).join("+")}; registering`,
+        ));
       }}
       style={{
         flex: 1,
@@ -401,7 +483,7 @@ export function SettingsWindow() {
           onPress={() => {
             if (isAvailable) Window.get("settings-window")?.close();
           }}
-          accessibilityLabel="关闭设置"
+          accessibilityLabel={t("settings.closeAria")}
           hoverStyle={{ backgroundColor: S.ghostHover }}
           style={{
             width: 28,
@@ -439,7 +521,7 @@ export function SettingsWindow() {
               <Image src={S.brandIcon} style={{ width: 32, height: 32 }} />
               <View style={{ flex: 1, gap: 2 }}>
                 <Text style={{ color: S.textPrimary, fontSize: 13, fontWeight: "600" }}>
-                  {t("settings.theme.title").replace("%{name}", S.name)}
+                  {t("settings.theme.title").replace("%{name}", t(`theme.${activeThemeId()}`))}
                 </Text>
                 <Text style={{ color: S.textSecondary, fontSize: 11.5, lineHeight: 16 }}>
                   {t("settings.theme.desc")}
@@ -448,14 +530,18 @@ export function SettingsWindow() {
             </View>
 
             <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
-              {THEME_LIST.map((t) => {
-                const active = activeThemeId() === t.id;
+              {THEME_LIST.map((themeItem) => {
+                const active = activeThemeId() === themeItem.id;
                 return (
                   <Button
                     onPress={() => {
-                      applyAppTheme(t.id);
-                      persistSettingsNow(`已切换为「${t.name}」主题并更新图标`);                    }}
-                    accessibilityLabel={`主题 ${t.name}`}
+                      applyAppTheme(themeItem.id);
+                      persistSettingsNow(tr(
+                        `已切换为「${t(`theme.${themeItem.id}`)}」主题并更新图标`,
+                        `Switched to ${t(`theme.${themeItem.id}`)} theme and updated icons`,
+                      ));
+                    }}
+                    accessibilityLabel={t(`theme.${themeItem.id}`)}
                     hoverStyle={{ backgroundColor: active ? S.accentSegBg : S.bgSubtle }}
                     style={{
                       height: 30,
@@ -475,7 +561,7 @@ export function SettingsWindow() {
                         width: 11,
                         height: 11,
                         borderRadius: 999,
-                        backgroundColor: t.swatch,
+                        backgroundColor: themeItem.swatch,
                         borderWidth: 1,
                         borderColor: S.borderCard,
                       }}
@@ -487,7 +573,7 @@ export function SettingsWindow() {
                         fontWeight: active ? "600" : "500",
                       }}
                     >
-                      {t.name}
+                      {t(`theme.${themeItem.id}`)}
                     </Text>
                   </Button>
                 );
@@ -515,7 +601,10 @@ export function SettingsWindow() {
                     <Button
                       onPress={() => {
                         applyThemeMode(mode, { syncNative: false });
-                        persistSettingsNow(`外观模式已切换为「${t(`settings.mode.${mode}`)}」`);
+                        persistSettingsNow(tr(
+                          `外观模式已切换为「${t(`settings.mode.${mode}`)}」`,
+                          `Appearance mode: ${t(`settings.mode.${mode}`)}`,
+                        ));
                       }}
                       accessibilityLabel={t(`settings.mode.${mode}`)}
                       hoverStyle={{ backgroundColor: active ? S.accentSegBg : S.ghostHover }}
@@ -556,7 +645,7 @@ export function SettingsWindow() {
                     <Button
                       onPress={() => {
                         activeLocale.set(loc);
-                        persistSettingsNow(loc === "en-US" ? "Language: English" : "界面语言：简体中文");
+                        persistSettingsNow(tr("界面语言：简体中文", "Language: English"));
                       }}
                       accessibilityLabel={t(loc === "zh-CN" ? "settings.language.zh" : "settings.language.en")}
                       hoverStyle={{ backgroundColor: active ? S.accentSegBg : S.ghostHover }}
@@ -585,7 +674,7 @@ export function SettingsWindow() {
         {/* 分组一：常规与桌面入口 */}
         <View style={{ gap: 7 }}>
           <Text style={{ color: S.textSection, fontSize: 11, fontWeight: "600", letterSpacing: 0.4, paddingLeft: 4 }}>
-            常规与桌面入口
+             {t("settings.general")}
           </Text>
           <View
             style={{
@@ -614,7 +703,9 @@ export function SettingsWindow() {
                       if (next) Window.get("main")?.show();
                       else Window.get("main")?.hide();
                     }
-                    persistSettingsNow(next ? "已开启悬浮胶囊" : "已关闭悬浮胶囊，不再自动弹出");
+                    persistSettingsNow(next
+                      ? tr("已开启悬浮胶囊", "Floating capsule enabled")
+                      : tr("已关闭悬浮胶囊，不再自动弹出", "Floating capsule hidden"));
                   }}
                 />
               }
@@ -627,7 +718,7 @@ export function SettingsWindow() {
               desc={
                 shortcutRecording()
                   ? t("settings.captureShortcut.hint")
-                  : shortcutHint() || t("settings.captureShortcut.desc")
+                  : shortcutHint() || captureShortcutStatus()?.message || t("settings.captureShortcut.desc")
               }
               right={
                 <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
@@ -658,7 +749,9 @@ export function SettingsWindow() {
                   <Button
                     onPress={() => {
                       shortcutRecording.set(true);
+                      setCaptureShortcutRecordingActive(true);
                       shortcutHint.set(t("settings.captureShortcut.hint"));
+                      setCaptureShortcutStatus({ kind: "info", message: tr("录制中：按 Esc 取消，旧快捷键已临时暂停", "Recording: press Esc to cancel; old shortcut paused") });
                       setTimeout(() => settingsRootRef?.focus(), 0);
                     }}
                     accessibilityLabel={t("settings.captureShortcut.change")}
@@ -674,7 +767,7 @@ export function SettingsWindow() {
                       justifyContent: "center",
                     }}
                   >
-                    <Text style={{ color: shortcutRecording() ? S.violetTint : "#FFFFFF", fontSize: 11, fontWeight: "600" }}>
+                    <Text style={{ color: shortcutRecording() ? S.violetTint : S.textOnAccent, fontSize: 11, fontWeight: "600" }}>
                       {shortcutRecording() ? t("settings.captureShortcut.recording") : t("settings.captureShortcut.change")}
                     </Text>
                   </Button>
@@ -682,10 +775,12 @@ export function SettingsWindow() {
                     <Button
                       onPress={() => {
                         shortcutRecording.set(false);
+                        setCaptureShortcutRecordingActive(false);
                         captureShortcutInput.set(DEFAULT_CAPTURE_SHORTCUT);
                         activeCaptureShortcut.set(DEFAULT_CAPTURE_SHORTCUT);
                         shortcutHint.set("");
-                        persistSettingsNow("已恢复默认截图快捷键 Alt+W");
+                        setCaptureShortcutStatus({ kind: "info", message: tr("正在恢复默认快捷键…", "Restoring default shortcut...") });
+                        persistSettingsNow(tr("已恢复默认截图快捷键 Alt+W", "Restored default capture shortcut Alt+W"));
                       }}
                       accessibilityLabel={t("settings.captureShortcut.reset")}
                       hoverStyle={{ backgroundColor: S.ghostHover }}
@@ -724,7 +819,7 @@ export function SettingsWindow() {
         {/* 分组二：截图与录屏 */}
         <View style={{ gap: 7 }}>
           <Text style={{ color: S.textSection, fontSize: 11, fontWeight: "600", letterSpacing: 0.4, paddingLeft: 4 }}>
-            截图与录屏行为
+            {t("settings.capture")}
           </Text>
           <View
             style={{
@@ -740,12 +835,12 @@ export function SettingsWindow() {
             }}
           >
             <SettingRow
-              title="截图后自动写入剪贴板"
-              desc="确认选区时自动写入系统剪贴板并去重"
+              title={t("settings.copyToClipboard")}
+              desc={t("settings.copyToClipboard.desc")}
               right={
                 <PillSwitch
                   checked={autoCopyOnCapture}
-                  label="截图后自动写入剪贴板"
+                  label={t("settings.copyToClipboard")}
                   onToggle={() => {
                     autoCopyOnCapture.set(!autoCopyOnCapture());
                     persistSettingsNow();
@@ -757,8 +852,8 @@ export function SettingsWindow() {
             <View style={{ height: 1, backgroundColor: S.borderDivider }} />
 
             <SettingRow
-              title="默认录屏帧率"
-              desc="影响新开启的 MP4 录屏采集帧率"
+              title={t("settings.recordFps")}
+              desc={t("settings.recordFps.desc")}
               right={
                 <View
                   style={{
@@ -777,9 +872,12 @@ export function SettingsWindow() {
                       <Button
                         onPress={() => {
                           recordFps.set(fps);
-                          persistSettingsNow(`已将默认录屏帧率设为 ${fps} fps`);
+                          persistSettingsNow(tr(
+                            `已将默认录屏帧率设为 ${fps} fps`,
+                            `Default recording frame rate set to ${fps} fps`,
+                          ));
                         }}
-                        hoverStyle={{ backgroundColor: active ? S.accentSegBg : "rgba(255, 255, 255, 0.05)" }}
+                        hoverStyle={{ backgroundColor: active ? S.accentSegBg : S.bgSubtle }}
                         style={{
                           height: 24,
                           paddingLeft: 10,
@@ -793,7 +891,7 @@ export function SettingsWindow() {
                       >
                         <Text
                           style={{
-                            color: active ? S.textPrimary : "#9CA3AF",
+                            color: active ? S.textPrimary : S.textSecondary,
                             fontSize: 11,
                             fontWeight: active ? "600" : "500",
                             fontVariant: ["tabular-nums"],
@@ -811,12 +909,12 @@ export function SettingsWindow() {
             <View style={{ height: 1, backgroundColor: S.borderDivider }} />
 
             <SettingRow
-              title="录制系统声"
-              desc="采集系统回放音频（WASAPI 回环，与画面合流为 AAC）"
+              title={t("settings.systemAudio")}
+              desc={t("settings.systemAudio.desc")}
               right={
                 <PillSwitch
                   checked={recordSystemAudio}
-                  label="录制系统声"
+                  label={t("settings.systemAudio")}
                   onToggle={() => {
                     recordSystemAudio.set(!recordSystemAudio());
                     persistSettingsNow();
@@ -828,12 +926,12 @@ export function SettingsWindow() {
             <View style={{ height: 1, backgroundColor: S.borderDivider }} />
 
             <SettingRow
-              title="录制麦克风"
-              desc="同步混入麦克风输入，与系统声饱和叠加"
+              title={t("settings.micAudio")}
+              desc={t("settings.micAudio.desc")}
               right={
                 <PillSwitch
                   checked={recordMicAudio}
-                  label="录制麦克风"
+                  label={t("settings.micAudio")}
                   onToggle={() => {
                     recordMicAudio.set(!recordMicAudio());
                     persistSettingsNow();
@@ -845,7 +943,7 @@ export function SettingsWindow() {
         </View>
         <View style={{ gap: 7 }}>
           <Text style={{ color: S.textSection, fontSize: 11, fontWeight: "600", letterSpacing: 0.4, paddingLeft: 4 }}>
-            存储位置
+            {t("settings.storage")}
           </Text>
           <View
             style={{
@@ -859,13 +957,13 @@ export function SettingsWindow() {
             }}
           >
             <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
-              <Text style={{ color: S.textPrimary, fontSize: 13, fontWeight: "500" }}>默认图片存放文件夹</Text>
+              <Text style={{ color: S.textPrimary, fontSize: 13, fontWeight: "500" }}>{t("settings.historyDir")}</Text>
               <Button
                 onPress={() => {
                   historyDirInput.set("");
-                  persistSettingsNow("已恢复默认历史目录");
+                  persistSettingsNow(tr("已恢复默认历史目录", "Restored default history folder"));
                 }}
-                hoverStyle={{ backgroundColor: "rgba(255, 255, 255, 0.06)" }}
+                hoverStyle={{ backgroundColor: S.bgSubtle }}
                 style={{
                   height: 24,
                   paddingLeft: 8,
@@ -875,7 +973,7 @@ export function SettingsWindow() {
                   justifyContent: "center",
                 }}
               >
-                <Text style={{ color: "#9CA3AF", fontSize: 11 }}>恢复默认</Text>
+                <Text style={{ color: S.textSecondary, fontSize: 11 }}>{t("settings.resetDefault")}</Text>
               </Button>
             </View>
 
@@ -901,7 +999,7 @@ export function SettingsWindow() {
                   style={{
                     flex: 1,
                     flexShrink: 1,
-                    color: "#D4D4D8",
+                    color: S.textPrimary,
                     fontSize: 11.5,
                     numberOfLines: 1,
                     textOverflow: "ellipsis-middle",
@@ -914,11 +1012,11 @@ export function SettingsWindow() {
               <Button
                 onPress={() => {
                   openFolderPicker({
-                    title: "选择默认图片存放文件夹",
+                    title: t("settings.historyDir"),
                     initialPath: historyDirInput() || effectiveHistoryDir(),
                     onSelect: (chosen) => {
                       historyDirInput.set(chosen);
-                      persistSettingsNow("已更新默认截图保存目录");
+                      persistSettingsNow(tr("已更新默认截图保存目录", "Default screenshot folder updated"));
                     },
                   });
                 }}
@@ -933,7 +1031,7 @@ export function SettingsWindow() {
                   justifyContent: "center",
                 }}
               >
-                <Text style={{ color: "#FFFFFF", fontSize: 11.5, fontWeight: "600" }}>更改...</Text>
+                <Text style={{ color: S.textOnAccent, fontSize: 11.5, fontWeight: "600" }}>{t("settings.changeFolder")}</Text>
               </Button>
             </View>
           </View>
@@ -942,7 +1040,7 @@ export function SettingsWindow() {
         {/* 分组四：独立媒体查看器与默认文件关联 */}
         <View style={{ gap: 7 }}>
           <Text style={{ color: S.textSection, fontSize: 11, fontWeight: "600", letterSpacing: 0.4, paddingLeft: 4 }}>
-            图片 / 视频查看器与默认文件关联
+            {t("settings.associations")}
           </Text>
           <View
             style={{
@@ -956,16 +1054,16 @@ export function SettingsWindow() {
             }}
           >
             <View style={{ gap: 3 }}>
-              <Text style={{ color: S.textPrimary, fontSize: 13, fontWeight: "500" }}>绑定图片 / 视频后缀直接打开</Text>
+              <Text style={{ color: S.textPrimary, fontSize: 13, fontWeight: "500" }}>{t("settings.assocTitle")}</Text>
               <Text style={{ color: S.textSecondary, fontSize: 11.5, lineHeight: 16 }}>
-                选中后支持右键「打开方式」或双击直达 PixWit 查看器（图片预览、视频原生播放，HKCU 免管理员）
+                {t("settings.assocDesc")}
               </Text>
             </View>
 
             {(["image", "video"] as const).map((kind) => (
               <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
                 <Text style={{ color: S.textSecondary, fontSize: 11, width: 32 }}>
-                  {kind === "image" ? "图片" : "视频"}
+                  {kind === "image" ? t("settings.assocImages") : t("settings.assocVideos")}
                 </Text>
                 {assocEntries()
                   .filter((like) => classifyMediaPath(like.ext) === kind)
@@ -1003,7 +1101,7 @@ export function SettingsWindow() {
                         />
                         <Text
                           style={{
-                            color: checked ? S.textPrimary : "#9CA3AF",
+                            color: checked ? S.textPrimary : S.textSecondary,
                             fontSize: 11.5,
                             fontWeight: checked ? "600" : "500",
                           }}
@@ -1046,7 +1144,7 @@ export function SettingsWindow() {
                   justifyContent: "center",
                 }}
               >
-                <Text style={{ color: S.violetTint, fontSize: 11.5, fontWeight: "500" }}>全选并应用</Text>
+                <Text style={{ color: S.violetTint, fontSize: 11.5, fontWeight: "500" }}>{t("settings.assocSelectAll")}</Text>
               </Button>
 
               <Button
@@ -1077,13 +1175,15 @@ export function SettingsWindow() {
                   justifyContent: "center",
                 }}
               >
-                <Text style={{ color: "#FFFFFF", fontSize: 11.5, fontWeight: "600" }}>应用选中关联</Text>
+                <Text style={{ color: S.textOnAccent, fontSize: 11.5, fontWeight: "600" }}>{t("settings.assocApply")}</Text>
               </Button>
 
               <Button
                 onPress={() => {
                   const opened = PixWitCore.openDefaultAppsSettings();
-                  settingsStatus.set(opened ? "已打开系统默认应用设置，可在其中确认为默认看图和视频播放程序" : "无法打开系统设置");
+                  settingsStatus.set(opened
+                    ? tr("已打开系统默认应用设置，可在其中确认为默认看图和视频播放程序", "Opened system default apps; confirm PixWit there")
+                    : tr("无法打开系统设置", "Unable to open system settings"));
                 }}
                 hoverStyle={{ backgroundColor: S.ghostHover }}
                 style={{
@@ -1097,7 +1197,7 @@ export function SettingsWindow() {
                   justifyContent: "center",
                 }}
               >
-                <Text style={{ color: "#D4D4D8", fontSize: 11.5 }}>系统默认应用...</Text>
+                <Text style={{ color: S.textPrimary, fontSize: 11.5 }}>{t("settings.assocSystemDefault")}</Text>
               </Button>
 
               <Button
@@ -1124,13 +1224,15 @@ export function SettingsWindow() {
                   justifyContent: "center",
                 }}
               >
-                <Text style={{ color: "#9CA3AF", fontSize: 11.5 }}>全部取消</Text>
+                <Text style={{ color: S.textSecondary, fontSize: 11.5 }}>{t("settings.assocClear")}</Text>
               </Button>
 
               <Button
                 onPress={() => {
                   const status = refreshAssocStatus();
-                  settingsStatus.set(status.ok ? "已刷新系统关联状态" : "读取关联状态失败");
+                  settingsStatus.set(status.ok
+                    ? tr("已刷新系统关联状态", "Association status refreshed")
+                    : tr("读取关联状态失败", "Failed to read association status"));
                 }}
                 hoverStyle={{ backgroundColor: S.ghostHover }}
                 style={{
@@ -1142,7 +1244,7 @@ export function SettingsWindow() {
                   justifyContent: "center",
                 }}
               >
-                <Text style={{ color: "#9CA3AF", fontSize: 11.5 }}>刷新状态</Text>
+                <Text style={{ color: S.textSecondary, fontSize: 11.5 }}>{t("settings.assocRefresh")}</Text>
               </Button>
             </View>
 
@@ -1159,9 +1261,9 @@ export function SettingsWindow() {
                 return (
                   <View
                     style={{
-                      backgroundColor: "rgba(245, 158, 11, 0.10)",
+                      backgroundColor: S.warningBg,
                       borderWidth: 1,
-                      borderColor: "rgba(245, 158, 11, 0.28)",
+                      borderColor: S.warningBorder,
                       borderRadius: 7,
                       paddingLeft: 10,
                       paddingRight: 10,
@@ -1169,8 +1271,11 @@ export function SettingsWindow() {
                       paddingBottom: 7,
                     }}
                   >
-                    <Text style={{ color: "#FCD34D", fontSize: 11, lineHeight: 16 }}>
-                      {`检测到系统媒体关联当前指向旧目录的 PixWit（${staleSample}）。因为你从新目录启动了本程序，点击上方「全选并应用」即可一键更新为当前版本路径。`}
+                    <Text style={{ color: S.warningText, fontSize: 11, lineHeight: 16 }}>
+                      {tr(
+                        `检测到系统媒体关联当前指向旧目录的 PixWit（${staleSample}）。因为你从新目录启动了本程序，点击上方「全选并应用」即可一键更新为当前版本路径。`,
+                        `System media associations still point to an older PixWit path (${staleSample}). Click "Select all & apply" above to update them to this build.`,
+                      )}
                     </Text>
                   </View>
                 );
@@ -1183,9 +1288,9 @@ export function SettingsWindow() {
                 return (
                   <View
                     style={{
-                      backgroundColor: "rgba(245, 158, 11, 0.10)",
+                      backgroundColor: S.warningBg,
                       borderWidth: 1,
-                      borderColor: "rgba(245, 158, 11, 0.28)",
+                      borderColor: S.warningBorder,
                       borderRadius: 7,
                       paddingLeft: 10,
                       paddingRight: 10,
@@ -1193,8 +1298,11 @@ export function SettingsWindow() {
                       paddingBottom: 7,
                     }}
                   >
-                    <Text style={{ color: "#FCD34D", fontSize: 11, lineHeight: 16 }}>
-                      {`PixWit 已注册进「打开方式」，但 Windows 默认打开方式尚未指向 PixWit：${lockedExts} 仍指向 ${targetLabel}。系统不允许应用静默修改默认程序，请点「系统默认应用...」或右键对应视频「打开方式 → 选择其他应用 → PixWit → 始终使用」；设置完成后点「刷新状态」即可消除此提示。`}
+                    <Text style={{ color: S.warningText, fontSize: 11, lineHeight: 16 }}>
+                      {tr(
+                        `PixWit 已注册进「打开方式」，但 Windows 默认打开方式尚未指向 PixWit：${lockedExts} 仍指向 ${targetLabel}。系统不允许应用静默修改默认程序，请点「系统默认应用...」或右键对应文件「打开方式 → 选择其他应用 → PixWit → 始终使用」；设置完成后点「刷新状态」即可消除此提示。`,
+                        `PixWit is registered under "Open with", but Windows defaults still point elsewhere: ${lockedExts} → ${targetLabel}. Windows blocks silent default changes. Use "System default apps..." or right-click the file → Open with → Choose another app → PixWit → Always, then click Refresh status.`,
+                      )}
                     </Text>
                   </View>
                 );
@@ -1207,7 +1315,7 @@ export function SettingsWindow() {
         {/* 分组五：运行环境与离线依赖 */}
         <View style={{ gap: 7 }}>
           <Text style={{ color: S.textSection, fontSize: 11, fontWeight: "600", letterSpacing: 0.4, paddingLeft: 4 }}>
-            运行环境与离线依赖
+            {t("settings.runtime")}
           </Text>
           <View
             style={{
@@ -1222,7 +1330,7 @@ export function SettingsWindow() {
           >
             <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
               <Text style={{ color: S.textSecondary, fontSize: 11.5, flex: 1 }}>
-                {runtimeDiag()?.summary ?? "点击刷新检测当前运行环境与离线模型"}
+                {runtimeDiag()?.summary ?? t("settings.depsRefreshHint")}
               </Text>
               <Button
                 onPress={() => {
@@ -1242,16 +1350,16 @@ export function SettingsWindow() {
                   justifyContent: "center",
                 }}
               >
-                <Text style={{ color: S.textPrimary, fontSize: 11.5 }}>打开依赖目录</Text>
+                <Text style={{ color: S.textPrimary, fontSize: 11.5 }}>{t("settings.openDeps")}</Text>
               </Button>
             </View>
 
             {runtimeDiag() ? (
               <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
                 {[
-                  { label: "FFmpeg 录屏/剪辑", ok: runtimeDiag()!.ffmpegReady && runtimeDiag()!.ffprobeReady },
-                  { label: "ONNX Runtime + PP-OCR", ok: runtimeDiag()!.ortReady && runtimeDiag()!.ocrModelsReady },
-                  { label: "VC++ x64 运行库", ok: runtimeDiag()!.vcRuntimeReady },
+                  { label: t("settings.depsFfmpeg"), ok: runtimeDiag()!.ffmpegReady && runtimeDiag()!.ffprobeReady },
+                  { label: t("settings.depsOcr"), ok: runtimeDiag()!.ortReady && runtimeDiag()!.ocrModelsReady },
+                  { label: t("settings.depsVc"), ok: runtimeDiag()!.vcRuntimeReady },
                 ].map((item) => (
                   <View
                     style={{
@@ -1259,9 +1367,9 @@ export function SettingsWindow() {
                       paddingLeft: 9,
                       paddingRight: 9,
                       borderRadius: 6,
-                      backgroundColor: item.ok ? "rgba(52, 211, 153, 0.12)" : "rgba(245, 158, 11, 0.12)",
+                      backgroundColor: item.ok ? S.accentSoftBg : S.warningBg,
                       borderWidth: 1,
-                      borderColor: item.ok ? "rgba(52, 211, 153, 0.35)" : "rgba(245, 158, 11, 0.35)",
+                      borderColor: item.ok ? S.borderViolet : S.warningBorder,
                       flexDirection: "row",
                       alignItems: "center",
                       gap: 5,
@@ -1275,7 +1383,7 @@ export function SettingsWindow() {
                         backgroundColor: item.ok ? S.successDot : "#F59E0B",
                       }}
                     />
-                    <Text style={{ color: item.ok ? "#6EE7B7" : "#FCD34D", fontSize: 11 }}>
+                    <Text style={{ color: item.ok ? S.successText : S.warningText, fontSize: 11 }}>
                       {item.label}
                     </Text>
                   </View>
@@ -1284,8 +1392,11 @@ export function SettingsWindow() {
             ) : null}
 
             {runtimeDiag() && runtimeDiag()!.missingItems.length > 0 ? (
-              <Text style={{ color: "#FCD34D", fontSize: 11, lineHeight: 16 }}>
-                {`缺失提示：${runtimeDiag()!.missingItems.join("、")}。可将对应依赖置于程序同级目录或点右上角「打开依赖目录」放入 ${runtimeDiag()!.appDataDir}。`}
+              <Text style={{ color: S.warningText, fontSize: 11, lineHeight: 16 }}>
+                {tr(
+                  `缺失提示：${runtimeDiag()!.missingItems.join("、")}。可将对应依赖置于程序同级目录或点右上角「打开依赖目录」放入 ${runtimeDiag()!.appDataDir}。`,
+                  `Missing: ${runtimeDiag()!.missingItems.join(", ")}. Place dependencies beside the executable or use "Open dependencies folder" → ${runtimeDiag()!.appDataDir}.`,
+                )}
               </Text>
             ) : null}
           </View>
@@ -1296,9 +1407,9 @@ export function SettingsWindow() {
       <View
         style={{
           height: 42,
-          backgroundColor: S.bgFooter,
-          borderTopWidth: 1,
-          borderTopColor: "rgba(255, 255, 255, 0.06)",
+              backgroundColor: S.bgFooter,
+              borderTopWidth: 1,
+              borderTopColor: S.borderHairline,
           paddingLeft: 20,
           paddingRight: 20,
           flexDirection: "row",
@@ -1317,13 +1428,13 @@ export function SettingsWindow() {
           />
           <Text
             style={{
-              color: assocDirty() ? "#FCD34D" : "#9CA3AF",
+              color: assocDirty() ? S.warningText : S.textSecondary,
               fontSize: 11.5,
               numberOfLines: 1,
               textOverflow: "ellipsis",
             }}
           >
-            {assocDirty() ? "后缀勾选未应用，请点击「应用选中关联」生效" : settingsStatus()}
+            {assocDirty() ? t("settings.assocDirty") : (settingsStatus() || t("settings.saved"))}
           </Text>
         </View>
         <Button
@@ -1342,7 +1453,7 @@ export function SettingsWindow() {
             justifyContent: "center",
           }}
         >
-          <Text style={{ color: S.textPrimary, fontSize: 11 }}>关闭</Text>
+          <Text style={{ color: S.textPrimary, fontSize: 11 }}>{t("settings.close")}</Text>
         </Button>
       </View>
     </View>

@@ -5,7 +5,9 @@
 use image::{Rgba, RgbaImage};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::thread;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
 pub struct Point {
@@ -43,13 +45,13 @@ fn dist(a: Point, b: Point) -> f64 {
 
 /// Validates corners in TL, TR, BR, BL order and returns output dimensions.
 pub fn validate_quad(corners: &[Point; 4], src_w: u32, src_h: u32) -> Result<(u32, u32), String> {
-    let w = src_w as f64;
-    let h = src_h as f64;
+    let max_x = (src_w.saturating_sub(1)) as f64;
+    let max_y = (src_h.saturating_sub(1)) as f64;
     for p in corners {
         if !p.x.is_finite() || !p.y.is_finite() {
             return Err("角点坐标不是有效数字".to_owned());
         }
-        if p.x < -1.0 || p.y < -1.0 || p.x > w + 1.0 || p.y > h + 1.0 {
+        if p.x < 0.0 || p.y < 0.0 || p.x > max_x || p.y > max_y {
             return Err("角点超出原图范围".to_owned());
         }
     }
@@ -228,7 +230,16 @@ pub fn perspective_image_file(src_path: &Path, corners: &[Point; 4]) -> Perspect
         }
     };
     let out_path = super::gallery::unique_sibling_path(src_path, "warp", ext);
-    if let Err(e) = fs::write(&out_path, &bytes) {
+    let partial = out_path.with_file_name(format!(
+        ".{}.pixwit-part-{}",
+        out_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("warp"),
+        std::process::id()
+    ));
+    if let Err(e) = fs::write(&partial, &bytes) {
+        let _ = fs::remove_file(&partial);
         return PerspectiveResult {
             ok: false,
             output_path: String::new(),
@@ -237,12 +248,166 @@ pub fn perspective_image_file(src_path: &Path, corners: &[Point; 4]) -> Perspect
             message: format!("写入透视校正文件失败: {e}"),
         };
     }
+    if let Err(e) = fs::rename(&partial, &out_path) {
+        let _ = fs::remove_file(&partial);
+        return PerspectiveResult {
+            ok: false,
+            output_path: String::new(),
+            width: w,
+            height: h,
+            message: format!("保存透视校正文件失败: {e}"),
+        };
+    }
+    let is_animated_gif = src_ext.eq_ignore_ascii_case("gif")
+        && fs::metadata(src_path)
+            .map(|m| m.len() > 0)
+            .unwrap_or(false);
     PerspectiveResult {
         ok: true,
         output_path: out_path.to_string_lossy().into_owned(),
         width: w,
         height: h,
-        message: format!("透视校正已保存：{w}×{h}（{} KB）", (bytes.len() / 1024).max(1)),
+        message: if is_animated_gif {
+            format!(
+                "透视校正已保存：{w}×{h}（{} KB；GIF 仅取首帧并另存为 PNG）",
+                (bytes.len() / 1024).max(1)
+            )
+        } else {
+            format!("透视校正已保存：{w}×{h}（{} KB）", (bytes.len() / 1024).max(1))
+        },
+    }
+}
+
+/// Parses and validates a 4-corner JSON payload (TL, TR, BR, BL).
+pub fn parse_quad_json(corners_json: &str) -> Result<[Point; 4], String> {
+    let points = serde_json::from_str::<Vec<Point>>(corners_json)
+        .map_err(|e| format!("角点 JSON 无效: {e}"))?;
+    if points.len() != 4 {
+        return Err(format!("透视校正需要恰好 4 个角点（收到 {} 个）", points.len()));
+    }
+    Ok([points[0], points[1], points[2], points[3]])
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PerspectiveToken {
+    pub request_id: u64,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AsyncPerspectiveResult {
+    pub ready: bool,
+    pub in_flight: bool,
+    pub request_id: u64,
+    pub result: Option<PerspectiveResult>,
+}
+
+struct PerspectiveWorkerState {
+    latest_seq: u64,
+    busy: bool,
+    pending: Option<(u64, PathBuf, [Point; 4])>,
+    latest_done: Option<AsyncPerspectiveResult>,
+}
+
+struct PerspectiveWorker {
+    pair: Arc<(Mutex<PerspectiveWorkerState>, Condvar)>,
+}
+
+static PERSPECTIVE_WORKER: OnceLock<PerspectiveWorker> = OnceLock::new();
+
+fn perspective_worker() -> &'static PerspectiveWorker {
+    PERSPECTIVE_WORKER.get_or_init(|| {
+        let pair = Arc::new((
+            Mutex::new(PerspectiveWorkerState {
+                latest_seq: 0,
+                busy: false,
+                pending: None,
+                latest_done: None,
+            }),
+            Condvar::new(),
+        ));
+        let worker_pair = Arc::clone(&pair);
+        let _ = thread::Builder::new()
+            .name("pixwit-perspective".to_owned())
+            .spawn(move || {
+                let (lock, cvar) = &*worker_pair;
+                loop {
+                    let task = {
+                        let Ok(mut st) = lock.lock() else {
+                            return;
+                        };
+                        while st.pending.is_none() {
+                            st = match cvar.wait(st) {
+                                Ok(guard) => guard,
+                                Err(_) => return,
+                            };
+                        }
+                        st.busy = true;
+                        st.pending.take()
+                    };
+                    if let Some((req_id, path, corners)) = task {
+                        let res = perspective_image_file(&path, &corners);
+                        if let Ok(mut st) = lock.lock() {
+                            st.busy = st.pending.is_some();
+                            let should_store = st
+                                .latest_done
+                                .as_ref()
+                                .is_none_or(|prev| req_id >= prev.request_id);
+                            if should_store {
+                                st.latest_done = Some(AsyncPerspectiveResult {
+                                    ready: req_id >= st.latest_seq && !st.busy,
+                                    in_flight: st.busy || req_id < st.latest_seq,
+                                    request_id: req_id,
+                                    result: Some(res),
+                                });
+                            }
+                        }
+                    }
+                }
+            });
+        PerspectiveWorker { pair }
+    })
+}
+
+pub fn request_perspective_async(input: &Path, corners: [Point; 4]) -> PerspectiveToken {
+    let worker = perspective_worker();
+    let (lock, cvar) = &*worker.pair;
+    let Ok(mut st) = lock.lock() else {
+        return PerspectiveToken { request_id: 0 };
+    };
+    st.latest_seq = st.latest_seq.saturating_add(1);
+    let seq = st.latest_seq;
+    st.busy = true;
+    st.pending = Some((seq, input.to_path_buf(), corners));
+    cvar.notify_one();
+    PerspectiveToken { request_id: seq }
+}
+
+pub fn poll_perspective() -> AsyncPerspectiveResult {
+    let worker = perspective_worker();
+    let (lock, _) = &*worker.pair;
+    let Ok(st) = lock.lock() else {
+        return AsyncPerspectiveResult {
+            ready: false,
+            in_flight: false,
+            request_id: 0,
+            result: None,
+        };
+    };
+    let in_flight = st.busy || st.pending.is_some();
+    if let Some(ref done) = st.latest_done {
+        let mut out = done.clone();
+        out.in_flight = in_flight || out.request_id < st.latest_seq;
+        out.ready = out.request_id >= st.latest_seq && !in_flight;
+        out
+    } else {
+        AsyncPerspectiveResult {
+            ready: false,
+            in_flight,
+            request_id: 0,
+            result: None,
+        }
     }
 }
 
@@ -266,33 +431,187 @@ pub fn print_image_file(path: &Path) -> PrintResult {
     {
         use std::ptr::null;
         use windows_sys::Win32::UI::Shell::ShellExecuteW;
-        let verb: Vec<u16> = "print\0".encode_utf16().collect();
         let file: Vec<u16> = trimmed.encode_utf16().chain(Some(0)).collect();
-        let result = unsafe {
-            ShellExecuteW(
-                std::ptr::null_mut(),
-                verb.as_ptr(),
-                file.as_ptr(),
-                null(),
-                null(),
-                1,
-            )
-        };
-        if result as usize > 32 {
-            return PrintResult {
-                ok: true,
-                message: "已调用系统打印处理程序".to_owned(),
+        let mut failures: Vec<String> = Vec::new();
+        for verb_name in ["print", "printto"] {
+            let verb: Vec<u16> = verb_name.encode_utf16().chain(Some(0)).collect();
+            let result = unsafe {
+                ShellExecuteW(
+                    std::ptr::null_mut(),
+                    verb.as_ptr(),
+                    file.as_ptr(),
+                    null(),
+                    null(),
+                    1,
+                )
             };
+            if result as usize > 32 {
+                return PrintResult {
+                    ok: true,
+                    message: if verb_name == "print" {
+                        "已调用系统打印处理程序".to_owned()
+                    } else {
+                        "已通过 printto 回退调用系统打印处理程序".to_owned()
+                    },
+                };
+            }
+            failures.push(format!(
+                "{verb_name}: {}（ShellExecuteW code={}）",
+                describe_shell_execute_error(result as usize),
+                result as usize
+            ));
         }
         return PrintResult {
             ok: false,
-            message: format!("系统打印调用失败（ShellExecuteW code={}）", result as usize),
+            message: format!("系统打印调用失败：{}", failures.join("；")),
         };
     }
     #[cfg(not(windows))]
     PrintResult {
         ok: false,
         message: "当前平台不支持 Windows 打印".to_owned(),
+    }
+}
+
+/// Decodes ShellExecuteW return values <= 32 into actionable diagnostics.
+pub fn describe_shell_execute_error(code: usize) -> String {
+    match code {
+        0 => "系统资源不足".to_owned(),
+        2 => "SE_ERR_FNF：文件未找到".to_owned(),
+        3 => "SE_ERR_PNF：路径未找到".to_owned(),
+        5 => "SE_ERR_ACCESSDENIED：拒绝访问".to_owned(),
+        8 => "SE_ERR_OOM：内存不足".to_owned(),
+        26 => "SE_ERR_SHARE：存在共享冲突".to_owned(),
+        27 => "SE_ERR_ASSOCINCOMPLETE：文件关联不完整".to_owned(),
+        28 => "SE_ERR_DDETIMEOUT：DDE 超时".to_owned(),
+        29 => "SE_ERR_DDEFAIL：DDE 失败".to_owned(),
+        30 => "SE_ERR_DDEBUSY：DDE 忙碌".to_owned(),
+        31 => "SE_ERR_NOASSOC：没有可用的打印关联程序".to_owned(),
+        32 => "SE_ERR_DLLNOTFOUND：找不到所需 DLL".to_owned(),
+        other => format!("未知错误（code={other}）"),
+    }
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrintToken {
+    pub request_id: u64,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AsyncPrintResult {
+    pub ready: bool,
+    pub in_flight: bool,
+    pub request_id: u64,
+    pub result: Option<PrintResult>,
+}
+
+struct PrintWorkerState {
+    latest_seq: u64,
+    busy: bool,
+    pending: Option<(u64, PathBuf)>,
+    latest_done: Option<AsyncPrintResult>,
+}
+
+struct PrintWorker {
+    pair: Arc<(Mutex<PrintWorkerState>, Condvar)>,
+}
+
+static PRINT_WORKER: OnceLock<PrintWorker> = OnceLock::new();
+
+fn print_worker() -> &'static PrintWorker {
+    PRINT_WORKER.get_or_init(|| {
+        let pair = Arc::new((
+            Mutex::new(PrintWorkerState {
+                latest_seq: 0,
+                busy: false,
+                pending: None,
+                latest_done: None,
+            }),
+            Condvar::new(),
+        ));
+        let worker_pair = Arc::clone(&pair);
+        let _ = thread::Builder::new()
+            .name("pixwit-print".to_owned())
+            .spawn(move || {
+                let (lock, cvar) = &*worker_pair;
+                loop {
+                    let task = {
+                        let Ok(mut st) = lock.lock() else {
+                            return;
+                        };
+                        while st.pending.is_none() {
+                            st = match cvar.wait(st) {
+                                Ok(guard) => guard,
+                                Err(_) => return,
+                            };
+                        }
+                        st.busy = true;
+                        st.pending.take()
+                    };
+                    if let Some((req_id, path)) = task {
+                        let res = print_image_file(&path);
+                        if let Ok(mut st) = lock.lock() {
+                            st.busy = st.pending.is_some();
+                            let should_store = st
+                                .latest_done
+                                .as_ref()
+                                .is_none_or(|prev| req_id >= prev.request_id);
+                            if should_store {
+                                st.latest_done = Some(AsyncPrintResult {
+                                    ready: req_id >= st.latest_seq && !st.busy,
+                                    in_flight: st.busy || req_id < st.latest_seq,
+                                    request_id: req_id,
+                                    result: Some(res),
+                                });
+                            }
+                        }
+                    }
+                }
+            });
+        PrintWorker { pair }
+    })
+}
+
+pub fn request_print_async(input: &Path) -> PrintToken {
+    let worker = print_worker();
+    let (lock, cvar) = &*worker.pair;
+    let Ok(mut st) = lock.lock() else {
+        return PrintToken { request_id: 0 };
+    };
+    st.latest_seq = st.latest_seq.saturating_add(1);
+    let seq = st.latest_seq;
+    st.busy = true;
+    st.pending = Some((seq, input.to_path_buf()));
+    cvar.notify_one();
+    PrintToken { request_id: seq }
+}
+
+pub fn poll_print() -> AsyncPrintResult {
+    let worker = print_worker();
+    let (lock, _) = &*worker.pair;
+    let Ok(st) = lock.lock() else {
+        return AsyncPrintResult {
+            ready: false,
+            in_flight: false,
+            request_id: 0,
+            result: None,
+        };
+    };
+    let in_flight = st.busy || st.pending.is_some();
+    if let Some(ref done) = st.latest_done {
+        let mut out = done.clone();
+        out.in_flight = in_flight || out.request_id < st.latest_seq;
+        out.ready = out.request_id >= st.latest_seq && !in_flight;
+        out
+    } else {
+        AsyncPrintResult {
+            ready: false,
+            in_flight: false,
+            request_id: 0,
+            result: None,
+        }
     }
 }
 
@@ -355,6 +674,70 @@ mod tests {
         assert!(validate_quad(&outside, w, h).is_err());
         let degenerate = [Point { x: 10.0, y: 10.0 }; 4];
         assert!(validate_quad(&degenerate, w, h).is_err());
+        // Strict pixel bounds reject even a small overshoot beyond w-1/h-1.
+        let overshoot = [
+            Point { x: 0.0, y: 0.0 },
+            Point { x: 99.5, y: 0.0 },
+            Point { x: 99.0, y: 79.0 },
+            Point { x: 0.0, y: 79.0 },
+        ];
+        assert!(validate_quad(&overshoot, w, h).is_err());
+    }
+
+    #[test]
+    fn parses_corner_json_and_reports_shell_errors() {
+        let quad = parse_quad_json(
+            r#"[{"x":0,"y":0},{"x":9,"y":0},{"x":9,"y":9},{"x":0,"y":9}]"#,
+        )
+        .unwrap();
+        assert_eq!(quad[2], Point { x: 9.0, y: 9.0 });
+        assert!(parse_quad_json("[{\"x\":0,\"y\":0}]").is_err());
+        assert!(parse_quad_json("not-json").is_err());
+        assert!(describe_shell_execute_error(5).contains("拒绝访问"));
+        assert!(describe_shell_execute_error(31).contains("打印关联"));
+        assert!(describe_shell_execute_error(32).contains("DLL"));
+        assert!(describe_shell_execute_error(999).contains("999"));
+    }
+
+    #[test]
+    fn async_perspective_worker_writes_readable_png() {
+        let dir = std::env::temp_dir().join("pixwit_perspective_async_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("src.png");
+        let mut img = RgbaImage::new(40, 30);
+        for y in 0..30 {
+            for x in 0..40 {
+                img.put_pixel(x, y, Rgba([(x * 5) as u8, (y * 6) as u8, 120, 255]));
+            }
+        }
+        image::DynamicImage::ImageRgba8(img).save(&src).unwrap();
+        let quad = [
+            Point { x: 2.0, y: 2.0 },
+            Point { x: 37.0, y: 2.0 },
+            Point { x: 37.0, y: 27.0 },
+            Point { x: 2.0, y: 27.0 },
+        ];
+        let token = request_perspective_async(&src, quad);
+        assert!(token.request_id > 0);
+        let mut res = poll_perspective();
+        for _ in 0..200 {
+            res = poll_perspective();
+            if res.ready || (!res.in_flight && res.result.is_some()) {
+                break;
+            }
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!res.in_flight);
+        let result = res.result.expect("perspective result");
+        assert!(result.ok, "async warp failed: {}", result.message);
+        let out = Path::new(&result.output_path);
+        assert!(out.is_file());
+        let decoded = image::open(out).expect("decode warped output");
+        assert_eq!(decoded.width(), result.width);
+        assert_eq!(decoded.height(), result.height);
+        assert!(result.output_path.ends_with("_warp.png"));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

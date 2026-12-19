@@ -14,14 +14,17 @@ import {
   type MediaKind,
 } from "./mediaKinds";
 import { cleanupEditorSession, handleEditorKeyDown, MediaEditorPanel, prepareEditorSession } from "./MediaEditor";
+import { closeGifEditor, GifFrameEditorPanel, gifEditorOpen, openGifEditor } from "./GifFrameEditor";
 import {
   cornersToImagePixels,
   createDefaultPerspectiveCorners,
   findNearestCornerIndex,
   fitImageContainRect,
+  isConvexQuad,
   movePerspectiveCorner,
   type PerspectivePoint,
 } from "./perspectiveLogic";
+import { t, tr } from "./i18n";
 import { getTheme } from "./theme";
 import { openVideoPicker } from "./VideoPickerWindow";
 import {
@@ -126,6 +129,94 @@ interface CopyResult {
   message: string;
 }
 
+interface OcrLayoutBlock {
+  kind: string;
+  text: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+interface OcrFigure {
+  index: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  areaRatio?: number;
+}
+
+interface OcrAsyncResult {
+  ready: boolean;
+  inFlight: boolean;
+  requestId: number;
+  result?: {
+    ok: boolean;
+    text?: string;
+    markdown?: string;
+    layout?: OcrLayoutBlock[];
+    figures?: OcrFigure[];
+    elapsedMs?: number;
+    error?: string | null;
+  } | null;
+}
+
+interface InsightResult {
+  ok: boolean;
+  path?: string;
+  width?: number;
+  height?: number;
+  format?: string;
+  avgColor?: string;
+  palette?: string[];
+  brightness?: number;
+  contrast?: number;
+  edgeDensity?: number;
+  orientation?: string;
+  category?: string;
+  layout?: OcrLayoutBlock[];
+  figures?: OcrFigure[];
+  layoutSummary?: string;
+  summary?: string;
+  markdown?: string;
+  error?: string | null;
+}
+
+interface InsightAsyncResult {
+  ready: boolean;
+  inFlight: boolean;
+  requestId: number;
+  result?: InsightResult | null;
+}
+
+interface PerspectiveAsyncResult {
+  ready: boolean;
+  inFlight: boolean;
+  requestId: number;
+  result?: {
+    ok: boolean;
+    outputPath?: string;
+    width?: number;
+    height?: number;
+    message: string;
+  } | null;
+}
+
+interface PrintAsyncResult {
+  ready: boolean;
+  inFlight: boolean;
+  requestId: number;
+  result?: { ok: boolean; message: string } | null;
+}
+
+interface ExportOcrDocResult {
+  ok: boolean;
+  outputPath: string;
+  assets: string[];
+  message: string;
+}
+
 interface DeleteResult {
   ok: boolean;
   message: string;
@@ -158,9 +249,29 @@ const viewerOcrText = signal<string | null>(null);
 const viewerOcrMarkdown = signal<string>("");
 const viewerOcrView = signal<"markdown" | "text">("markdown");
 const viewerOcrElapsed = signal<number>(0);
+const viewerOcrLayout = signal<OcrLayoutBlock[]>([]);
+const viewerOcrFigures = signal<OcrFigure[]>([]);
+const viewerOcrHasContent = signal<boolean>(false);
+const viewerOcrBusy = signal<boolean>(false);
+const viewerOcrError = signal<string | null>(null);
 const viewerInsightOpen = signal<boolean>(false);
 const viewerInsightSummary = signal<string>("");
 const viewerInsightMarkdown = signal<string>("");
+const viewerInsightMeta = signal<InsightResult | null>(null);
+const viewerInsightBusy = signal<boolean>(false);
+const viewerInsightError = signal<string | null>(null);
+const perspectiveBusy = signal<boolean>(false);
+const perspectiveError = signal<string | null>(null);
+const printBusy = signal<boolean>(false);
+const printError = signal<string | null>(null);
+let viewerOcrRequestId = 0;
+let viewerOcrPollTimer: number | undefined;
+let viewerInsightRequestId = 0;
+let viewerInsightPollTimer: number | undefined;
+let perspectiveRequestId = 0;
+let perspectivePollTimer: number | undefined;
+let printRequestId = 0;
+let printPollTimer: number | undefined;
 const perspectiveMode = signal<boolean>(false);
 const perspectiveCorners = signal<PerspectivePoint[]>(createDefaultPerspectiveCorners());
 const perspectiveStageSize = signal<{ width: number; height: number }>({ width: 0, height: 0 });
@@ -214,6 +325,59 @@ function formatSizeKb(bytes: number): string {
     return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
   }
   return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+}
+
+function clearViewerPollTimer(timer: number | undefined): undefined {
+  if (timer !== undefined) clearTimeout(timer);
+  return undefined;
+}
+
+function clearViewerOcrState() {
+  viewerOcrRequestId += 1;
+  viewerOcrPollTimer = clearViewerPollTimer(viewerOcrPollTimer);
+  viewerOcrBusy.set(false);
+  viewerOcrError.set(null);
+  viewerOcrText.set(null);
+  viewerOcrMarkdown.set("");
+  viewerOcrLayout.set([]);
+  viewerOcrFigures.set([]);
+  viewerOcrHasContent.set(false);
+  viewerOcrElapsed.set(0);
+}
+
+function clearViewerInsightState() {
+  viewerInsightRequestId += 1;
+  viewerInsightPollTimer = clearViewerPollTimer(viewerInsightPollTimer);
+  viewerInsightBusy.set(false);
+  viewerInsightError.set(null);
+  viewerInsightOpen.set(false);
+  viewerInsightSummary.set("");
+  viewerInsightMarkdown.set("");
+  viewerInsightMeta.set(null);
+}
+
+function cancelPerspectiveWork() {
+  perspectiveRequestId += 1;
+  perspectivePollTimer = clearViewerPollTimer(perspectivePollTimer);
+  perspectiveBusy.set(false);
+  perspectiveError.set(null);
+}
+
+function cancelPrintWork() {
+  printRequestId += 1;
+  printPollTimer = clearViewerPollTimer(printPollTimer);
+  printBusy.set(false);
+  printError.set(null);
+}
+
+function resetViewerToolsState() {
+  clearViewerOcrState();
+  clearViewerInsightState();
+  cancelPerspectiveWork();
+  cancelPrintWork();
+  perspectiveMode.set(false);
+  perspectiveDragIndex = -1;
+  if (gifEditorOpen()) closeGifEditor();
 }
 
 export function setPinImageHandler(handler: (path: string) => void) {
@@ -438,13 +602,13 @@ function requestGalleryAsync(spec: GalleryAsyncRequestSpec) {
   if (!(token.requestId > 0)) {
     activeGalleryRequestId = 0;
     galleryLoading.set(false);
-    if (spec.updateStatus) galleryStatus.set("后台画廊索引不可用");
+    if (spec.updateStatus) galleryStatus.set(tr("后台画廊索引不可用", "Background gallery index unavailable"));
     return;
   }
   const requestId = token.requestId;
   activeGalleryRequestId = requestId;
   galleryLoading.set(true);
-  if (spec.updateStatus) galleryStatus.set("正在后台索引当前文件夹...");
+  if (spec.updateStatus) galleryStatus.set(tr("正在后台索引当前文件夹...", "Indexing current folder in background..."));
 
   const fallbackResult: GalleryListResult = {
     ok: false,
@@ -535,11 +699,7 @@ function openImageInViewer(idx: number) {
   viewerZoom.set(1.0);
   viewerOffset.set({ x: 0, y: 0 });
   viewerRotation.set(0);
-  viewerOcrText.set(null);
-  viewerOcrMarkdown.set("");
-  viewerInsightOpen.set(false);
-  perspectiveMode.set(false);
-  perspectiveDragIndex = -1;
+  resetViewerToolsState();
   showEditMenu.set(false);
   pendingDeletePath.set(null);
   stopViewerVideoPlayback();
@@ -604,11 +764,7 @@ export function openDirectMediaFile(rawPath: string, startSec = 0) {
   viewerZoom.set(1.0);
   viewerOffset.set({ x: 0, y: 0 });
   viewerRotation.set(0);
-  viewerOcrText.set(null);
-  viewerOcrMarkdown.set("");
-  viewerInsightOpen.set(false);
-  perspectiveMode.set(false);
-  perspectiveDragIndex = -1;
+  resetViewerToolsState();
   showEditMenu.set(false);
   showInfoHud.set(false);
   pendingDeletePath.set(null);
@@ -811,7 +967,7 @@ function handleViewerVideoLoad(e: { duration: number; size: { width: number; hei
     viewerVideoSeekGate = createVideoSeekGate(desired, Date.now());
     viewerVideoRef?.seek(desired);
   }
-  galleryStatus.set("原生视频播放 · Space 播放/暂停 · ←/→ 跳转 1s · E 编辑");
+  galleryStatus.set(tr("原生视频播放 · Space 播放/暂停 · ←/→ 跳转 1s · E 编辑", "Native video playback · Space play/pause · ←/→ seek 1s · E edit"));
 }
 
 function handleViewerVideoProgress(e: { currentTime: number; duration: number }) {
@@ -839,7 +995,7 @@ function handleViewerVideoEnd() {
   viewerPlaying.set(false);
   const dur = viewerVideoDuration();
   if (dur > 0) viewerVideoTime.set(dur);
-  galleryStatus.set("播放结束 · Space 从头播放");
+  galleryStatus.set(tr("播放结束 · Space 从头播放", "Playback ended · Space replays from start"));
 }
 
 function handleViewerVideoError(e: { message: string; code?: string }) {
@@ -871,7 +1027,7 @@ function exitEditorToViewer(path: string, timeSec: number) {
     viewerVideoSeekGate = null;
     viewMode.set("viewer");
     viewerShowsVideo.set(true);
-    galleryStatus.set("已返回查看 · Space 播放/暂停 · E 编辑");
+    galleryStatus.set(tr("已返回查看 · Space 播放/暂停 · E 编辑", "Back to viewer · Space play/pause · E edit"));
     return;
   }
   if (path) {
@@ -897,11 +1053,7 @@ function handleLeaveViewerToList() {
   viewerVideoRef = null;
   viewerVideoResumeSec.set(0);
   viewerVideoSeekGate = null;
-  viewerOcrText.set(null);
-  viewerOcrMarkdown.set("");
-  viewerInsightOpen.set(false);
-  perspectiveMode.set(false);
-  perspectiveDragIndex = -1;
+  resetViewerToolsState();
   showEditMenu.set(false);
   showInfoHud.set(false);
   pendingDeletePath.set(null);
@@ -956,40 +1108,82 @@ function handleViewerCopy() {
   galleryStatus.set(res.message);
 }
 
+function parseRequestToken(raw: string): number {
+  const token = parseJson<{ requestId?: number }>(raw, {});
+  return typeof token.requestId === "number" && token.requestId > 0 ? token.requestId : 0;
+}
+
 function handleViewerOcr() {
   const cur = galleryItems()[selectedIndex()];
   if (!cur || itemMediaKind(cur) !== "image") return;
-  viewerInsightOpen.set(false);
+  clearViewerInsightState();
+  cancelPerspectiveWork();
   perspectiveMode.set(false);
-  galleryStatus.set("正在离线识别文字并生成 Markdown...");
-  setTimeout(() => {
-    const res = parseJson<{
-      ok: boolean;
-      text: string;
-      markdown?: string;
-      elapsedMs: number;
-      error?: string | null;
-    }>(
-      PixWitCore.ocrImageFile(cur.path),
-      { ok: false, text: "", markdown: "", elapsedMs: 0, error: "OCR 失败" },
-    );
-    if (res.ok) {
-      const text = res.text || "";
-      const md = res.markdown && res.markdown.trim().length > 0 ? res.markdown : text;
-      viewerOcrElapsed.set(res.elapsedMs);
-      viewerOcrText.set(text || md || "(未检测到文字)");
-      viewerOcrMarkdown.set(md);
-      viewerOcrView.set(md.trim() && md.trim() !== text.trim() ? "markdown" : "text");
-      if (text) {
-        galleryItems.update((list) =>
-          list.map((item) => (item.path === cur.path ? { ...item, ocrText: text } : item)),
-        );
-      }
-      galleryStatus.set(`OCR 完成（${res.elapsedMs.toFixed(0)} ms）· 支持 Markdown 与 .md 导出`);
-    } else {
-      galleryStatus.set(res.error ?? "OCR 失败");
+  clearViewerOcrState();
+  viewerOcrBusy.set(true);
+  viewerOcrError.set(null);
+  galleryStatus.set(tr("正在离线识别文字并生成 Markdown（后台线程）...", "Running offline OCR and building Markdown in background..."));
+  const tokenId = parseRequestToken(PixWitCore.requestOcrImageAsync(cur.path, true));
+  if (tokenId <= 0) {
+    viewerOcrBusy.set(false);
+    const msg = "无法启动离线 OCR 任务";
+    viewerOcrError.set(msg);
+    galleryStatus.set(msg);
+    return;
+  }
+  viewerOcrRequestId = tokenId;
+  const requestPath = cur.path;
+  const poll = () => {
+    if (viewerOcrRequestId !== tokenId) return;
+    const asyncRes = parseJson<OcrAsyncResult>(PixWitCore.pollOcrImage(), {
+      ready: false,
+      inFlight: false,
+      requestId: 0,
+      result: null,
+    });
+    if (!(asyncRes.ready && !asyncRes.inFlight && asyncRes.requestId === tokenId && asyncRes.result)) {
+      viewerOcrPollTimer = setTimeout(poll, 50);
+      return;
     }
-  }, 16);
+    viewerOcrBusy.set(false);
+    const res = asyncRes.result;
+    if (!res.ok) {
+      const msg = res.error ?? "OCR 失败";
+      viewerOcrError.set(msg);
+      viewerOcrText.set("");
+      viewerOcrMarkdown.set("");
+      viewerOcrHasContent.set(false);
+      galleryStatus.set(msg);
+      return;
+    }
+    const text = (res.text ?? "").trim();
+    const md = (res.markdown ?? "").trim() ? (res.markdown as string) : text;
+    viewerOcrElapsed.set(res.elapsedMs ?? 0);
+    viewerOcrLayout.set(Array.isArray(res.layout) ? res.layout : []);
+    viewerOcrFigures.set(Array.isArray(res.figures) ? res.figures : []);
+    viewerOcrHasContent.set(Boolean(text || md.trim()));
+    viewerOcrText.set(text || (md.trim() ? md : ""));
+    viewerOcrMarkdown.set(md);
+    viewerOcrView.set(md.trim() && md.trim() !== text.trim() ? "markdown" : "text");
+    if (text) {
+      galleryItems.update((list) =>
+        list.map((item) => (item.path === requestPath ? { ...item, ocrText: text } : item)),
+      );
+    }
+    const layoutCount = viewerOcrLayout().length;
+    const figureCount = viewerOcrFigures().length;
+    if (viewerOcrHasContent()) {
+      galleryStatus.set(
+        tr(
+          `OCR 完成（${viewerOcrElapsed().toFixed(0)} ms）· ${layoutCount} 个版式块 · ${figureCount} 个图区块`,
+          `OCR complete (${viewerOcrElapsed().toFixed(0)} ms) · ${layoutCount} layout blocks · ${figureCount} figure regions`,
+        ),
+      );
+    } else {
+      galleryStatus.set(tr("OCR 完成，但未检测到可导出的文字或图区块", "OCR finished, but found no text or figure regions to export"));
+    }
+  };
+  poll();
 }
 
 function currentViewerOcrTextForCopy(): string {
@@ -997,64 +1191,131 @@ function currentViewerOcrTextForCopy(): string {
 }
 
 function handleCopyViewerOcr() {
+  if (!viewerOcrHasContent()) {
+    galleryStatus.set(tr("当前没有可复制的 OCR 内容", "No OCR content to copy"));
+    return;
+  }
   const txt = currentViewerOcrTextForCopy();
   if (PixWitCore.copyText(txt)) {
-    galleryStatus.set(viewerOcrView() === "markdown" ? "已复制 Markdown" : "已复制识别文本");
+    galleryStatus.set(viewerOcrView() === "markdown" ? tr("已复制 Markdown", "Markdown copied") : tr("已复制识别文本", "Recognized text copied"));
   }
 }
 
 function handleExportViewerOcrMarkdown() {
   const cur = galleryItems()[selectedIndex()];
   if (!cur || itemMediaKind(cur) !== "image") return;
-  const md = viewerOcrMarkdown() || viewerOcrText() || "";
-  const res = parseJson<{ ok: boolean; outputPath: string; message: string }>(
-    PixWitCore.exportOcrMarkdown(cur.path, md),
-    { ok: false, outputPath: "", message: "导出 Markdown 失败" },
+  if (!viewerOcrHasContent()) {
+    galleryStatus.set(tr("当前没有可导出的 OCR 内容", "No OCR content to export"));
+    return;
+  }
+  const md = (viewerOcrMarkdown() || viewerOcrText() || "").trim();
+  if (!md) {
+    galleryStatus.set(tr("当前没有可导出的 OCR 内容", "No OCR content to export"));
+    return;
+  }
+  const res = parseJson<ExportOcrDocResult>(
+    PixWitCore.exportOcrDocument(cur.path, md, JSON.stringify(viewerOcrFigures())),
+    { ok: false, outputPath: "", assets: [], message: "导出 Markdown 失败" },
   );
-  galleryStatus.set(res.message);
-  if (res.ok && res.outputPath && typeof PixWitCore.revealImageFile === "function") {
-    PixWitCore.logViewerEvent(`OCR Markdown exported: ${res.outputPath}`);
+  if (res.ok) {
+    const msg = res.assets.length > 0
+      ? `${res.message}（含 ${res.assets.length} 个图区块资源）`
+      : res.message;
+    galleryStatus.set(res.outputPath ? `${msg} · ${res.outputPath}` : msg);
+    if (res.outputPath) PixWitCore.logViewerEvent(`OCR document exported: ${res.outputPath}`);
+  } else {
+    galleryStatus.set(res.message);
   }
 }
 
 function handleAnalyzeImageLocally() {
   const cur = galleryItems()[selectedIndex()];
   if (!cur || itemMediaKind(cur) !== "image") return;
-  viewerOcrText.set(null);
+  clearViewerOcrState();
+  cancelPerspectiveWork();
   perspectiveMode.set(false);
-  galleryStatus.set("正在本地离线解读图片...");
-  setTimeout(() => {
-    const res = parseJson<{
-      ok: boolean;
-      summary: string;
-      markdown: string;
-      ocrMarkdown?: string;
-      error?: string | null;
-    }>(PixWitCore.analyzeImageLocally(cur.path), {
-      ok: false,
-      summary: "",
-      markdown: "",
-      error: "本地解读失败",
+  clearViewerInsightState();
+  viewerInsightBusy.set(true);
+  viewerInsightError.set(null);
+  galleryStatus.set(tr("正在本地离线解读图片（后台线程，不联网）...", "Analyzing image locally offline in background..."));
+  const tokenId = parseRequestToken(PixWitCore.requestImageInsightAsync(cur.path));
+  if (tokenId <= 0) {
+    viewerInsightBusy.set(false);
+    const msg = "无法启动本地图像解读任务";
+    viewerInsightError.set(msg);
+    galleryStatus.set(msg);
+    return;
+  }
+  viewerInsightRequestId = tokenId;
+  const poll = () => {
+    if (viewerInsightRequestId !== tokenId) return;
+    const asyncRes = parseJson<InsightAsyncResult>(PixWitCore.pollImageInsight(), {
+      ready: false,
+      inFlight: false,
+      requestId: 0,
+      result: null,
     });
-    if (res.ok) {
-      viewerInsightSummary.set(res.summary);
-      viewerInsightMarkdown.set(res.markdown);
-      viewerInsightOpen.set(true);
-      galleryStatus.set("本地离线解读完成（未联网、未使用外部大模型）");
-    } else {
-      galleryStatus.set(res.error ?? "本地解读失败");
+    if (!(asyncRes.ready && !asyncRes.inFlight && asyncRes.requestId === tokenId && asyncRes.result)) {
+      viewerInsightPollTimer = setTimeout(poll, 50);
+      return;
     }
-  }, 16);
+    viewerInsightBusy.set(false);
+    const res = asyncRes.result;
+    if (!res.ok) {
+      const msg = res.error ?? "本地解读失败";
+      viewerInsightError.set(msg);
+      galleryStatus.set(msg);
+      return;
+    }
+    viewerInsightMeta.set(res);
+    viewerInsightSummary.set(res.summary ?? "");
+    viewerInsightMarkdown.set(res.markdown ?? "");
+    viewerInsightOpen.set(true);
+    galleryStatus.set(tr("本地离线解读完成（未联网、未使用外部大模型、不写入历史）", "Local offline analysis complete (no network, no external AI, not saved to history)"));
+  };
+  poll();
 }
 
 function handlePrintViewerImage() {
   const cur = galleryItems()[selectedIndex()];
   if (!cur || itemMediaKind(cur) !== "image") return;
-  const res = parseJson<{ ok: boolean; message: string }>(PixWitCore.printImageFile(cur.path), {
-    ok: false,
-    message: "打印失败",
-  });
-  galleryStatus.set(res.message);
+  if (printBusy()) {
+    galleryStatus.set(tr("正在准备打印，请稍候...", "Preparing to print..."));
+    return;
+  }
+  cancelPrintWork();
+  printBusy.set(true);
+  printError.set(null);
+  galleryStatus.set(tr("正在后台准备打印...", "Preparing print job in background..."));
+  const tokenId = parseRequestToken(PixWitCore.requestPrintAsync(cur.path));
+  if (tokenId <= 0) {
+    printBusy.set(false);
+    const msg = "无法启动打印任务";
+    printError.set(msg);
+    galleryStatus.set(msg);
+    return;
+  }
+  printRequestId = tokenId;
+  const poll = () => {
+    if (printRequestId !== tokenId) return;
+    const asyncRes = parseJson<PrintAsyncResult>(PixWitCore.pollPrint(), {
+      ready: false,
+      inFlight: false,
+      requestId: 0,
+      result: null,
+    });
+    if (!(asyncRes.ready && !asyncRes.inFlight && asyncRes.requestId === tokenId && asyncRes.result)) {
+      printPollTimer = setTimeout(poll, 50);
+      return;
+    }
+    printBusy.set(false);
+    const res = asyncRes.result;
+    if (!res.ok) {
+      printError.set(res.message);
+    }
+    galleryStatus.set(res.message);
+  };
+  poll();
 }
 
 function enterPerspectiveMode() {
@@ -1064,47 +1325,91 @@ function enterPerspectiveMode() {
   viewerZoom.set(1.0);
   viewerOffset.set({ x: 0, y: 0 });
   viewerRotation.set(0);
-  viewerOcrText.set(null);
-  viewerInsightOpen.set(false);
+  clearViewerOcrState();
+  clearViewerInsightState();
+  cancelPerspectiveWork();
   showEditMenu.set(false);
   perspectiveCorners.set(createDefaultPerspectiveCorners());
   perspectiveDragIndex = -1;
   perspectiveMode.set(true);
-  galleryStatus.set("透视校正：拖动四角到文档边缘 · Enter 应用 · Esc 取消");
+  perspectiveError.set(null);
+  galleryStatus.set(tr("透视校正：拖动四角到文档边缘 · Enter 应用 · Esc 取消", "Perspective correction: drag corners to document edges · Enter applies · Esc cancels"));
 }
 
 function cancelPerspectiveMode() {
+  cancelPerspectiveWork();
   perspectiveMode.set(false);
   perspectiveDragIndex = -1;
-  galleryStatus.set("已取消透视校正");
+  galleryStatus.set(tr("已取消透视校正", "Perspective correction cancelled"));
 }
 
 function resetPerspectiveCorners() {
+  if (perspectiveBusy()) return;
   perspectiveCorners.set(createDefaultPerspectiveCorners());
-  galleryStatus.set("已重置透视四角");
+  perspectiveError.set(null);
+  galleryStatus.set(tr("已重置透视四角", "Perspective corners reset"));
 }
 
 function applyPerspectiveMode() {
   const cur = galleryItems()[selectedIndex()];
   if (!cur || itemMediaKind(cur) !== "image") return;
+  if (perspectiveBusy()) return;
   const img = viewerImage();
   const iw = cur.width > 0 ? cur.width : img?.width ?? 0;
   const ih = cur.height > 0 ? cur.height : img?.height ?? 0;
   if (iw <= 0 || ih <= 0) {
-    galleryStatus.set("图像尺寸尚未就绪，无法透视校正");
+    const msg = "图像尺寸尚未就绪，无法透视校正";
+    perspectiveError.set(msg);
+    galleryStatus.set(msg);
     return;
   }
-  const pixels = cornersToImagePixels(perspectiveCorners(), iw, ih);
-  const res = parseJson<{ ok: boolean; outputPath: string; width: number; height: number; message: string }>(
-    PixWitCore.perspectiveImageFile(cur.path, JSON.stringify(pixels)),
-    { ok: false, outputPath: "", width: 0, height: 0, message: "透视校正失败" },
-  );
-  galleryStatus.set(res.message);
-  if (res.ok) {
-    perspectiveMode.set(false);
-    perspectiveDragIndex = -1;
-    refreshGallery(currentFolder(), searchQuery(), favoritesOnly());
+  const corners = perspectiveCorners();
+  if (!isConvexQuad(corners)) {
+    const msg = "四角必须组成非自交的凸四边形，请调整后再应用";
+    perspectiveError.set(msg);
+    galleryStatus.set(msg);
+    return;
   }
+  const pixels = cornersToImagePixels(corners, iw, ih);
+  cancelPerspectiveWork();
+  perspectiveBusy.set(true);
+  perspectiveError.set(null);
+  galleryStatus.set(tr("正在后台执行透视校正...", "Applying perspective correction in background..."));
+  const tokenId = parseRequestToken(PixWitCore.requestPerspectiveAsync(cur.path, JSON.stringify(pixels)));
+  if (tokenId <= 0) {
+    perspectiveBusy.set(false);
+    const msg = "透视校正请求失败";
+    perspectiveError.set(msg);
+    galleryStatus.set(msg);
+    return;
+  }
+  perspectiveRequestId = tokenId;
+  const poll = () => {
+    if (perspectiveRequestId !== tokenId) return;
+    const asyncRes = parseJson<PerspectiveAsyncResult>(PixWitCore.pollPerspective(), {
+      ready: false,
+      inFlight: false,
+      requestId: 0,
+      result: null,
+    });
+    if (!(asyncRes.ready && !asyncRes.inFlight && asyncRes.requestId === tokenId && asyncRes.result)) {
+      perspectivePollTimer = setTimeout(poll, 50);
+      return;
+    }
+    perspectiveBusy.set(false);
+    const res = asyncRes.result;
+    if (res.ok) {
+      perspectiveError.set(null);
+      perspectiveMode.set(false);
+      perspectiveDragIndex = -1;
+      galleryStatus.set(res.message);
+      refreshGallery(currentFolder(), searchQuery(), favoritesOnly());
+    } else {
+      perspectiveError.set(res.message);
+      galleryStatus.set(res.message);
+    }
+  };
+  poll();
 }
 
 function handleViewerReveal() {
@@ -1180,13 +1485,13 @@ function handleViewerDelete() {
   const cur = items[idx];
   if (!cur) return;
   if (itemMediaKind(cur) === "video") {
-    galleryStatus.set("视频文件请在系统文件管理器中删除");
+    galleryStatus.set(tr("视频文件请在系统文件管理器中删除", "Delete video files in your system file manager"));
     return;
   }
 
   if (pendingDeletePath() !== cur.path) {
     pendingDeletePath.set(cur.path);
-    galleryStatus.set("再次点击「删除」或按 Delete 确认永久删除");
+    galleryStatus.set(tr("再次点击「删除」或按 Delete 确认永久删除", "Click Delete again or press Delete to permanently remove"));
     if (deleteConfirmTimer !== undefined) {
       clearTimeout(deleteConfirmTimer);
     }
@@ -1218,9 +1523,9 @@ function handleViewerPin() {
   if (!cur || itemMediaKind(cur) !== "image") return;
   if (pinImageHandler) {
     pinImageHandler(cur.path);
-    galleryStatus.set("已贴图到桌面");
+    galleryStatus.set(tr("已贴图到桌面", "Pinned to desktop"));
   } else {
-    galleryStatus.set("当前环境不支持桌面贴图");
+    galleryStatus.set(tr("当前环境不支持桌面贴图", "Desktop pinning is unavailable in this environment"));
   }
 }
 
@@ -1243,6 +1548,7 @@ function bindViewerWindowLifecycle() {
     viewerVideoRef = null;
     viewerVideoResumeSec.set(0);
     viewerVideoSeekGate = null;
+    resetViewerToolsState();
     invalidateGalleryRequests();
     if (thumbPollTimer !== undefined) {
       clearTimeout(thumbPollTimer);
@@ -1262,6 +1568,7 @@ function bindViewerWindowLifecycle() {
 function closeViewerWindow() {
   stopViewerVideoPlayback();
   viewerVideoRef = null;
+  resetViewerToolsState();
   invalidateGalleryRequests();
   if (viewMode() === "editor") {
     cleanupEditorSession(true);
@@ -1405,13 +1712,17 @@ export function ViewerWindow() {
           }
           return;
         }
+        if (gifEditorOpen()) {
+          if (k === "Escape") closeGifEditor();
+          return;
+        }
         if (k === "Escape") {
           if (viewerInsightOpen()) {
             viewerInsightOpen.set(false);
           } else if (perspectiveMode()) {
             cancelPerspectiveMode();
-          } else if (viewerOcrText() !== null) {
-            viewerOcrText.set(null);
+          } else if (viewerOcrText() !== null || viewerOcrBusy()) {
+            clearViewerOcrState();
           } else if (showEditMenu()) {
             showEditMenu.set(false);
           } else if (showInfoHud()) {
@@ -1446,16 +1757,16 @@ export function ViewerWindow() {
             stepViewerImage(1);
           } else if (k === "m" || k === "M") {
             viewerVideoMuted.set(!viewerVideoMuted());
-            galleryStatus.set(viewerVideoMuted() ? "已静音 (M)" : "已恢复声音 (M)");
+            galleryStatus.set(viewerVideoMuted() ? tr("已静音 (M)", "Muted (M)") : tr("已恢复声音 (M)", "Sound restored (M)"));
           } else if (k === "[" || k === "]") {
             const nextVol = stepVolume(viewerVideoVolume(), k === "[" ? -0.1 : 0.1);
             viewerVideoVolume.set(nextVol);
             if (nextVol > 0) viewerVideoMuted.set(false);
-            galleryStatus.set(`音量 ${Math.round(nextVol * 100)}%`);
+            galleryStatus.set(tr(`音量 ${Math.round(nextVol * 100)}%`, `Volume ${Math.round(nextVol * 100)}%`));
           } else if (k === "s" || k === "S") {
             const nextRate = nextPlaybackRate(viewerVideoRate());
             viewerVideoRate.set(nextRate);
-            galleryStatus.set(`播放倍速 ${nextRate}x`);
+            galleryStatus.set(tr(`播放倍速 ${nextRate}x`, `Playback speed ${nextRate}x`));
           } else if (k === "e" || k === "E") {
             handleEnterViewerEditor();
           } else if (k === "i" || k === "I") {
@@ -1509,7 +1820,7 @@ export function ViewerWindow() {
           height: 38,
           backgroundColor: V.bgBar,
           borderBottomWidth: 1,
-          borderBottomColor: "rgba(255, 255, 255, 0.06)",
+          borderBottomColor: V.borderHairline,
           paddingLeft: 14,
           paddingRight: 10,
           flexDirection: "row",
@@ -1521,10 +1832,10 @@ export function ViewerWindow() {
           <Image src={V.brandIcon} style={{ width: 16, height: 16 }} />
           <Text style={{ color: V.textPrimary, fontSize: 12.5, fontWeight: "600" }}>
             {viewMode() === "editor" && currentItem()
-              ? `${currentItem()!.filename} · PixWit 视频编辑`
+              ? `${currentItem()!.filename} · ${t("viewer.titleEditor")}`
               : viewMode() === "viewer" && currentItem()
-                ? `${currentItem()!.filename} · ${currentIsVideo() ? "PixWit 视频播放" : "PixWit 看图"}`
-                : "PixWit · 媒体查看器与历史画廊"}
+                ? `${currentItem()!.filename} · ${currentIsVideo() ? t("viewer.titleVideo") : t("viewer.titleImage")}`
+                : t("viewer.titleGallery")}
           </Text>
         </View>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
@@ -1532,7 +1843,7 @@ export function ViewerWindow() {
             onPress={() => {
               if (isAvailable) Window.get("gallery-viewer")?.minimize();
             }}
-            accessibilityLabel="最小化"
+            accessibilityLabel={t("viewer.minimize")}
             hoverStyle={{ backgroundColor: V.ghostHover }}
             style={{ width: 26, height: 26, borderRadius: 6, alignItems: "center", justifyContent: "center" }}
           >
@@ -1540,7 +1851,7 @@ export function ViewerWindow() {
           </Button>
           <Button
             onPress={toggleViewerFullscreen}
-            accessibilityLabel="切换全屏"
+            accessibilityLabel={t("viewer.fullscreen")}
             hoverStyle={{ backgroundColor: V.ghostHover }}
             style={{ width: 26, height: 26, borderRadius: 6, alignItems: "center", justifyContent: "center" }}
           >
@@ -1548,7 +1859,7 @@ export function ViewerWindow() {
           </Button>
           <Button
             onPress={closeViewerWindow}
-            accessibilityLabel="关闭查看器"
+            accessibilityLabel={t("viewer.close")}
             hoverStyle={{ backgroundColor: V.dangerHover }}
             style={{ width: 26, height: 26, borderRadius: 6, alignItems: "center", justifyContent: "center" }}
           >
@@ -1576,7 +1887,7 @@ export function ViewerWindow() {
         <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
           <Button
             onPress={handleSwitchToHistory}
-            accessibilityLabel="截图历史"
+            accessibilityLabel={t("viewer.history")}
             hoverStyle={{ backgroundColor: currentFolder() === "" ? V.accentHover : V.ghostHover }}
             style={{
               height: 30,
@@ -1590,12 +1901,12 @@ export function ViewerWindow() {
               justifyContent: "center",
             }}
           >
-            <Text style={{ color: V.textPrimary, fontSize: 12, fontWeight: "600" }}>截图历史</Text>
+            <Text style={{ color: V.textPrimary, fontSize: 12, fontWeight: "600" }}>{t("viewer.history")}</Text>
           </Button>
 
           <Button
             onPress={handlePickFolder}
-            accessibilityLabel="打开文件夹"
+            accessibilityLabel={tr("打开文件夹", "Open folder")}
             hoverStyle={{ backgroundColor: currentFolder() !== "" ? V.accentHover : V.ghostHover }}
             style={{
               height: 30,
@@ -1610,13 +1921,13 @@ export function ViewerWindow() {
             }}
           >
             <Text style={{ color: V.textPrimary, fontSize: 12 }}>
-              {currentFolder() !== "" ? `文件夹: ${activeFolderLabel()}` : "打开文件夹..."}
+              {currentFolder() !== "" ? `${t("viewer.folderTab")}: ${activeFolderLabel()}` : tr("打开文件夹...", "Open folder...")}
             </Text>
           </Button>
 
           <Button
             onPress={handleOpenVideoPickerFromViewer}
-            accessibilityLabel="打开视频"
+            accessibilityLabel={tr("打开视频", "Open video")}
             hoverStyle={{ backgroundColor: V.ghostHover }}
             style={{
               height: 30,
@@ -1630,7 +1941,7 @@ export function ViewerWindow() {
               justifyContent: "center",
             }}
           >
-            <Text style={{ color: V.textPrimary, fontSize: 12 }}>打开视频...</Text>
+            <Text style={{ color: V.textPrimary, fontSize: 12 }}>{t("viewer.openVideo")}</Text>
           </Button>
 
           <Button
@@ -1639,7 +1950,7 @@ export function ViewerWindow() {
               favoritesOnly.set(next);
               refreshGallery(currentFolder(), searchQuery(), next);
             }}
-            accessibilityLabel="仅看收藏"
+            accessibilityLabel={tr("仅看收藏", "Favorites only")}
             hoverStyle={{ backgroundColor: favoritesOnly() ? V.accentHover : V.ghostHover }}
             style={{
               height: 30,
@@ -1653,14 +1964,14 @@ export function ViewerWindow() {
               justifyContent: "center",
             }}
           >
-            <Text style={{ color: favoritesOnly() ? "#FFFFFF" : V.violetTint, fontSize: 12 }}>
-              {favoritesOnly() ? "★ 已收藏" : "☆ 收藏"}
+            <Text style={{ color: favoritesOnly() ? V.textOnAccent : V.violetTint, fontSize: 12 }}>
+              {favoritesOnly() ? `★ ${t("viewer.favorites")}` : `☆ ${t("viewer.favorites")}`}
             </Text>
           </Button>
 
           <Button
             onPress={() => refreshGallery(currentFolder(), searchQuery(), favoritesOnly())}
-            accessibilityLabel="刷新索引"
+            accessibilityLabel={tr("刷新索引", "Refresh index")}
             hoverStyle={{ backgroundColor: V.ghostHover }}
             style={{
               height: 30,
@@ -1674,14 +1985,33 @@ export function ViewerWindow() {
               justifyContent: "center",
             }}
           >
-            <Text style={{ color: V.textSecondary, fontSize: 12 }}>刷新</Text>
+            <Text style={{ color: V.textSecondary, fontSize: 12 }}>{t("viewer.refresh")}</Text>
           </Button>
         </View>
 
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+          {viewMode() === "viewer" && currentItem() && fileExtension(currentItem()!.path) === "gif" ? (
+            <Button
+              onPress={() => openGifEditor(currentItem()!.path)}
+              accessibilityLabel={tr("GIF 逐帧编辑", "Edit GIF frames")}
+              hoverStyle={{ backgroundColor: V.accentHover }}
+              style={{
+                height: 30,
+                paddingLeft: 10,
+                paddingRight: 10,
+                borderRadius: 7,
+                backgroundColor: V.accentSoft,
+                borderWidth: 1,
+                borderColor: V.borderViolet,
+                justifyContent: "center",
+              }}
+            >
+              <Text style={{ color: V.violetTint, fontSize: 11.5, fontWeight: "600" }}>{t("viewer.gifFrames")}</Text>
+            </Button>
+          ) : null}
           <Input
             value={searchQuery()}
-            placeholder="搜索图片 / 视频 / OCR..."
+            placeholder={t("viewer.searchPlaceholder")}
             onChange={(e) => {
               searchQuery.set(e.value);
               refreshGallery(currentFolder(), e.value);
@@ -1689,7 +2019,7 @@ export function ViewerWindow() {
             style={{
               width: 210,
               height: 30,
-              backgroundColor: "rgba(255, 255, 255, 0.06)",
+              backgroundColor: V.bgWell,
               borderRadius: 7,
               borderWidth: 1,
               borderColor: V.borderHairline,
@@ -1713,7 +2043,7 @@ export function ViewerWindow() {
             }}
           >
             <Text style={{ color: V.violetTint, fontSize: 11, fontVariant: ["tabular-nums"] }}>
-              {`共 ${galleryTotal()} 项`}
+              {tr(`共 ${galleryTotal()} 项`, `${galleryTotal()} items`)}
             </Text>
           </View>
 
@@ -1725,14 +2055,14 @@ export function ViewerWindow() {
                 handleLeaveViewerToList();
               }
             }}
-            accessibilityLabel="切换查看模式"
+            accessibilityLabel={tr("切换查看模式", "Toggle view mode")}
             hoverStyle={{ backgroundColor: V.ghostHover }}
             style={{
               height: 30,
               paddingLeft: 10,
               paddingRight: 10,
               borderRadius: 7,
-              backgroundColor: viewMode() === "viewer" ? "rgba(139, 92, 246, 0.24)" : V.bgCard,
+              backgroundColor: viewMode() === "viewer" ? V.accentSoft : V.bgCard,
               borderWidth: 1,
               borderColor: viewMode() === "viewer" ? V.borderViolet : V.borderHairline,
               alignItems: "center",
@@ -1740,7 +2070,7 @@ export function ViewerWindow() {
             }}
           >
             <Text style={{ color: V.textPrimary, fontSize: 12 }}>
-              {viewMode() === "viewer" ? "返回网格" : "打开查看"}
+              {viewMode() === "viewer" ? t("viewer.backToGrid") : t("viewer.openViewer")}
             </Text>
           </Button>
         </View>
@@ -1786,17 +2116,17 @@ export function ViewerWindow() {
               <View style={{ flex: 1, minHeight: 420, alignItems: "center", justifyContent: "center", gap: 8 }}>
                 <Text style={{ color: V.textPrimary, fontSize: 15, fontWeight: "600" }}>
                   {galleryLoading()
-                    ? "正在后台索引当前文件夹..."
+                    ? t("viewer.emptyIndexing")
                     : searchQuery().trim()
-                      ? `未找到匹配「${searchQuery().trim()}」的图片或视频`
-                      : "当前目录暂无图片或视频"}
+                      ? t("viewer.emptyNotFound").replace("%{q}", searchQuery().trim())
+                      : t("viewer.emptyFolder")}
                 </Text>
                 <Text style={{ color: V.textSecondary, fontSize: 12 }}>
                   {galleryLoading()
-                    ? "目录扫描不会阻塞界面，完成后将自动显示结果"
+                    ? tr("目录扫描不会阻塞界面，完成后将自动显示结果", "Folder scanning runs in the background and results appear automatically")
                     : searchQuery().trim()
-                      ? "请尝试更换文件名/OCR 关键词，或清空搜索框"
-                      : "使用 Alt+W 截图后将自动录入 SQLite 索引，或直接拖入图片 / 视频 / 文件夹"}
+                      ? tr("请尝试更换文件名/OCR 关键词，或清空搜索框", "Try another filename/OCR keyword, or clear the search box")
+                      : tr("使用 Alt+W 截图后将自动录入 SQLite 索引，或直接拖入图片 / 视频 / 文件夹", "Captures with Alt+W are indexed automatically, or drop images / videos / folders here")}
                 </Text>
               </View>
             }
@@ -1812,7 +2142,7 @@ export function ViewerWindow() {
                     return (
                       <Button
                         onPress={() => openImageInViewer(cell.index)}
-                        accessibilityLabel={`查看 ${cell.item.filename}`}
+                        accessibilityLabel={tr(`查看 ${cell.item.filename}`, `View ${cell.item.filename}`)}
                         hoverStyle={{ backgroundColor: V.bgCardHover, borderColor: V.borderViolet }}
                         activeStyle={{ transform: [{ scale: 0.98 }] }}
                         style={{
@@ -1931,7 +2261,7 @@ export function ViewerWindow() {
                                     textOverflow: "ellipsis",
                                   }}
                                 >
-                                  {thumbFailed() ? `${extLabel} · 暂无封面` : "正在生成封面..."}
+                                  {thumbFailed() ? `${extLabel} · ${tr("暂无封面", "No cover")}` : tr("正在生成封面...", "Generating cover...")}
                                 </Text>
                               </View>
                             )
@@ -1942,7 +2272,7 @@ export function ViewerWindow() {
                             />
                           ) : (
                             <Text style={{ color: V.textSecondary, fontSize: 11 }}>
-                              {thumbFailed() ? "缩略图不可用" : "生成缩略图..."}
+                              {thumbFailed() ? tr("缩略图不可用", "Thumbnail unavailable") : tr("生成缩略图...", "Generating thumbnail...")}
                             </Text>
                           )}
                         </View>
@@ -1979,6 +2309,8 @@ export function ViewerWindow() {
         </View>
       ) : viewMode() === "editor" ? (
         <MediaEditorPanel />
+      ) : gifEditorOpen() ? (
+        <GifFrameEditorPanel />
       ) : (
         <View style={{ flex: 1, backgroundColor: "#0B0A12", overflow: "hidden" }}>
           {viewerShowsVideo() ? (
@@ -1993,12 +2325,12 @@ export function ViewerWindow() {
             >
               {viewerVideoError() ? (
                 <View style={{ width: 420, maxWidth: "88%", alignItems: "center", gap: 10, padding: 18 }}>
-                  <Text style={{ color: "#FDA4AF", fontSize: 15, fontWeight: "600" }}>视频播放失败</Text>
+                  <Text style={{ color: V.dangerText, fontSize: 15, fontWeight: "600" }}>{t("viewer.videoFailed")}</Text>
                   <Text style={{ color: V.textSecondary, fontSize: 12, textAlign: "center" }}>
                     {viewerVideoError()}
                   </Text>
                   <Text style={{ color: V.textMuted, fontSize: 11, textAlign: "center" }}>
-                    该格式可能需要系统解码器；可尝试用系统播放器打开，或进入内置编辑器用 FFmpeg 异步解析与导出。
+                    {tr("该格式可能需要系统解码器；可尝试用系统播放器打开，或进入内置编辑器用 FFmpeg 异步解析与导出。", "This format may need a system decoder; open it in the system player, or use the built-in editor for async FFmpeg probing and export.")}
                   </Text>
                   <View style={{ flexDirection: "row", alignItems: "center", gap: 8, marginTop: 4 }}>
                     <Button
@@ -2023,7 +2355,7 @@ export function ViewerWindow() {
                         justifyContent: "center",
                       }}
                     >
-                      <Text style={{ color: V.textPrimary, fontSize: 12 }}>重试</Text>
+                      <Text style={{ color: V.textPrimary, fontSize: 12 }}>{t("viewer.retry")}</Text>
                     </Button>
                     <Button
                       onPress={() => {
@@ -2042,7 +2374,7 @@ export function ViewerWindow() {
                         justifyContent: "center",
                       }}
                     >
-                      <Text style={{ color: V.textPrimary, fontSize: 12 }}>用系统播放器打开</Text>
+                      <Text style={{ color: V.textPrimary, fontSize: 12 }}>{t("viewer.systemPlayer")}</Text>
                     </Button>
                     <Button
                       onPress={handleEnterViewerEditor}
@@ -2056,7 +2388,7 @@ export function ViewerWindow() {
                         justifyContent: "center",
                       }}
                     >
-                      <Text style={{ color: "#FFFFFF", fontSize: 12, fontWeight: "600" }}>进入编辑</Text>
+                      <Text style={{ color: V.textOnAccent, fontSize: 12, fontWeight: "600" }}>{t("viewer.enterEdit")}</Text>
                     </Button>
                   </View>
                 </View>
@@ -2098,7 +2430,7 @@ export function ViewerWindow() {
                     backgroundColor: "rgba(0, 0, 0, 0.62)",
                   }}
                 >
-                  <Text style={{ color: V.textPrimary, fontSize: 12 }}>正在加载视频...</Text>
+                  <Text style={{ color: V.textPrimary, fontSize: 12 }}>{t("viewer.videoLoading")}</Text>
                 </View>
               ) : null}
               {!viewerVideoError() && viewerVideoLoaded() && viewerVideoBuffering() ? (
@@ -2115,7 +2447,7 @@ export function ViewerWindow() {
                     backgroundColor: "rgba(0, 0, 0, 0.66)",
                   }}
                 >
-                  <Text style={{ color: V.textPrimary, fontSize: 11 }}>缓冲中...</Text>
+                  <Text style={{ color: V.textPrimary, fontSize: 11 }}>{t("viewer.buffering")}</Text>
                 </View>
               ) : null}
             </View>
@@ -2149,7 +2481,7 @@ export function ViewerWindow() {
                   if (!img?.ok || !img.dataUrl) {
                     return (
                       <View style={{ flex: 1, alignItems: "center", justifyContent: "center" }}>
-                        <Text style={{ color: V.textSecondary, fontSize: 13 }}>{img?.error ?? "正在加载图像..."}</Text>
+                        <Text style={{ color: V.textSecondary, fontSize: 13 }}>{img?.error ?? tr("正在加载图像...", "Loading image...")}</Text>
                       </View>
                     );
                   }
@@ -2180,6 +2512,32 @@ export function ViewerWindow() {
                           cursor: "crosshair",
                         }}
                       >
+                        {(() => {
+                          const corners = perspectiveCorners();
+                          return corners.map((pt, idx) => {
+                            const next = corners[(idx + 1) % corners.length];
+                            const x1 = pt.x * box.width;
+                            const y1 = pt.y * box.height;
+                            const x2 = next.x * box.width;
+                            const y2 = next.y * box.height;
+                            const length = Math.max(1, Math.hypot(x2 - x1, y2 - y1));
+                            const angle = (Math.atan2(y2 - y1, x2 - x1) * 180) / Math.PI;
+                            return (
+                              <View
+                                style={{
+                                  position: "absolute",
+                                  left: (x1 + x2) / 2 - length / 2,
+                                  top: (y1 + y2) / 2 - 1,
+                                  width: length,
+                                  height: 2,
+                                  backgroundColor: V.accentSolid,
+                                  pointerEvents: "none",
+                                  transform: [{ rotate: `${angle}deg` }],
+                                }}
+                              />
+                            );
+                          });
+                        })()}
                         {perspectiveCorners().map((pt, idx) => (
                           <View
                             style={{
@@ -2191,12 +2549,12 @@ export function ViewerWindow() {
                               borderRadius: 11,
                               backgroundColor: perspectiveDragIndex === idx ? V.accentSolid : V.bgElevated,
                               borderWidth: 2,
-                              borderColor: "#FFFFFF",
+                              borderColor: V.textOnAccent,
                               alignItems: "center",
                               justifyContent: "center",
                             }}
                           >
-                            <Text style={{ color: perspectiveDragIndex === idx ? "#FFFFFF" : V.violetTint, fontSize: 8, fontWeight: "700" }}>
+                            <Text style={{ color: perspectiveDragIndex === idx ? V.textOnAccent : V.violetTint, fontSize: 8, fontWeight: "700" }}>
                               {["TL", "TR", "BR", "BL"][idx]}
                             </Text>
                           </View>
@@ -2206,8 +2564,14 @@ export function ViewerWindow() {
                         style={{ position: "absolute", top: 14, left: 0, right: 0, alignItems: "center", pointerEvents: "none" }}
                       >
                         <View style={{ paddingLeft: 12, paddingRight: 12, paddingTop: 6, paddingBottom: 6, borderRadius: 8, backgroundColor: "rgba(0,0,0,0.72)" }}>
-                          <Text style={{ color: "#FFFFFF", fontSize: 11.5 }}>
-                            透视校正：拖动四角到目标边缘（TL→TR→BR→BL）· Enter 应用 · Esc 取消
+                          <Text style={{ color: perspectiveError() ? V.dangerText : V.textPrimary, fontSize: 11.5 }}>
+                            {perspectiveError()
+                              ? perspectiveError()
+                              : perspectiveBusy()
+                                ? tr("正在后台执行透视校正…", "Perspective correction running in background...")
+                                : isConvexQuad(perspectiveCorners())
+                                  ? tr("透视校正：拖动四角到目标边缘（TL→TR→BR→BL）· Enter 应用 · Esc 取消", "Perspective: drag the four corners to the edges (TL→TR→BR→BL) · Enter applies · Esc cancels")
+                                  : tr("四角发生交叉或退化：请拖动为凸四边形后再应用", "Corners cross or degenerate: drag into a convex quad before applying")}
                           </Text>
                         </View>
                       </View>
@@ -2215,8 +2579,9 @@ export function ViewerWindow() {
                         <View style={{ height: 36, paddingLeft: 10, paddingRight: 10, borderRadius: 9, backgroundColor: V.bgElevated, borderWidth: 1, borderColor: V.borderViolet, flexDirection: "row", alignItems: "center", gap: 6 }}>
                           <Button
                             onPress={resetPerspectiveCorners}
+                            disabled={perspectiveBusy()}
                             hoverStyle={{ backgroundColor: V.ghostHover }}
-                            style={{ height: 26, paddingLeft: 9, paddingRight: 9, borderRadius: 6, backgroundColor: V.bgCard, justifyContent: "center" }}
+                            style={{ height: 26, paddingLeft: 9, paddingRight: 9, borderRadius: 6, backgroundColor: V.bgCard, justifyContent: "center", opacity: perspectiveBusy() ? 0.45 : 1 }}
                           >
                             <Text style={{ color: V.textPrimary, fontSize: 11 }}>重置四角</Text>
                           </Button>
@@ -2229,10 +2594,13 @@ export function ViewerWindow() {
                           </Button>
                           <Button
                             onPress={applyPerspectiveMode}
+                            disabled={perspectiveBusy() || !isConvexQuad(perspectiveCorners())}
                             hoverStyle={{ backgroundColor: V.accentHover }}
-                            style={{ height: 26, paddingLeft: 12, paddingRight: 12, borderRadius: 6, backgroundColor: V.accentSolid, justifyContent: "center" }}
+                            style={{ height: 26, paddingLeft: 12, paddingRight: 12, borderRadius: 6, backgroundColor: V.accentSolid, justifyContent: "center", opacity: perspectiveBusy() || !isConvexQuad(perspectiveCorners()) ? 0.45 : 1 }}
                           >
-                            <Text style={{ color: "#FFFFFF", fontSize: 11, fontWeight: "600" }}>应用校正 (Enter)</Text>
+                            <Text style={{ color: V.textOnAccent, fontSize: 11, fontWeight: "600" }}>
+                              {perspectiveBusy() ? "校正中…" : "应用校正 (Enter)"}
+                            </Text>
                           </Button>
                         </View>
                       </View>
@@ -2262,7 +2630,7 @@ export function ViewerWindow() {
               </View>
             ) : (
               <Text style={{ color: V.textSecondary, fontSize: 13 }}>
-                {viewerImage()?.error ?? "正在加载图像..."}
+                {viewerImage()?.error ?? tr("正在加载图像...", "Loading image...")}
               </Text>
             )}
           </View>
@@ -2287,7 +2655,7 @@ export function ViewerWindow() {
             >
               <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
                 <Text style={{ color: V.violetTint, fontSize: 12, fontWeight: "600" }}>
-                  {currentIsVideo() ? "视频信息 (I)" : "图片信息 (I)"}
+                  {currentIsVideo() ? tr("视频信息 (I)", "Video info (I)") : tr("图片信息 (I)", "Image info (I)")}
                 </Text>
                 <Button
                   onPress={() => showInfoHud.set(false)}
@@ -2310,17 +2678,29 @@ export function ViewerWindow() {
               </Text>
               <Text style={{ color: V.textSecondary, fontSize: 11, fontVariant: ["tabular-nums"] }}>
                 {currentIsVideo()
-                  ? `尺寸：${currentItem()!.width > 0 ? `${currentItem()!.width} × ${currentItem()!.height}` : "解析中"} · 时长 ${formatPlaybackTime(viewerVideoDuration())}`
-                  : `尺寸：${currentItem()!.width} × ${currentItem()!.height} (${((currentItem()!.width * currentItem()!.height) / 1_000_000).toFixed(2)} MP)`}
+                  ? tr(
+                      `尺寸：${currentItem()!.width > 0 ? `${currentItem()!.width} × ${currentItem()!.height}` : "解析中"} · 时长 ${formatPlaybackTime(viewerVideoDuration())}`,
+                      `Size: ${currentItem()!.width > 0 ? `${currentItem()!.width} × ${currentItem()!.height}` : "probing"} · Duration ${formatPlaybackTime(viewerVideoDuration())}`,
+                    )
+                  : tr(
+                      `尺寸：${currentItem()!.width} × ${currentItem()!.height} (${((currentItem()!.width * currentItem()!.height) / 1_000_000).toFixed(2)} MP)`,
+                      `Size: ${currentItem()!.width} × ${currentItem()!.height} (${((currentItem()!.width * currentItem()!.height) / 1_000_000).toFixed(2)} MP)`,
+                    )}
               </Text>
               <Text style={{ color: V.textSecondary, fontSize: 11, fontVariant: ["tabular-nums"] }}>
                 {currentIsVideo()
-                  ? `体积：${formatSizeKb(currentItem()!.fileSize)} · 当前 ${formatPlaybackTime(viewerVideoTime())} · 倍速 ${viewerVideoRate()}x · 音量 ${viewerVideoMuted() ? "静音" : `${Math.round(viewerVideoVolume() * 100)}%`}`
-                  : `体积：${formatSizeKb(currentItem()!.fileSize)} · 缩放 ${Math.round(viewerZoom() * 100)}% · 旋转 ${viewerRotation()}°`}
+                  ? tr(
+                      `体积：${formatSizeKb(currentItem()!.fileSize)} · 当前 ${formatPlaybackTime(viewerVideoTime())} · 倍速 ${viewerVideoRate()}x · 音量 ${viewerVideoMuted() ? "静音" : `${Math.round(viewerVideoVolume() * 100)}%`}`,
+                      `Size: ${formatSizeKb(currentItem()!.fileSize)} · At ${formatPlaybackTime(viewerVideoTime())} · ${viewerVideoRate()}x · Volume ${viewerVideoMuted() ? "muted" : `${Math.round(viewerVideoVolume() * 100)}%`}`,
+                    )
+                  : tr(
+                      `体积：${formatSizeKb(currentItem()!.fileSize)} · 缩放 ${Math.round(viewerZoom() * 100)}% · 旋转 ${viewerRotation()}°`,
+                      `Size: ${formatSizeKb(currentItem()!.fileSize)} · Zoom ${Math.round(viewerZoom() * 100)}% · Rotate ${viewerRotation()}°`,
+                    )}
               </Text>
               <Text
                 style={{
-                  color: "#71717A",
+                  color: V.textMuted,
                   fontSize: 10.5,
                   numberOfLines: 1,
                   textOverflow: "ellipsis-middle",
@@ -2328,23 +2708,23 @@ export function ViewerWindow() {
               >
                 {currentItem()!.path}
               </Text>
-              <Text style={{ color: "#71717A", fontSize: 10.5 }}>
+              <Text style={{ color: V.textMuted, fontSize: 10.5 }}>
                 {currentIsVideo()
-                  ? "快捷键：Space 播放/暂停 · ←/→ 跳转 1s · PageUp/PageDown 切项 · M 静音 · E 编辑 · F 全屏"
-                  : "快捷键：←/→ 切图 · 双击/滚轮缩放 · P 贴图 · R 旋转 · F 全屏"}
+                  ? tr("快捷键：Space 播放/暂停 · ←/→ 跳转 1s · PageUp/PageDown 切项 · M 静音 · E 编辑 · F 全屏", "Keys: Space play/pause · ←/→ seek 1s · PageUp/PageDown items · M mute · E edit · F fullscreen")
+                  : tr("快捷键：←/→ 切图 · 双击/滚轮缩放 · P 贴图 · R 旋转 · F 全屏", "Keys: ←/→ images · double-click/wheel zoom · P pin · R rotate · F fullscreen")}
               </Text>
             </View>
           ) : null}
 
           {/* OCR 识字结果浮层 */}
-          {!currentIsVideo() && viewerOcrText() !== null ? (
+          {!currentIsVideo() && (viewerOcrBusy() || viewerOcrText() !== null) ? (
             <View
               style={{
                 position: "absolute",
                 top: 18,
                 right: 18,
                 width: 360,
-                maxHeight: 390,
+                maxHeight: 420,
                 backgroundColor: V.bgElevated,
                 borderRadius: 10,
                 borderWidth: 1,
@@ -2356,11 +2736,14 @@ export function ViewerWindow() {
             >
               <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
                 <Text style={{ color: V.violetTint, fontSize: 12, fontWeight: "600" }}>
-                  {`离线 OCR 结果 · ${viewerOcrElapsed().toFixed(0)}ms`}
+                  {viewerOcrBusy()
+                    ? tr("离线 OCR 识别中（后台线程）…", "Offline OCR running (background thread)...")
+                    : tr(`离线 OCR 结果 · ${viewerOcrElapsed().toFixed(0)}ms`, `Offline OCR result · ${viewerOcrElapsed().toFixed(0)}ms`)}
                 </Text>
                 <View style={{ flexDirection: "row", gap: 6 }}>
                   <Button
                     onPress={handleCopyViewerOcr}
+                    disabled={viewerOcrBusy() || !viewerOcrHasContent()}
                     hoverStyle={{ backgroundColor: V.accentHover }}
                     style={{
                       height: 22,
@@ -2369,18 +2752,17 @@ export function ViewerWindow() {
                       borderRadius: 5,
                       backgroundColor: V.accentSolid,
                       justifyContent: "center",
+                      opacity: viewerOcrBusy() || !viewerOcrHasContent() ? 0.45 : 1,
                     }}
                   >
-                    <Text style={{ color: "#FFFFFF", fontSize: 11, fontWeight: "600" }}>
-                      {viewerOcrView() === "markdown" ? "复制 Markdown" : "复制文字"}
+                    <Text style={{ color: V.textOnAccent, fontSize: 11, fontWeight: "600" }}>
+                      {viewerOcrView() === "markdown" ? t("viewer.ocrCopyMd") : tr("复制文字", "Copy text")}
                     </Text>
                   </Button>
                   <Button
-                    onPress={() => {
-                      viewerOcrText.set(null);
-                    }}
+                    onPress={() => clearViewerOcrState()}
                     hoverStyle={{ backgroundColor: V.ghostHover }}
-                    style={{ width: 22, height: 22, borderRadius: 5, alignItems: "center", justifyContent: "center" }}
+                    style={{ width: 22, height: 22, borderRadius: 5, alignItems: "center", justifyContent: "center", backgroundColor: V.bgCard }}
                   >
                     <Image src={closeIcon} style={{ width: 10, height: 10, tintColor: V.textSecondary }} />
                   </Button>
@@ -2392,6 +2774,7 @@ export function ViewerWindow() {
                   return (
                     <Button
                       onPress={() => viewerOcrView.set(mode)}
+                      disabled={viewerOcrBusy() || !viewerOcrHasContent()}
                       hoverStyle={{ backgroundColor: active ? V.accentHover : V.ghostHover }}
                       style={{
                         height: 24,
@@ -2405,7 +2788,7 @@ export function ViewerWindow() {
                       }}
                     >
                       <Text style={{ color: active ? V.violetTint : V.textSecondary, fontSize: 10.5, fontWeight: active ? "600" : "500" }}>
-                        {mode === "markdown" ? "Markdown" : "纯文本"}
+                        {mode === "markdown" ? "Markdown" : t("viewer.ocrText")}
                       </Text>
                     </Button>
                   );
@@ -2413,6 +2796,7 @@ export function ViewerWindow() {
                 <View style={{ flex: 1 }} />
                 <Button
                   onPress={handleExportViewerOcrMarkdown}
+                  disabled={viewerOcrBusy() || !viewerOcrHasContent()}
                   hoverStyle={{ backgroundColor: V.accentHover }}
                   style={{
                     height: 24,
@@ -2421,15 +2805,52 @@ export function ViewerWindow() {
                     borderRadius: 5,
                     backgroundColor: V.accentSolid,
                     justifyContent: "center",
+                    opacity: viewerOcrBusy() || !viewerOcrHasContent() ? 0.45 : 1,
                   }}
                 >
-                  <Text style={{ color: "#FFFFFF", fontSize: 10.5, fontWeight: "600" }}>导出 .md</Text>
+                  <Text style={{ color: V.textOnAccent, fontSize: 10.5, fontWeight: "600" }}>{t("viewer.ocrExportMd")}</Text>
                 </Button>
               </View>
-              <Scroll style={{ maxHeight: 280 }}>
-                <Text style={{ color: V.textPrimary, fontSize: 12 }}>
-                  {viewerOcrView() === "markdown" ? (viewerOcrMarkdown() || viewerOcrText() || "") : (viewerOcrText() || "")}
+              {!viewerOcrBusy() ? (
+                <Text style={{ color: V.textMuted, fontSize: 10, numberOfLines: 2 }}>
+                  {(() => {
+                    const layout = viewerOcrLayout();
+                    const figures = viewerOcrFigures();
+                    const tables = layout.filter((b) => b.kind === "table").length;
+                    const formulas = layout.filter((b) => b.kind === "formula").length;
+                    return tr(
+                      `Stage B 版式：${layout.length} 块 · 表格 ${tables} · 公式 ${formulas} · 图区块 ${figures.length}`,
+                      `Stage B layout: ${layout.length} blocks · ${tables} tables · ${formulas} formulas · ${figures.length} figures`,
+                    );
+                  })()}
                 </Text>
+              ) : null}
+              <Scroll style={{ maxHeight: 265 }}>
+                {viewerOcrBusy() ? (
+                  <Text style={{ color: V.textSecondary, fontSize: 12 }}>{tr("正在释放 UI 线程：后台解码、识别并生成 Markdown/LaTeX…", "Keeping the UI thread free: decoding, recognizing and generating Markdown/LaTeX in background...")}</Text>
+                ) : viewerOcrError() ? (
+                  <Text style={{ color: V.dangerText, fontSize: 12 }}>{viewerOcrError()}</Text>
+                ) : !viewerOcrHasContent() ? (
+                  <Text style={{ color: V.textSecondary, fontSize: 12 }}>{tr("（未检测到可导出的文字或图区块）", "(No exportable text or figure blocks detected)")}</Text>
+                ) : (
+                  <View style={{ gap: 8 }}>
+                    <Text style={{ color: V.textPrimary, fontSize: 12 }}>
+                      {viewerOcrView() === "markdown" ? (viewerOcrMarkdown() || viewerOcrText() || "") : (viewerOcrText() || "")}
+                    </Text>
+                    {viewerOcrFigures().length > 0 ? (
+                      <View style={{ gap: 4, paddingTop: 6, borderTopWidth: 1, borderTopColor: V.borderHairline }}>
+                        <Text style={{ color: V.textSection, fontSize: 10.5, fontWeight: "600" }}>
+                          {tr("图区块（导出 .md 时自动裁剪为 assets）", "Figure blocks (cropped to assets when exporting .md)")}
+                        </Text>
+                        {viewerOcrFigures().map((fig) => (
+                          <Text style={{ color: V.textSecondary, fontSize: 10.5 }}>
+                            {tr(`图 ${fig.index} · ${fig.width}×${fig.height} @ (${fig.x}, ${fig.y})`, `Figure ${fig.index} · ${fig.width}×${fig.height} @ (${fig.x}, ${fig.y})`)}
+                          </Text>
+                        ))}
+                      </View>
+                    ) : null}
+                  </View>
+                )}
               </Scroll>
             </View>
           ) : null}
@@ -2441,8 +2862,8 @@ export function ViewerWindow() {
                 position: "absolute",
                 top: 18,
                 right: 18,
-                width: 360,
-                maxHeight: 390,
+                width: 380,
+                maxHeight: 430,
                 backgroundColor: V.bgElevated,
                 borderRadius: 10,
                 borderWidth: 1,
@@ -2453,32 +2874,83 @@ export function ViewerWindow() {
               }}
             >
               <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
-                <Text style={{ color: V.violetTint, fontSize: 12, fontWeight: "600" }}>本地离线图像解读</Text>
+                <Text style={{ color: V.violetTint, fontSize: 12, fontWeight: "600" }}>{t("viewer.localInsight")}</Text>
                 <View style={{ flexDirection: "row", gap: 6 }}>
                   <Button
                     onPress={() => {
                       if (PixWitCore.copyText(viewerInsightMarkdown())) {
-                        galleryStatus.set("已复制本地解读 Markdown");
+                        galleryStatus.set(tr("已复制本地解读 Markdown", "Local insight Markdown copied"));
                       }
                     }}
+                    disabled={!viewerInsightMarkdown().trim()}
                     hoverStyle={{ backgroundColor: V.accentHover }}
                     style={{ height: 22, paddingLeft: 8, paddingRight: 8, borderRadius: 5, backgroundColor: V.accentSolid, justifyContent: "center" }}
                   >
-                    <Text style={{ color: "#FFFFFF", fontSize: 11, fontWeight: "600" }}>复制解读</Text>
+                    <Text style={{ color: V.textOnAccent, fontSize: 11, fontWeight: "600" }}>{tr("复制解读", "Copy insight")}</Text>
                   </Button>
                   <Button
                     onPress={() => viewerInsightOpen.set(false)}
                     hoverStyle={{ backgroundColor: V.ghostHover }}
-                    style={{ width: 22, height: 22, borderRadius: 5, alignItems: "center", justifyContent: "center" }}
+                    style={{ width: 22, height: 22, borderRadius: 5, alignItems: "center", justifyContent: "center", backgroundColor: V.bgCard }}
                   >
                     <Image src={closeIcon} style={{ width: 10, height: 10, tintColor: V.textSecondary }} />
                   </Button>
                 </View>
               </View>
+              <Text style={{ color: V.textMuted, fontSize: 10 }}>
+                {tr("离线本地统计与启发式解读 · 不联网 · 未使用外部大模型 · 不写入历史", "Offline local statistics & heuristic insight · no network · no external LLM · not written to history")}
+              </Text>
+              {(() => {
+                const meta = viewerInsightMeta();
+                if (!meta) return null;
+                const palette = Array.isArray(meta.palette) ? meta.palette.filter(Boolean).slice(0, 5) : [];
+                return (
+                  <View style={{ gap: 5 }}>
+                    {palette.length > 0 ? (
+                      <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+                        <Text style={{ color: V.textSection, fontSize: 10, marginRight: 2 }}>{tr("主色板", "Palette")}</Text>
+                        {palette.map((hex, idx) => (
+                          <View
+                            style={{ width: 14, height: 14, borderRadius: 4, backgroundColor: hex, borderWidth: 1, borderColor: V.borderHairline }}
+                          />
+                        ))}
+                      </View>
+                    ) : null}
+                    <Text style={{ color: V.textSecondary, fontSize: 10.5 }}>
+                      {[
+                        meta.width && meta.height ? `${meta.width}×${meta.height}` : "",
+                        meta.format ?? "",
+                        meta.brightness != null ? tr(`亮度 ${meta.brightness}/255`, `Brightness ${meta.brightness}/255`) : "",
+                        meta.contrast != null ? tr(`对比度 ${meta.contrast}/255`, `Contrast ${meta.contrast}/255`) : "",
+                        meta.edgeDensity != null ? tr(`边缘密度 ${Math.round(meta.edgeDensity * 100)}%`, `Edge density ${Math.round(meta.edgeDensity * 100)}%`) : "",
+                      ].filter(Boolean).join(" · ")}
+                    </Text>
+                    <Text style={{ color: V.textSecondary, fontSize: 10.5 }}>
+                      {[
+                        meta.orientation === "horizontal" ? tr("横向结构", "Horizontal layout") : meta.orientation === "vertical" ? tr("纵向结构", "Vertical layout") : meta.orientation ?? "",
+                        meta.category ?? "",
+                        meta.layoutSummary ?? "",
+                      ].filter(Boolean).join(" · ")}
+                    </Text>
+                    {meta.layout && meta.layout.length > 0 ? (
+                      <View style={{ gap: 2, paddingTop: 4, borderTopWidth: 1, borderTopColor: V.borderHairline }}>
+                        <Text style={{ color: V.textSection, fontSize: 10, fontWeight: "600" }}>
+                          {tr(`版式结构 · ${meta.layout.length} 块 · 图区块 ${meta.figures?.length ?? 0}`, `Layout · ${meta.layout.length} blocks · ${meta.figures?.length ?? 0} figures`)}
+                        </Text>
+                        {meta.layout.slice(0, 8).map((b, i) => (
+                          <Text style={{ color: V.textMuted, fontSize: 10, numberOfLines: 1, textOverflow: "ellipsis" }}>
+                            {`[${b.kind}] ${b.text}`}
+                          </Text>
+                        ))}
+                      </View>
+                    ) : null}
+                  </View>
+                );
+              })()}
               {viewerInsightSummary() ? (
                 <Text style={{ color: V.textSecondary, fontSize: 11 }}>{viewerInsightSummary()}</Text>
               ) : null}
-              <Scroll style={{ maxHeight: 280 }}>
+              <Scroll style={{ maxHeight: 250 }}>
                 <Text style={{ color: V.textPrimary, fontSize: 12 }}>{viewerInsightMarkdown()}</Text>
               </Scroll>
             </View>
@@ -2502,33 +2974,35 @@ export function ViewerWindow() {
                   boxShadow: [{ x: 0, y: 8, blur: 22, color: "rgba(0, 0, 0, 0.55)" }],
                 }}
               >
-                <Text style={{ color: V.textMuted, fontSize: 10.5 }}>后期:</Text>
+                <Text style={{ color: V.textMuted, fontSize: 10.5 }}>{tr("后期:", "Post:")}</Text>
                 <Button
                   onPress={enterPerspectiveMode}
                   hoverStyle={{ backgroundColor: V.ghostHover }}
                   style={{ height: 24, paddingLeft: 8, paddingRight: 8, borderRadius: 5, backgroundColor: V.bgCard, justifyContent: "center" }}
                 >
-                  <Text style={{ color: V.textPrimary, fontSize: 10.5 }}>透视校正</Text>
+                  <Text style={{ color: V.textPrimary, fontSize: 10.5 }}>{t("viewer.perspective")}</Text>
                 </Button>
                 <Button
                   onPress={() => {
                     showEditMenu.set(false);
                     handlePrintViewerImage();
                   }}
+                  disabled={printBusy()}
                   hoverStyle={{ backgroundColor: V.ghostHover }}
-                  style={{ height: 24, paddingLeft: 8, paddingRight: 8, borderRadius: 5, backgroundColor: V.bgCard, justifyContent: "center" }}
+                  style={{ height: 24, paddingLeft: 8, paddingRight: 8, borderRadius: 5, backgroundColor: V.bgCard, justifyContent: "center", opacity: printBusy() ? 0.5 : 1 }}
                 >
-                  <Text style={{ color: V.textPrimary, fontSize: 10.5 }}>打印</Text>
+                  <Text style={{ color: V.textPrimary, fontSize: 10.5 }}>{printBusy() ? tr("打印准备中…", "Preparing print...") : t("viewer.print")}</Text>
                 </Button>
                 <Button
                   onPress={() => {
                     showEditMenu.set(false);
                     handleAnalyzeImageLocally();
                   }}
+                  disabled={viewerInsightBusy()}
                   hoverStyle={{ backgroundColor: V.ghostHover }}
-                  style={{ height: 24, paddingLeft: 8, paddingRight: 8, borderRadius: 5, backgroundColor: V.bgCard, justifyContent: "center" }}
+                  style={{ height: 24, paddingLeft: 8, paddingRight: 8, borderRadius: 5, backgroundColor: V.bgCard, justifyContent: "center", opacity: viewerInsightBusy() ? 0.5 : 1 }}
                 >
-                  <Text style={{ color: V.textPrimary, fontSize: 10.5 }}>本地解读</Text>
+                  <Text style={{ color: V.textPrimary, fontSize: 10.5 }}>{viewerInsightBusy() ? tr("解读中…", "Analyzing...") : t("viewer.localInsight")}</Text>
                 </Button>
               </View>
             </View>
@@ -2552,7 +3026,7 @@ export function ViewerWindow() {
                   boxShadow: [{ x: 0, y: 8, blur: 22, color: "rgba(0, 0, 0, 0.55)" }],
                 }}
               >
-                <Text style={{ color: V.textMuted, fontSize: 10.5 }}>调尺寸压缩:</Text>
+                <Text style={{ color: V.textMuted, fontSize: 10.5 }}>{tr("调尺寸压缩:", "Resize:")}</Text>
                 {[1920, 1280, 800].map((mw) => (
                   <Button
                     onPress={() => handleResizeCompress(mw)}
@@ -2563,7 +3037,7 @@ export function ViewerWindow() {
                   </Button>
                 ))}
                 <View style={{ width: 1, height: 14, backgroundColor: "rgba(255, 255, 255, 0.14)" }} />
-                <Text style={{ color: V.textMuted, fontSize: 10.5 }}>快速裁剪:</Text>
+                <Text style={{ color: V.textMuted, fontSize: 10.5 }}>{tr("快速裁剪:", "Quick crop:")}</Text>
                 <Button
                   onPress={() => handleQuickCrop(0.0, 0.21875, 1.0, 0.5625)}
                   hoverStyle={{ backgroundColor: V.ghostHover }}
@@ -2576,14 +3050,14 @@ export function ViewerWindow() {
                   hoverStyle={{ backgroundColor: V.ghostHover }}
                   style={{ height: 24, paddingLeft: 7, paddingRight: 7, borderRadius: 5, backgroundColor: V.bgCard, justifyContent: "center" }}
                 >
-                  <Text style={{ color: V.textPrimary, fontSize: 10.5 }}>居中 70%</Text>
+                  <Text style={{ color: V.textPrimary, fontSize: 10.5 }}>{tr("居中 70%", "Center 70%")}</Text>
                 </Button>
                 <Button
                   onPress={() => handleQuickCrop(0.05, 0.05, 0.9, 0.9)}
                   hoverStyle={{ backgroundColor: V.ghostHover }}
                   style={{ height: 24, paddingLeft: 7, paddingRight: 7, borderRadius: 5, backgroundColor: V.bgCard, justifyContent: "center" }}
                 >
-                  <Text style={{ color: V.textPrimary, fontSize: 10.5 }}>去黑边</Text>
+                  <Text style={{ color: V.textPrimary, fontSize: 10.5 }}>{tr("去黑边", "Trim borders")}</Text>
                 </Button>
               </View>
             </View>
@@ -2614,7 +3088,7 @@ export function ViewerWindow() {
                   hoverStyle={{ backgroundColor: V.ghostHover }}
                   style={{ height: 28, paddingLeft: 7, paddingRight: 7, borderRadius: 6, justifyContent: "center" }}
                 >
-                  <Text style={{ color: V.textPrimary, fontSize: 11 }}>上一项</Text>
+                  <Text style={{ color: V.textPrimary, fontSize: 11 }}>{tr("上一项", "Previous")}</Text>
                 </Button>
                 <Button
                   onPress={toggleViewerPlayback}
@@ -2632,8 +3106,8 @@ export function ViewerWindow() {
                     alignItems: "center",
                   }}
                 >
-                  <Text style={{ color: "#FFFFFF", fontSize: 11, fontWeight: "600" }}>
-                    {viewerPlaying() ? "暂停" : "播放"}
+                  <Text style={{ color: V.textOnAccent, fontSize: 11, fontWeight: "600" }}>
+                    {viewerPlaying() ? t("viewer.pause") : t("viewer.play")}
                   </Text>
                 </Button>
                 <Button
@@ -2642,7 +3116,7 @@ export function ViewerWindow() {
                   hoverStyle={{ backgroundColor: V.ghostHover }}
                   style={{ height: 28, paddingLeft: 7, paddingRight: 7, borderRadius: 6, justifyContent: "center" }}
                 >
-                  <Text style={{ color: V.textPrimary, fontSize: 11 }}>下一项</Text>
+                  <Text style={{ color: V.textPrimary, fontSize: 11 }}>{tr("下一项", "Next")}</Text>
                 </Button>
 
                 <View style={{ width: 1, height: 16, backgroundColor: "rgba(255, 255, 255, 0.14)" }} />
@@ -2682,7 +3156,7 @@ export function ViewerWindow() {
                         style={{
                           height: 4,
                           borderRadius: 2,
-                          backgroundColor: "rgba(255, 255, 255, 0.16)",
+                          backgroundColor: V.borderHairline,
                           overflow: "hidden",
                         }}
                       >
@@ -2695,7 +3169,7 @@ export function ViewerWindow() {
                           width: 10,
                           height: 10,
                           borderRadius: 5,
-                          backgroundColor: "#FFFFFF",
+                          backgroundColor: V.textOnAccent,
                         }}
                       />
                     </View>
@@ -2725,8 +3199,8 @@ export function ViewerWindow() {
                     justifyContent: "center",
                   }}
                 >
-                  <Text style={{ color: viewerVideoMuted() ? "#FDA4AF" : V.textPrimary, fontSize: 11 }}>
-                    {viewerVideoMuted() ? "静音" : "有声"}
+                  <Text style={{ color: viewerVideoMuted() ? V.dangerText : V.textPrimary, fontSize: 11 }}>
+                    {viewerVideoMuted() ? t("viewer.mute") : tr("有声", "Sound")}
                   </Text>
                 </Button>
 
@@ -2747,7 +3221,7 @@ export function ViewerWindow() {
                     gap: 4,
                   }}
                 >
-                  <Text style={{ color: "#FFFFFF", fontSize: 11, fontWeight: "600" }}>编辑</Text>
+                  <Text style={{ color: V.textOnAccent, fontSize: 11, fontWeight: "600" }}>{tr("编辑", "Edit")}</Text>
                 </Button>
                 <Button
                   onPress={handleViewerReveal}
@@ -2755,7 +3229,7 @@ export function ViewerWindow() {
                   hoverStyle={{ backgroundColor: V.ghostHover }}
                   style={{ height: 28, paddingLeft: 7, paddingRight: 7, borderRadius: 6, justifyContent: "center" }}
                 >
-                  <Text style={{ color: V.textPrimary, fontSize: 11 }}>定位</Text>
+                  <Text style={{ color: V.textPrimary, fontSize: 11 }}>{t("viewer.reveal")}</Text>
                 </Button>
                 <Button
                   onPress={() => showInfoHud.set(!showInfoHud())}
@@ -2766,11 +3240,11 @@ export function ViewerWindow() {
                     paddingLeft: 7,
                     paddingRight: 7,
                     borderRadius: 6,
-                    backgroundColor: showInfoHud() ? "rgba(139, 92, 246, 0.22)" : "transparent",
+                    backgroundColor: showInfoHud() ? V.accentSoft : "transparent",
                     justifyContent: "center",
                   }}
                 >
-                  <Text style={{ color: showInfoHud() ? V.violetTint : V.textPrimary, fontSize: 11 }}>信息</Text>
+                  <Text style={{ color: showInfoHud() ? V.violetTint : V.textPrimary, fontSize: 11 }}>{t("viewer.info")}</Text>
                 </Button>
                 <Button
                   onPress={handleLeaveViewerToList}
@@ -2803,14 +3277,14 @@ export function ViewerWindow() {
                 hoverStyle={{ backgroundColor: V.ghostHover }}
                 style={{ height: 26, paddingLeft: 8, paddingRight: 8, borderRadius: 6, justifyContent: "center" }}
               >
-                <Text style={{ color: V.textPrimary, fontSize: 12 }}>上一张</Text>
+                <Text style={{ color: V.textPrimary, fontSize: 12 }}>{tr("上一张", "Previous")}</Text>
               </Button>
               <Button
                 onPress={() => stepViewerImage(1)}
                 hoverStyle={{ backgroundColor: V.ghostHover }}
                 style={{ height: 26, paddingLeft: 8, paddingRight: 8, borderRadius: 6, justifyContent: "center" }}
               >
-                <Text style={{ color: V.textPrimary, fontSize: 12 }}>下一张</Text>
+                <Text style={{ color: V.textPrimary, fontSize: 12 }}>{tr("下一张", "Next")}</Text>
               </Button>
 
               <View style={{ width: 1, height: 16, backgroundColor: "rgba(255, 255, 255, 0.14)" }} />
@@ -2824,7 +3298,7 @@ export function ViewerWindow() {
                 hoverStyle={{ backgroundColor: V.ghostHover }}
                 style={{ height: 26, paddingLeft: 8, paddingRight: 8, borderRadius: 6, justifyContent: "center" }}
               >
-                <Text style={{ color: V.textPrimary, fontSize: 11 }}>适应</Text>
+                <Text style={{ color: V.textPrimary, fontSize: 11 }}>{tr("适应", "Fit")}</Text>
               </Button>
               <Button
                 onPress={() => {
@@ -2846,7 +3320,7 @@ export function ViewerWindow() {
                 style={{ height: 26, paddingLeft: 8, paddingRight: 8, borderRadius: 6, alignItems: "center", justifyContent: "center", flexDirection: "row", gap: 4 }}
               >
                 <Text style={{ color: V.violetTint, fontSize: 13, fontWeight: "700" }}>↻</Text>
-                <Text style={{ color: V.textPrimary, fontSize: 11 }}>旋转</Text>
+                <Text style={{ color: V.textPrimary, fontSize: 11 }}>{t("viewer.rotate")}</Text>
               </Button>
 
               <View style={{ width: 1, height: 16, backgroundColor: "rgba(255, 255, 255, 0.14)" }} />
@@ -2858,7 +3332,7 @@ export function ViewerWindow() {
                 style={{ height: 26, paddingLeft: 8, paddingRight: 8, borderRadius: 6, flexDirection: "row", alignItems: "center", gap: 4 }}
               >
                 <Image src={pinIcon} style={{ width: 12, height: 12, tintColor: V.textPrimary }} />
-                <Text style={{ color: V.textPrimary, fontSize: 11 }}>贴图</Text>
+                <Text style={{ color: V.textPrimary, fontSize: 11 }}>{t("viewer.pin")}</Text>
               </Button>
               <Button
                 onPress={() => showInfoHud.set(!showInfoHud())}
@@ -2930,14 +3404,16 @@ export function ViewerWindow() {
                   justifyContent: "center",
                 }}
               >
-                <Text style={{ color: showEditMenu() ? V.violetTint : V.textPrimary, fontSize: 10.5 }}>快编</Text>
+                <Text style={{ color: showEditMenu() ? V.violetTint : V.textPrimary, fontSize: 10.5 }}>{t("viewer.quickEdit")}</Text>
               </Button>
               <Button
                 onPress={handleViewerOcr}
+                disabled={viewerOcrBusy()}
+                tooltip="离线 OCR 识别（后台线程，支持 Markdown/LaTeX 与图区块导出）"
                 hoverStyle={{ backgroundColor: V.ghostHover }}
-                style={{ height: 26, paddingLeft: 8, paddingRight: 8, borderRadius: 6, justifyContent: "center" }}
+                style={{ height: 26, paddingLeft: 8, paddingRight: 8, borderRadius: 6, justifyContent: "center", opacity: viewerOcrBusy() ? 0.5 : 1 }}
               >
-                <Text style={{ color: V.violetTint, fontSize: 11, fontWeight: "600" }}>OCR</Text>
+                <Text style={{ color: V.violetTint, fontSize: 11, fontWeight: "600" }}>{viewerOcrBusy() ? tr("OCR 中…", "OCR...") : "OCR"}</Text>
               </Button>
               <Button
                 onPress={handleViewerCopy}
@@ -2953,8 +3429,8 @@ export function ViewerWindow() {
                   gap: 4,
                 }}
               >
-                <Image src={copyIcon} style={{ width: 12, height: 12, tintColor: "#FFFFFF" }} />
-                <Text style={{ color: "#FFFFFF", fontSize: 11, fontWeight: "600" }}>复制</Text>
+                <Image src={copyIcon} style={{ width: 12, height: 12, tintColor: V.textOnAccent }} />
+                <Text style={{ color: V.textPrimary, fontSize: 11 }}>{t("viewer.copy")}</Text>
               </Button>
               <Button
                 onPress={handleViewerReveal}
@@ -2976,8 +3452,8 @@ export function ViewerWindow() {
                   justifyContent: "center",
                 }}
               >
-                <Text style={{ color: "#FDA4AF", fontSize: 11, fontWeight: "600" }}>
-                  {currentItem() && pendingDeletePath() === currentItem()!.path ? "确认删除?" : "删除"}
+                <Text style={{ color: V.dangerText, fontSize: 11, fontWeight: "600" }}>
+                  {currentItem() && pendingDeletePath() === currentItem()!.path ? t("viewer.confirmDelete") : t("viewer.delete")}
                 </Text>
               </Button>
 
@@ -3019,12 +3495,18 @@ export function ViewerWindow() {
           }}
         >
           {viewMode() === "editor"
-            ? `视频编辑模式 · ${currentItem()?.filename ?? ""} · Esc 或「返回查看」退出`
+            ? tr(`视频编辑模式 · ${currentItem()?.filename ?? ""} · Esc 或「返回查看」退出`, `Video editor · ${currentItem()?.filename ?? ""} · Esc or Back to exit`)
             : currentItem()
               ? currentIsVideo()
-                ? `${currentItem()!.filename} · ${currentItem()!.width > 0 ? `${currentItem()!.width}×${currentItem()!.height} · ` : ""}${viewerVideoDuration() > 0 ? `${formatPlaybackTime(viewerVideoDuration())} · ` : ""}${formatSizeKb(currentItem()!.fileSize)} · 第 ${selectedIndex() + 1}/${galleryItems().length} 项`
-                : `${currentItem()!.filename} · ${currentItem()!.width}×${currentItem()!.height} · ${formatSizeKb(currentItem()!.fileSize)} · 第 ${selectedIndex() + 1}/${galleryItems().length} 项`
-              : "点击缩略图进入高速查看 · 视频原生播放 · 图片 60fps 预取"}
+                ? tr(
+                    `${currentItem()!.filename} · ${currentItem()!.width > 0 ? `${currentItem()!.width}×${currentItem()!.height} · ` : ""}${viewerVideoDuration() > 0 ? `${formatPlaybackTime(viewerVideoDuration())} · ` : ""}${formatSizeKb(currentItem()!.fileSize)} · 第 ${selectedIndex() + 1}/${galleryItems().length} 项`,
+                    `${currentItem()!.filename} · ${currentItem()!.width > 0 ? `${currentItem()!.width}×${currentItem()!.height} · ` : ""}${viewerVideoDuration() > 0 ? `${formatPlaybackTime(viewerVideoDuration())} · ` : ""}${formatSizeKb(currentItem()!.fileSize)} · ${selectedIndex() + 1}/${galleryItems().length}`,
+                  )
+                : tr(
+                    `${currentItem()!.filename} · ${currentItem()!.width}×${currentItem()!.height} · ${formatSizeKb(currentItem()!.fileSize)} · 第 ${selectedIndex() + 1}/${galleryItems().length} 项`,
+                    `${currentItem()!.filename} · ${currentItem()!.width}×${currentItem()!.height} · ${formatSizeKb(currentItem()!.fileSize)} · ${selectedIndex() + 1}/${galleryItems().length}`,
+                  )
+              : tr("点击缩略图进入高速查看 · 视频原生播放 · 图片 60fps 预取", "Click a thumbnail to view · native video playback · 60fps image prefetch")}
         </Text>
         <Text style={{ color: V.violetTint, fontSize: 11 }}>{galleryStatus()}</Text>
       </View>

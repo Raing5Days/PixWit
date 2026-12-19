@@ -126,6 +126,95 @@ pub struct AsyncVideoProbeResult {
     pub result: Option<VideoProbeResult>,
 }
 
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AsyncVideoTimelineResult {
+    pub ready: bool,
+    pub in_flight: bool,
+    pub request_id: u64,
+    pub result: Option<VideoTimelineResult>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GifFramePreview {
+    pub index: u32,
+    pub delay_ms: u32,
+    pub width: u32,
+    pub height: u32,
+    pub data_url: String,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GifFramesResult {
+    pub ok: bool,
+    pub path: String,
+    pub width: u32,
+    pub height: u32,
+    pub total_duration_ms: u64,
+    pub frames: Vec<GifFramePreview>,
+    pub truncated: bool,
+    pub error: Option<String>,
+    pub message: String,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AsyncGifFramesResult {
+    pub ready: bool,
+    pub in_flight: bool,
+    pub request_id: u64,
+    pub result: Option<GifFramesResult>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GifFrameEdit {
+    pub source_index: u32,
+    #[serde(default = "default_gif_delay_ms")]
+    pub delay_ms: u32,
+}
+
+fn default_gif_delay_ms() -> u32 {
+    100
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GifEditRequest {
+    pub input_path: String,
+    #[serde(default)]
+    pub output_dir: String,
+    #[serde(default)]
+    pub output_name: String,
+    #[serde(default = "default_conflict_policy")]
+    pub conflict_policy: String,
+    pub frames: Vec<GifFrameEdit>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GifEditStatus {
+    pub ok: bool,
+    pub active: bool,
+    pub output_path: String,
+    pub frame_count: u32,
+    pub message: String,
+}
+
+impl Default for GifEditStatus {
+    fn default() -> Self {
+        Self {
+            ok: true,
+            active: false,
+            output_path: String::new(),
+            frame_count: 0,
+            message: "就绪".to_owned(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportSegment {
@@ -320,28 +409,168 @@ fn create_recording_stage_dir(out_dir: &Path, stamp: &str) -> Result<PathBuf, St
     Err("录屏暂存目录冲突过多".to_owned())
 }
 
-/// Lightweight integrity check for an ffmpeg MP4: non-trivial size plus an
-/// `ftyp` box header and a `moov` marker somewhere in the container. Full
-/// duration inspection remains in `probe_video` for callers that need it.
+/// Streaming integrity check for an ffmpeg MP4: non-trivial size plus an
+/// `ftyp` box header near the start and a `moov` marker somewhere in the
+/// container. Scans 64 KiB windows with a 3-byte overlap so large recordings
+/// are validated without loading the whole file into memory.
 pub fn validate_mp4_container(path: &Path) -> Result<u64, String> {
+    use std::io::{Read, Seek, SeekFrom};
     let meta = fs::metadata(path).map_err(|e| format!("录屏临时文件不存在: {e}"))?;
     let len = meta.len();
     if len < 64 {
         return Err(format!("录屏临时文件过小（{len} B），判定为未完成"));
     }
-    let bytes = fs::read(path).map_err(|e| format!("读取录屏临时文件失败: {e}"))?;
-    let head_ok = bytes
-        .get(0..64)
-        .map(|h| h.windows(4).any(|w| w == b"ftyp"))
-        .unwrap_or(false);
+    let mut file = fs::File::open(path).map_err(|e| format!("读取录屏临时文件失败: {e}"))?;
+    let mut head = [0u8; 64];
+    file.read_exact(&mut head)
+        .map_err(|e| format!("读取录屏文件头失败: {e}"))?;
+    let head_ok = head.windows(4).any(|w| w == b"ftyp");
     if !head_ok {
         return Err("录屏临时文件缺少 MP4 ftyp 头".to_owned());
     }
-    let moov_ok = bytes.windows(4).any(|w| w == b"moov");
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| format!("定位录屏临时文件失败: {e}"))?;
+
+    const WINDOW: usize = 64 * 1024;
+    let mut buf = vec![0u8; WINDOW];
+    let mut carry = [0u8; 3];
+    let mut carry_len = 0usize;
+    let mut moov_ok = false;
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("扫描录屏临时文件失败: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        // Check carry + current window for the `moov` box marker.
+        let mut probe = Vec::with_capacity(carry_len + n);
+        probe.extend_from_slice(&carry[..carry_len]);
+        probe.extend_from_slice(&buf[..n]);
+        if probe.windows(4).any(|w| w == b"moov") {
+            moov_ok = true;
+            break;
+        }
+        if probe.len() >= 3 {
+            carry.copy_from_slice(&probe[probe.len() - 3..]);
+            carry_len = 3;
+        } else {
+            carry[..probe.len()].copy_from_slice(&probe);
+            carry_len = probe.len();
+        }
+    }
     if !moov_ok {
         return Err("录屏临时文件缺少 MP4 moov 索引（可能未完成封装）".to_owned());
     }
     Ok(len)
+}
+
+fn partial_sibling_path(final_path: &Path) -> PathBuf {
+    let name = final_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("recording");
+    let parent = final_path.parent().unwrap_or_else(|| Path::new("."));
+    parent.join(format!(
+        ".{name}.pixwit-part-{}-{}",
+        std::process::id(),
+        Local::now().format("%H%M%S%3f")
+    ))
+}
+
+/// Copies a staged file to a hidden partial sibling, verifies the byte count,
+/// then atomically renames the partial into `final_path`. On any failure the
+/// partial is removed so a half-written final file is never left behind.
+pub fn copy_via_partial_then_rename(staged: &Path, final_path: &Path) -> Result<(), String> {
+    let parent = final_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(videos_output_dir);
+    fs::create_dir_all(&parent).map_err(|e| format!("创建目标目录失败: {e}"))?;
+    let expected = fs::metadata(staged)
+        .map_err(|e| format!("读取暂存文件信息失败: {e}"))?
+        .len();
+    let partial = partial_sibling_path(final_path);
+    let copy_res = fs::copy(staged, &partial);
+    if let Err(e) = copy_res {
+        let _ = fs::remove_file(&partial);
+        return Err(format!("复制暂存文件失败: {e}"));
+    }
+    let actual = fs::metadata(&partial).map(|m| m.len()).unwrap_or(0);
+    if actual != expected {
+        let _ = fs::remove_file(&partial);
+        return Err(format!(
+            "暂存文件复制不完整（期望 {expected} B，实际 {actual} B）"
+        ));
+    }
+    if let Err(e) = fs::rename(&partial, final_path) {
+        let _ = fs::remove_file(&partial);
+        return Err(format!("原子重命名落盘失败: {e}"));
+    }
+    Ok(())
+}
+
+/// Promotes a validated staging file to its final user-visible path. Tries a
+/// same-volume rename first and falls back to a partial-sibling copy+rename.
+pub fn promote_staged_file(staged: &Path, final_path: &Path) -> Result<(), String> {
+    match fs::rename(staged, final_path) {
+        Ok(()) => Ok(()),
+        Err(rename_err) => {
+            copy_via_partial_then_rename(staged, final_path)
+                .map_err(|copy_err| format!("{rename_err}；{copy_err}"))?;
+            let _ = fs::remove_file(staged);
+            Ok(())
+        }
+    }
+}
+
+/// Removes a recording staging directory and prunes the staging root when it
+/// becomes empty. Never touches final user recordings.
+pub fn cleanup_recording_stage(stage_dir: &Path) {
+    let _ = fs::remove_dir_all(stage_dir);
+    if let Some(root) = stage_dir.parent() {
+        let _ = fs::remove_dir(root);
+    }
+}
+
+/// Available bytes on the volume containing `path` (Windows only; returns
+/// `None` on other platforms or query failure).
+pub fn available_disk_bytes(path: &Path) -> Option<u64> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut free_available: u64 = 0;
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                wide.as_ptr(),
+                &mut free_available,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if ok != 0 { Some(free_available) } else { None }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+pub const RECORDING_MIN_FREE_BYTES: u64 = 128 * 1024 * 1024;
+
+pub fn format_disk_bytes(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 * 1024 {
+        format!("{:.1} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+    } else {
+        format!("{:.0} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
 }
 
 /// Removes stale staging files left by an interrupted previous process. Only
@@ -489,33 +718,41 @@ pub fn build_segments_filter(
     has_audio: bool,
 ) -> String {
     let sp = normalize_export_speed(speed);
+    let single = segments.len() == 1;
     let mut chains: Vec<String> = Vec::new();
     let mut labels: Vec<String> = Vec::new();
     for (i, seg) in segments.iter().enumerate() {
         let s = seg.start_sec.max(0.0);
         let e = seg.end_sec.max(s + 0.001);
+        let v_label = if single { "vout".to_owned() } else { format!("v{i}") };
         if keep_audio && has_audio {
+            let a_label = if single { "aout".to_owned() } else { format!("a{i}") };
             let afx = if (sp - 1.0).abs() < 1e-6 {
                 "asetpts=PTS-STARTPTS".to_owned()
             } else {
                 format!("asetpts=PTS-STARTPTS,{}", atempo_filter_chain(sp))
             };
             chains.push(format!(
-                "[0:v]trim={s:.3}:{e:.3},{}[v{i}];[0:a]atrim={s:.3}:{e:.3},{afx}[a{i}]",
+                "[0:v]trim={s:.3}:{e:.3},{}[{v_label}];[0:a]atrim={s:.3}:{e:.3},{afx}[{a_label}]",
                 setpts_filter(sp)
             ));
-            labels.push(format!("[v{i}][a{i}]"));
+            if !single {
+                labels.push(format!("[v{i}][a{i}]"));
+            }
         } else {
             chains.push(format!(
-                "[0:v]trim={s:.3}:{e:.3},{}[v{i}]",
+                "[0:v]trim={s:.3}:{e:.3},{}[{v_label}]",
                 setpts_filter(sp)
             ));
-            labels.push(format!("[v{i}]"));
+            if !single {
+                labels.push(format!("[v{i}]"));
+            }
         }
     }
-    if segments.len() == 1 && (!keep_audio || !has_audio) {
-        let single = format!("{}[vout]", chains[0].trim_end_matches("[v0]"));
-        return single;
+    // A one-segment graph already emits the final [vout]/[aout] labels; ffmpeg's
+    // concat filter rejects n=1, so bypass it entirely (with or without audio).
+    if single {
+        return chains.join(";");
     }
     let concat = if keep_audio && has_audio {
         format!("{}concat=n={}:v=1:a=1[vout][aout]", labels.join(""), segments.len())
@@ -1332,6 +1569,18 @@ pub fn start_recording(
     if let Err(e) = fs::create_dir_all(&out_dir) {
         return empty_status(false, format!("创建视频目录失败: {e}"));
     }
+    if let Some(free) = available_disk_bytes(&out_dir)
+        && free < RECORDING_MIN_FREE_BYTES
+    {
+        return empty_status(
+            false,
+            format!(
+                "磁盘可用空间不足（剩 {}，至少需要 {}）",
+                format_disk_bytes(free),
+                format_disk_bytes(RECORDING_MIN_FREE_BYTES)
+            ),
+        );
+    }
 
     let w = round_even_dim(width, 16);
     let h = round_even_dim(height, 16);
@@ -1703,8 +1952,7 @@ fn set_finalize_stage(stage: &str) {
 
 fn finalize_active_recorder(mut rec: ActiveRecorder, elapsed_sec: u64) -> RecordStatusResult {
     let fail = |rec: &ActiveRecorder, msg: String| {
-        let _ = fs::remove_dir_all(&rec.stage_dir);
-        let _ = fs::remove_dir(&recording_staging_root());
+        cleanup_recording_stage(&rec.stage_dir);
         RecordStatusResult {
             ok: false,
             recording: false,
@@ -1772,20 +2020,11 @@ fn finalize_active_recorder(mut rec: ActiveRecorder, elapsed_sec: u64) -> Record
     } else {
         desired
     };
-    if let Err(e) = fs::rename(&staged_video, &final_path) {
-        // Same-volume cross-directory rename can fail if another handle holds
-        // the target briefly; try a copy+delete fallback before giving up.
-        if let Err(copy_err) = fs::copy(&staged_video, &final_path) {
-            return fail(
-                &rec,
-                format!("录屏落盘失败（{e}；{copy_err}），已清理临时文件"),
-            );
-        }
-        let _ = fs::remove_file(&staged_video);
+    if let Err(e) = promote_staged_file(&staged_video, &final_path) {
+        return fail(&rec, format!("录屏落盘失败（{e}），已清理临时文件"));
     }
     let final_str = final_path.to_string_lossy().into_owned();
-    let _ = fs::remove_dir_all(&rec.stage_dir);
-    let _ = fs::remove_dir(&recording_staging_root());
+    cleanup_recording_stage(&rec.stage_dir);
     if mux_failed {
         message = "录屏已保存（音频合并失败，保留纯视频）".to_owned();
     }
@@ -1800,6 +2039,43 @@ fn finalize_active_recorder(mut rec: ActiveRecorder, elapsed_sec: u64) -> Record
         encoder: rec.encoder,
         audio: rec.audio_label,
         message,
+    }
+}
+
+fn finalize_guarded(rec: ActiveRecorder, elapsed_sec: u64) -> RecordStatusResult {
+    use std::panic::AssertUnwindSafe;
+    let stage_dir = rec.stage_dir.clone();
+    let capture_mode = rec.capture_mode.clone();
+    let encoder = rec.encoder.clone();
+    let audio = rec.audio_label.clone();
+    match std::panic::catch_unwind(AssertUnwindSafe(|| {
+        finalize_active_recorder(rec, elapsed_sec)
+    })) {
+        Ok(result) => result,
+        Err(_) => {
+            cleanup_recording_stage(&stage_dir);
+            RecordStatusResult {
+                ok: false,
+                recording: false,
+                paused: false,
+                elapsed_sec,
+                file_path: String::new(),
+                capture_mode,
+                encoder,
+                audio,
+                message: "录屏封装异常中止，已清理临时文件".to_owned(),
+            }
+        }
+    }
+}
+
+fn finish_finalize(result: RecordStatusResult) {
+    let (mu, cv) = finalize_slot();
+    if let Ok(mut state) = mu.lock() {
+        state.active = false;
+        state.stage = if result.ok { "done" } else { "failed" }.to_owned();
+        state.result = Some(result);
+        cv.notify_all();
     }
 }
 
@@ -1856,19 +2132,30 @@ pub fn stop_recording() -> RecordStatusResult {
     let encoder = active.encoder.clone();
     let audio = active.audio_label.clone();
 
-    thread::Builder::new()
+    let stage_dir_for_err = active.stage_dir.clone();
+    let spawn_res = thread::Builder::new()
         .name("pixwit-record-finalize".to_owned())
         .spawn(move || {
-            let result = finalize_active_recorder(active, elapsed_sec);
-            let (mu, cv) = finalize_slot();
-            if let Ok(mut state) = mu.lock() {
-                state.active = false;
-                state.stage = if result.ok { "done" } else { "failed" }.to_owned();
-                state.result = Some(result);
-                cv.notify_all();
-            }
-        })
-        .expect("spawn record finalize thread");
+            let result = finalize_guarded(active, elapsed_sec);
+            finish_finalize(result);
+        });
+
+    if let Err(spawn_err) = spawn_res {
+        cleanup_recording_stage(&stage_dir_for_err);
+        let failure = RecordStatusResult {
+            ok: false,
+            recording: false,
+            paused: false,
+            elapsed_sec,
+            file_path: String::new(),
+            capture_mode: capture_mode.clone(),
+            encoder: encoder.clone(),
+            audio: audio.clone(),
+            message: format!("启动后台保存线程失败，已清理临时文件: {spawn_err}"),
+        };
+        finish_finalize(failure.clone());
+        return failure;
+    }
 
     RecordStatusResult {
         ok: true,
@@ -2527,6 +2814,555 @@ pub fn poll_video_probe() -> AsyncVideoProbeResult {
     }
 }
 
+struct TimelineWorkerState {
+    latest_seq: u64,
+    busy: bool,
+    pending: Option<(u64, PathBuf, f64)>,
+    latest_done: Option<AsyncVideoTimelineResult>,
+}
+
+struct TimelineWorker {
+    pair: Arc<(Mutex<TimelineWorkerState>, Condvar)>,
+}
+
+static TIMELINE_WORKER: OnceLock<TimelineWorker> = OnceLock::new();
+
+fn timeline_worker() -> &'static TimelineWorker {
+    TIMELINE_WORKER.get_or_init(|| {
+        let pair = Arc::new((
+            Mutex::new(TimelineWorkerState {
+                latest_seq: 0,
+                busy: false,
+                pending: None,
+                latest_done: None,
+            }),
+            Condvar::new(),
+        ));
+        let worker_pair = Arc::clone(&pair);
+        let _ = thread::Builder::new()
+            .name("pixwit-timeline".to_owned())
+            .spawn(move || {
+                let (lock, cvar) = &*worker_pair;
+                loop {
+                    let task = {
+                        let Ok(mut st) = lock.lock() else {
+                            return;
+                        };
+                        while st.pending.is_none() {
+                            st = match cvar.wait(st) {
+                                Ok(guard) => guard,
+                                Err(_) => return,
+                            };
+                        }
+                        st.busy = true;
+                        st.pending.take()
+                    };
+                    if let Some((req_id, path, duration)) = task {
+                        let res = extract_video_timeline(&path, duration);
+                        if let Ok(mut st) = lock.lock() {
+                            st.busy = st.pending.is_some();
+                            let should_store = st
+                                .latest_done
+                                .as_ref()
+                                .is_none_or(|prev| req_id >= prev.request_id);
+                            if should_store {
+                                st.latest_done = Some(AsyncVideoTimelineResult {
+                                    ready: req_id >= st.latest_seq && !st.busy,
+                                    in_flight: st.busy || req_id < st.latest_seq,
+                                    request_id: req_id,
+                                    result: Some(res),
+                                });
+                            }
+                        }
+                    }
+                }
+            });
+        TimelineWorker { pair }
+    })
+}
+
+pub fn request_video_timeline_async(
+    input: &Path,
+    duration_sec: f64,
+) -> AsyncRequestToken {
+    let worker = timeline_worker();
+    let (lock, cvar) = &*worker.pair;
+    let Ok(mut st) = lock.lock() else {
+        return AsyncRequestToken { request_id: 0 };
+    };
+    st.latest_seq = st.latest_seq.saturating_add(1);
+    let seq = st.latest_seq;
+    st.busy = true;
+    st.pending = Some((seq, input.to_path_buf(), duration_sec));
+    cvar.notify_one();
+    AsyncRequestToken { request_id: seq }
+}
+
+pub fn poll_video_timeline() -> AsyncVideoTimelineResult {
+    let worker = timeline_worker();
+    let (lock, _) = &*worker.pair;
+    let Ok(st) = lock.lock() else {
+        return AsyncVideoTimelineResult {
+            ready: false,
+            in_flight: false,
+            request_id: 0,
+            result: None,
+        };
+    };
+    let in_flight = st.busy || st.pending.is_some();
+    if let Some(ref done) = st.latest_done {
+        let mut out = done.clone();
+        out.in_flight = in_flight || out.request_id < st.latest_seq;
+        out.ready = out.request_id >= st.latest_seq && !in_flight;
+        out
+    } else {
+        AsyncVideoTimelineResult {
+            ready: false,
+            in_flight,
+            request_id: 0,
+            result: None,
+        }
+    }
+}
+
+pub const GIF_MAX_DECODE_FRAMES: usize = 240;
+const GIF_PREVIEW_WIDTH: u32 = 96;
+
+fn decode_gif_frames_impl(path: &Path, with_previews: bool) -> GifFramesResult {
+    use image::AnimationDecoder;
+    let path_str = path.to_string_lossy().into_owned();
+    let fail = |msg: String| GifFramesResult {
+        ok: false,
+        path: path_str.clone(),
+        width: 0,
+        height: 0,
+        total_duration_ms: 0,
+        frames: Vec::new(),
+        truncated: false,
+        error: Some(msg.clone()),
+        message: msg,
+    };
+    let file = match fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) => return fail(format!("无法打开 GIF 文件: {e}")),
+    };
+    let decoder = match image::codecs::gif::GifDecoder::new(BufReader::new(file)) {
+        Ok(d) => d,
+        Err(e) => return fail(format!("无法解析 GIF 文件: {e}")),
+    };
+    let mut frames: Vec<GifFramePreview> = Vec::new();
+    let mut truncated = false;
+    let mut canvas_w = 0u32;
+    let mut canvas_h = 0u32;
+    let mut total_ms: u64 = 0;
+    for frame_res in decoder.into_frames() {
+        let frame = match frame_res {
+            Ok(f) => f,
+            Err(e) => return fail(format!("解码 GIF 帧失败: {e}")),
+        };
+        if frames.len() >= GIF_MAX_DECODE_FRAMES {
+            truncated = true;
+            break;
+        }
+        let delay_ms = u32::try_from(
+            std::time::Duration::from(frame.delay()).as_millis().min(u32::MAX as u128),
+        )
+        .unwrap_or(u32::MAX);
+        let buffer = frame.buffer();
+        let fw = buffer.width();
+        let fh = buffer.height();
+        canvas_w = canvas_w.max(fw);
+        canvas_h = canvas_h.max(fh);
+        let data_url = if with_previews {
+            let thumb = image::imageops::thumbnail(buffer, GIF_PREVIEW_WIDTH, GIF_PREVIEW_WIDTH);
+            let mut bytes: Vec<u8> = Vec::new();
+            let dyn_img = image::DynamicImage::ImageRgba8(thumb);
+            if let Err(e) = dyn_img.write_to(
+                &mut std::io::Cursor::new(&mut bytes),
+                image::ImageFormat::Png,
+            ) {
+                return fail(format!("生成 GIF 帧预览失败: {e}"));
+            }
+            format!("data:image/png;base64,{}", super::base64_encode(&bytes))
+        } else {
+            String::new()
+        };
+        total_ms = total_ms.saturating_add(delay_ms as u64);
+        frames.push(GifFramePreview {
+            index: frames.len() as u32,
+            delay_ms,
+            width: fw,
+            height: fh,
+            data_url,
+        });
+    }
+    if frames.is_empty() {
+        return fail("GIF 中没有可编辑的动画帧".to_owned());
+    }
+    GifFramesResult {
+        ok: true,
+        path: path_str,
+        width: canvas_w,
+        height: canvas_h,
+        total_duration_ms: total_ms,
+        message: format!(
+            "已解码 {} 帧（{}×{}，{} ms）{}",
+            frames.len(),
+            canvas_w,
+            canvas_h,
+            total_ms,
+            if truncated { "，已截断至预览上限" } else { "" }
+        ),
+        frames,
+        truncated,
+        error: None,
+    }
+}
+
+pub fn decode_gif_frames(path: &Path) -> GifFramesResult {
+    decode_gif_frames_impl(path, true)
+}
+
+struct GifFramesWorkerState {
+    latest_seq: u64,
+    busy: bool,
+    pending: Option<(u64, PathBuf)>,
+    latest_done: Option<AsyncGifFramesResult>,
+}
+
+struct GifFramesWorker {
+    pair: Arc<(Mutex<GifFramesWorkerState>, Condvar)>,
+}
+
+static GIF_FRAMES_WORKER: OnceLock<GifFramesWorker> = OnceLock::new();
+
+fn gif_frames_worker() -> &'static GifFramesWorker {
+    GIF_FRAMES_WORKER.get_or_init(|| {
+        let pair = Arc::new((
+            Mutex::new(GifFramesWorkerState {
+                latest_seq: 0,
+                busy: false,
+                pending: None,
+                latest_done: None,
+            }),
+            Condvar::new(),
+        ));
+        let worker_pair = Arc::clone(&pair);
+        let _ = thread::Builder::new()
+            .name("pixwit-gif-decode".to_owned())
+            .spawn(move || {
+                let (lock, cvar) = &*worker_pair;
+                loop {
+                    let task = {
+                        let Ok(mut st) = lock.lock() else {
+                            return;
+                        };
+                        while st.pending.is_none() {
+                            st = match cvar.wait(st) {
+                                Ok(guard) => guard,
+                                Err(_) => return,
+                            };
+                        }
+                        st.busy = true;
+                        st.pending.take()
+                    };
+                    if let Some((req_id, path)) = task {
+                        let res = decode_gif_frames(&path);
+                        if let Ok(mut st) = lock.lock() {
+                            st.busy = st.pending.is_some();
+                            let should_store = st
+                                .latest_done
+                                .as_ref()
+                                .is_none_or(|prev| req_id >= prev.request_id);
+                            if should_store {
+                                st.latest_done = Some(AsyncGifFramesResult {
+                                    ready: req_id >= st.latest_seq && !st.busy,
+                                    in_flight: st.busy || req_id < st.latest_seq,
+                                    request_id: req_id,
+                                    result: Some(res),
+                                });
+                            }
+                        }
+                    }
+                }
+            });
+        GifFramesWorker { pair }
+    })
+}
+
+pub fn request_gif_frames_async(path: &Path) -> AsyncRequestToken {
+    let worker = gif_frames_worker();
+    let (lock, cvar) = &*worker.pair;
+    let Ok(mut st) = lock.lock() else {
+        return AsyncRequestToken { request_id: 0 };
+    };
+    st.latest_seq = st.latest_seq.saturating_add(1);
+    let seq = st.latest_seq;
+    st.busy = true;
+    st.pending = Some((seq, path.to_path_buf()));
+    cvar.notify_one();
+    AsyncRequestToken { request_id: seq }
+}
+
+pub fn poll_gif_frames() -> AsyncGifFramesResult {
+    let worker = gif_frames_worker();
+    let (lock, _) = &*worker.pair;
+    let Ok(st) = lock.lock() else {
+        return AsyncGifFramesResult {
+            ready: false,
+            in_flight: false,
+            request_id: 0,
+            result: None,
+        };
+    };
+    let in_flight = st.busy || st.pending.is_some();
+    if let Some(ref done) = st.latest_done {
+        let mut out = done.clone();
+        out.in_flight = in_flight || out.request_id < st.latest_seq;
+        out.ready = out.request_id >= st.latest_seq && !in_flight;
+        out
+    } else {
+        AsyncGifFramesResult {
+            ready: false,
+            in_flight,
+            request_id: 0,
+            result: None,
+        }
+    }
+}
+
+/// Edits an animated GIF frame-by-frame: the ordered `frames` list selects and
+/// duplicates source frame indices, optionally overriding per-frame delays.
+/// Encoding happens into a hidden partial sibling and is promoted atomically.
+pub fn edit_gif_frames(req: &GifEditRequest) -> GifEditStatus {
+    use image::AnimationDecoder;
+    let input = Path::new(req.input_path.trim());
+    if !input.is_file() {
+        return GifEditStatus {
+            ok: false,
+            active: false,
+            output_path: String::new(),
+            frame_count: 0,
+            message: format!("GIF 文件不存在: {}", req.input_path),
+        };
+    }
+    if req.frames.is_empty() {
+        return GifEditStatus {
+            ok: false,
+            active: false,
+            output_path: String::new(),
+            frame_count: 0,
+            message: "至少保留一帧".to_owned(),
+        };
+    }
+    let file = match fs::File::open(input) {
+        Ok(f) => f,
+        Err(e) => {
+            return GifEditStatus {
+                ok: false,
+                active: false,
+                output_path: String::new(),
+                frame_count: 0,
+                message: format!("无法打开 GIF: {e}"),
+            };
+        }
+    };
+    let decoder = match image::codecs::gif::GifDecoder::new(BufReader::new(file)) {
+        Ok(d) => d,
+        Err(e) => {
+            return GifEditStatus {
+                ok: false,
+                active: false,
+                output_path: String::new(),
+                frame_count: 0,
+                message: format!("无法解析 GIF: {e}"),
+            };
+        }
+    };
+    let mut source_frames: Vec<(image::RgbaImage, u32)> = Vec::new();
+    for frame_res in decoder.into_frames() {
+        match frame_res {
+            Ok(frame) => {
+                let delay_ms = std::time::Duration::from(frame.delay())
+                    .as_millis()
+                    .min(u32::MAX as u128) as u32;
+                source_frames.push((frame.into_buffer(), delay_ms));
+                if source_frames.len() >= GIF_MAX_DECODE_FRAMES {
+                    break;
+                }
+            }
+            Err(e) => {
+                return GifEditStatus {
+                    ok: false,
+                    active: false,
+                    output_path: String::new(),
+                    frame_count: 0,
+                    message: format!("解码 GIF 帧失败: {e}"),
+                };
+            }
+        }
+    }
+    if source_frames.is_empty() {
+        return GifEditStatus {
+            ok: false,
+            active: false,
+            output_path: String::new(),
+            frame_count: 0,
+            message: "GIF 中没有动画帧".to_owned(),
+        };
+    }
+    for (pos, item) in req.frames.iter().enumerate() {
+        if item.source_index as usize >= source_frames.len() {
+            return GifEditStatus {
+                ok: false,
+                active: false,
+                output_path: String::new(),
+                frame_count: 0,
+                message: format!(
+                    "第 {} 项引用了不存在的源帧 {}（共 {} 帧）",
+                    pos + 1,
+                    item.source_index,
+                    source_frames.len()
+                ),
+            };
+        }
+    }
+    let format = "gif".to_owned();
+    let out_path = match resolve_output_path(
+        input,
+        req.output_dir.trim(),
+        req.output_name.trim(),
+        &format,
+        &req.conflict_policy,
+    ) {
+        Ok(p) => p,
+        Err(msg) => {
+            return GifEditStatus {
+                ok: false,
+                active: false,
+                output_path: String::new(),
+                frame_count: 0,
+                message: msg,
+            };
+        }
+    };
+    let partial = partial_sibling_path(&out_path);
+    let encode_res: Result<(), String> = (|| {
+        let out_file = fs::File::create(&partial)
+            .map_err(|e| format!("创建 GIF 临时文件失败: {e}"))?;
+        let mut encoder = image::codecs::gif::GifEncoder::new_with_speed(out_file, 10);
+        encoder
+            .set_repeat(image::codecs::gif::Repeat::Infinite)
+            .map_err(|e| format!("写入 GIF 循环标记失败: {e}"))?;
+        for item in &req.frames {
+            let src = &source_frames[item.source_index as usize];
+            let delay_ms = if item.delay_ms == 0 {
+                src.1.max(10)
+            } else {
+                item.delay_ms.clamp(10, 60_000)
+            };
+            let delay = image::Delay::from_numer_denom_ms(delay_ms, 1);
+            let frame = image::Frame::from_parts(src.0.clone(), 0, 0, delay);
+            encoder
+                .encode_frame(frame)
+                .map_err(|e| format!("编码 GIF 帧失败: {e}"))?;
+        }
+        drop(encoder);
+        let written = fs::metadata(&partial).map(|m| m.len()).unwrap_or(0);
+        if written < 16 {
+            return Err("GIF 输出文件为空".to_owned());
+        }
+        let bytes = fs::read(&partial).map_err(|e| format!("读取 GIF 临时文件失败: {e}"))?;
+        if !bytes.starts_with(b"GIF87a") && !bytes.starts_with(b"GIF89a") {
+            return Err("GIF 输出缺少文件头".to_owned());
+        }
+        if let Err(e) = fs::rename(&partial, &out_path) {
+            let _ = fs::remove_file(&partial);
+            return Err(format!("写入最终 GIF 失败: {e}"));
+        }
+        Ok(())
+    })();
+    if let Err(msg) = encode_res {
+        let _ = fs::remove_file(&partial);
+        return GifEditStatus {
+            ok: false,
+            active: false,
+            output_path: String::new(),
+            frame_count: 0,
+            message: msg,
+        };
+    }
+    GifEditStatus {
+        ok: true,
+        active: false,
+        output_path: out_path.to_string_lossy().into_owned(),
+        frame_count: req.frames.len() as u32,
+        message: format!("GIF 逐帧导出成功（{} 帧）", req.frames.len()),
+    }
+}
+
+static GIF_EDIT_STATUS: OnceLock<Mutex<GifEditStatus>> = OnceLock::new();
+
+fn gif_edit_status_slot() -> &'static Mutex<GifEditStatus> {
+    GIF_EDIT_STATUS.get_or_init(|| Mutex::new(GifEditStatus::default()))
+}
+
+pub fn start_gif_frame_export(req: GifEditRequest) -> GifEditStatus {
+    {
+        let Ok(mut st) = gif_edit_status_slot().lock() else {
+            return GifEditStatus {
+                ok: false,
+                active: false,
+                output_path: String::new(),
+                frame_count: 0,
+                message: "GIF 导出状态锁异常".to_owned(),
+            };
+        };
+        if st.active {
+            return st.clone();
+        }
+        *st = GifEditStatus {
+            ok: true,
+            active: true,
+            output_path: String::new(),
+            frame_count: req.frames.len() as u32,
+            message: "正在逐帧编码 GIF...".to_owned(),
+        };
+    }
+    let spawn_res = thread::Builder::new()
+        .name("pixwit-gif-edit".to_owned())
+        .spawn(move || {
+            let result = edit_gif_frames(&req);
+            if let Ok(mut st) = gif_edit_status_slot().lock() {
+                *st = result;
+            }
+        });
+    if let Err(e) = spawn_res {
+        let fail = GifEditStatus {
+            ok: false,
+            active: false,
+            output_path: String::new(),
+            frame_count: 0,
+            message: format!("启动 GIF 导出线程失败: {e}"),
+        };
+        if let Ok(mut st) = gif_edit_status_slot().lock() {
+            *st = fail.clone();
+        }
+        return fail;
+    }
+    gif_edit_status_slot()
+        .lock()
+        .map(|s| s.clone())
+        .unwrap_or_default()
+}
+
+pub fn get_gif_frame_export_status() -> GifEditStatus {
+    gif_edit_status_slot()
+        .lock()
+        .map(|s| s.clone())
+        .unwrap_or_default()
+}
+
 pub fn trim_video(
     input: &Path,
     start_sec: f64,
@@ -2801,10 +3637,13 @@ fn spawn_export_ffmpeg(
     } else {
         let s = req.start_sec.max(0.0);
         let dur = (req.end_sec - s).max(0.05);
+        // Trim the *input* segment before filters so slow motion (speed < 1)
+        // is allowed to expand beyond the source duration. Using `-t` after
+        // `-i` would truncate the output to `dur` and cut off slow-mo tails.
         if s > 0.0 {
             cmd.args(["-ss", &format!("{s:.3}")]);
         }
-        cmd.arg("-i").arg(input).args(["-t", &format!("{dur:.3}")]);
+        cmd.args(["-t", &format!("{dur:.3}")]).arg("-i").arg(input);
         if is_gif {
             let filter = if speed_changed {
                 format!("setpts=PTS/{speed:.4},{}", build_gif_filter(req.fps, req.max_width))
@@ -3642,6 +4481,308 @@ mod tests {
         assert!(gif_bytes.starts_with(b"GIF89a"));
         assert!((mp4_cut.output_duration_sec - gif_cut.output_duration_sec).abs() < 0.35);
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_recording_staging_validation_and_atomic_helpers() {
+        let base = std::env::temp_dir().join("pixwit_recording_stage_unit_test");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        // Stage dir names collide safely per timestamp.
+        let s1 = create_recording_stage_dir(&base, "20261220_010203").unwrap();
+        let s2 = create_recording_stage_dir(&base, "20261220_010203").unwrap();
+        assert_ne!(s1, s2);
+        assert!(s1.is_dir() && s2.is_dir());
+        assert!(s1.ends_with("20261220_010203"));
+        assert!(s2.ends_with("20261220_010203_1"));
+
+        // Final recording path never silently overwrites.
+        let stem = "rec_20261220_010203";
+        assert!(next_unique_recording_path(&base, stem).ends_with("rec_20261220_010203.mp4"));
+        fs::write(base.join(format!("{stem}.mp4")), b"old").unwrap();
+        assert!(next_unique_recording_path(&base, stem).ends_with("rec_20261220_010203_2.mp4"));
+        fs::write(base.join(format!("{stem}_2.mp4")), b"old").unwrap();
+        assert!(next_unique_recording_path(&base, stem).ends_with("rec_20261220_010203_3.mp4"));
+
+        // Streaming validation accepts a tail moov marker in a large file.
+        let good = base.join("good.mp4");
+        let mut data = vec![0u8; 200 * 1024];
+        data[4..8].copy_from_slice(b"ftyp");
+        let tail = data.len() - 12;
+        data[tail..tail + 4].copy_from_slice(b"moov");
+        fs::write(&good, &data).unwrap();
+        assert_eq!(validate_mp4_container(&good).unwrap(), data.len() as u64);
+
+        let no_moov = base.join("no_moov.mp4");
+        let mut bad = vec![0u8; 1024];
+        bad[4..8].copy_from_slice(b"ftyp");
+        fs::write(&no_moov, &bad).unwrap();
+        assert!(validate_mp4_container(&no_moov).is_err());
+        let too_small = base.join("small.mp4");
+        fs::write(&too_small, b"ftyp").unwrap();
+        assert!(validate_mp4_container(&too_small).is_err());
+
+        // Atomic promotion: rename path and partial-copy path.
+        let staged = s1.join("staged.mp4");
+        fs::write(&staged, &data).unwrap();
+        let final_a = base.join("final_a.mp4");
+        promote_staged_file(&staged, &final_a).unwrap();
+        assert!(!staged.exists());
+        assert_eq!(fs::read(&final_a).unwrap(), data);
+
+        let staged2 = s2.join("staged2.mp4");
+        fs::write(&staged2, &data).unwrap();
+        let final_b = base.join("final_b.mp4");
+        copy_via_partial_then_rename(&staged2, &final_b).unwrap();
+        assert!(staged2.exists(), "copy helper leaves cleanup to caller");
+        assert_eq!(fs::read(&final_b).unwrap(), data);
+        assert!(fs::read_dir(&base)
+            .unwrap()
+            .flatten()
+            .all(|e| !e.file_name().to_string_lossy().contains(".pixwit-part-")));
+
+        // Failure branch leaves neither final nor partial sibling behind.
+        let missing = base.join("missing_stage.mp4");
+        let final_c = base.join("final_c.mp4");
+        assert!(copy_via_partial_then_rename(&missing, &final_c).is_err());
+        assert!(!final_c.exists());
+        assert!(fs::read_dir(&base)
+            .unwrap()
+            .flatten()
+            .all(|e| !e.file_name().to_string_lossy().contains(".pixwit-part-")));
+
+        cleanup_recording_stage(&s1);
+        cleanup_recording_stage(&s2);
+        assert!(!s1.exists() && !s2.exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_single_segment_filter_audio_bypasses_concat() {
+        let seg = vec![ExportSegment {
+            start_sec: 1.0,
+            end_sec: 3.0,
+        }];
+        let with_audio = build_segments_filter(&seg, 0.5, true, true);
+        assert!(with_audio.contains("[vout]"), "filter={with_audio}");
+        assert!(with_audio.contains("[aout]"), "filter={with_audio}");
+        assert!(!with_audio.contains("concat="), "filter={with_audio}");
+        assert!(with_audio.contains("atempo=0.5"), "filter={with_audio}");
+        let video_only = build_segments_filter(&seg, 2.0, false, true);
+        assert!(video_only.contains("[vout]"), "filter={video_only}");
+        assert!(!video_only.contains("concat="), "filter={video_only}");
+        assert!(!video_only.contains("[aout]"), "filter={video_only}");
+    }
+
+    #[test]
+    fn test_gif_frame_decode_and_edit_roundtrip() {
+        let base = std::env::temp_dir().join("pixwit_gif_edit_unit_test");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let src_path = base.join("source.gif");
+        {
+            let file = fs::File::create(&src_path).unwrap();
+            let mut enc = image::codecs::gif::GifEncoder::new_with_speed(file, 10);
+            enc.set_repeat(image::codecs::gif::Repeat::Infinite).unwrap();
+            let delays = [100u32, 200, 300];
+            for (i, delay) in delays.iter().enumerate() {
+                let mut img = image::RgbaImage::new(16, 12);
+                for (x, y, p) in img.enumerate_pixels_mut() {
+                    *p = image::Rgba([(i as u8) * 80, (x * 10) as u8, (y * 10) as u8, 255]);
+                }
+                let frame = image::Frame::from_parts(
+                    img,
+                    0,
+                    0,
+                    image::Delay::from_numer_denom_ms(*delay, 1),
+                );
+                enc.encode_frame(frame).unwrap();
+            }
+        }
+        let decoded = decode_gif_frames(&src_path);
+        assert!(decoded.ok, "decode failed: {}", decoded.message);
+        assert_eq!(decoded.frames.len(), 3);
+        assert_eq!(decoded.width, 16);
+        assert_eq!(decoded.height, 12);
+        assert!(decoded.frames[0].data_url.starts_with("data:image/png;base64,"));
+        assert_eq!(decoded.frames[1].delay_ms, 200);
+
+        // Reorder + duplicate + per-frame delay override.
+        let req = GifEditRequest {
+            input_path: src_path.to_string_lossy().into_owned(),
+            output_dir: base.to_string_lossy().into_owned(),
+            output_name: "edited".to_owned(),
+            conflict_policy: "rename".to_owned(),
+            frames: vec![
+                GifFrameEdit { source_index: 2, delay_ms: 50 },
+                GifFrameEdit { source_index: 0, delay_ms: 0 },
+                GifFrameEdit { source_index: 0, delay_ms: 250 },
+            ],
+        };
+        let status = start_gif_frame_export(req.clone());
+        assert!(status.active, "expected async export to start");
+        let mut done = status;
+        for _ in 0..200 {
+            done = get_gif_frame_export_status();
+            if !done.active {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(done.ok, "gif edit failed: {}", done.message);
+        assert_eq!(done.frame_count, 3);
+        assert!(Path::new(&done.output_path).is_file());
+        let edited = decode_gif_frames(Path::new(&done.output_path));
+        assert!(edited.ok, "re-decode failed: {}", edited.message);
+        assert_eq!(edited.frames.len(), 3);
+        assert_eq!(edited.frames[0].delay_ms, 50);
+        assert_eq!(edited.frames[1].delay_ms, 100);
+        assert_eq!(edited.frames[2].delay_ms, 250);
+
+        // Invalid source index fails cleanly without creating output.
+        let bad_req = GifEditRequest {
+            output_name: "bad_edit".to_owned(),
+            frames: vec![GifFrameEdit { source_index: 99, delay_ms: 100 }],
+            ..req.clone()
+        };
+        let bad = edit_gif_frames(&bad_req);
+        assert!(!bad.ok);
+        assert!(bad.output_path.is_empty());
+        assert!(!base.join("bad_edit.gif").exists());
+
+        // async timeline worker returns terminal failure for a missing path.
+        let token = request_video_timeline_async(Path::new("Z:/missing-pixwit-video.mp4"), 0.0);
+        assert!(token.request_id > 0);
+        let mut tl = poll_video_timeline();
+        for _ in 0..200 {
+            tl = poll_video_timeline();
+            if tl.ready || (!tl.in_flight && tl.result.is_some()) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(tl.in_flight == false, "timeline worker stayed in flight");
+        assert_eq!(tl.request_id, token.request_id);
+        let tr = tl.result.expect("timeline result");
+        assert!(!tr.ok);
+        assert!(tr.keyframes_sec.is_empty());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_ffmpeg_single_segment_audio_and_slow_motion_duration() {
+        let Some(ffmpeg) = discover_tool("ffmpeg.exe") else {
+            return;
+        };
+        let Some(_ffprobe) = discover_tool("ffprobe.exe") else {
+            return;
+        };
+        let base = std::env::temp_dir().join("pixwit_media_slowmo_test");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let src = base.join("av_source.mp4");
+        let gen_cmd = Command::new(&ffmpeg)
+            .args([
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=64x48:rate=15:duration=2",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=2",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-shortest",
+            ])
+            .arg(&src)
+            .output();
+        let Ok(gen_out) = gen_cmd else {
+            let _ = fs::remove_dir_all(&base);
+            return;
+        };
+        if !gen_out.status.success() || !src.is_file() {
+            // Environment ffmpeg may lack lavfi/libx264; skip gracefully.
+            let _ = fs::remove_dir_all(&base);
+            return;
+        }
+        let wait_job = |req: ExportRequest| -> ExportJobStatus {
+            let st0 = start_media_export(req);
+            assert!(st0.ok, "start failed: {}", st0.message);
+            for _ in 0..300 {
+                let st = get_media_export_status();
+                if !st.active {
+                    return st;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            panic!("export timed out");
+        };
+
+        // Explicit single kept segment with audio at 0.5x must not use concat=n=1
+        // and must stretch a 1.0s source span to about 2.0s.
+        let slow = wait_job(ExportRequest {
+            input_path: src.to_string_lossy().into_owned(),
+            format: "mp4".to_owned(),
+            mode: "keep".to_owned(),
+            start_sec: 0.0,
+            end_sec: 1.0,
+            cut_start: 0.0,
+            cut_end: 0.0,
+            fps: 10,
+            max_width: 64,
+            mp4_crf: 24,
+            keep_audio: true,
+            output_dir: base.to_string_lossy().into_owned(),
+            output_name: "slow_single_segment".to_owned(),
+            conflict_policy: "overwrite".to_owned(),
+            segments: vec![ExportSegment { start_sec: 0.0, end_sec: 1.0 }],
+            speed: 0.5,
+        });
+        assert!(slow.ok, "single-segment audio slow export failed: {}", slow.message);
+        assert!(
+            (slow.output_duration_sec - 2.0).abs() < 0.35,
+            "expected ~2.0s slow-motion duration, got {}",
+            slow.output_duration_sec
+        );
+        let slow_probe = probe_video(Path::new(&slow.output_path));
+        assert!(slow_probe.ok && slow_probe.has_audio, "slow-motion output should keep audio");
+
+        // Non-segment keep slow-motion path (previously truncated by output -t).
+        let slow_keep = wait_job(ExportRequest {
+            input_path: src.to_string_lossy().into_owned(),
+            format: "mp4".to_owned(),
+            mode: "keep".to_owned(),
+            start_sec: 0.0,
+            end_sec: 1.0,
+            cut_start: 0.0,
+            cut_end: 0.0,
+            fps: 10,
+            max_width: 64,
+            mp4_crf: 24,
+            keep_audio: true,
+            output_dir: base.to_string_lossy().into_owned(),
+            output_name: "slow_keep".to_owned(),
+            conflict_policy: "overwrite".to_owned(),
+            segments: Vec::new(),
+            speed: 0.5,
+        });
+        assert!(slow_keep.ok, "keep slow export failed: {}", slow_keep.message);
+        assert!(
+            (slow_keep.output_duration_sec - 2.0).abs() < 0.35,
+            "expected ~2.0s keep slow-motion duration, got {}",
+            slow_keep.output_duration_sec
+        );
         let _ = fs::remove_dir_all(&base);
     }
 }

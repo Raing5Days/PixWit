@@ -1,6 +1,15 @@
 import type { WindowOptions } from "nsh/desktop";
 
+import { t } from "./i18n";
+
 export const CAPTURE_SHORTCUTS = ["alt+w"] as const;
+
+/** Resolves the single active global capture hotkey list. PixWit registers at
+ * most one capture shortcut; user preferences may replace the default Alt+W. */
+export function resolveCaptureShortcutList(activeShortcut: string): readonly string[] {
+  const normalized = activeShortcut.trim().toLowerCase();
+  return [normalized || CAPTURE_SHORTCUTS[0]];
+}
 
 export function createRegionOverlayWindowOptions(
   originX: number,
@@ -39,7 +48,7 @@ export const REGION_OVERLAY_WINDOW_OPTIONS: WindowOptions = createRegionOverlayW
 export function createMainCapsuleWindowOptions(pos: { x: number; y: number }): WindowOptions {
   return {
     id: "main",
-    title: "PixWit",
+    title: t("window.main"),
     kind: "panel",
     frame: "none",
     level: "floating",
@@ -61,6 +70,7 @@ export function createStickyWindowOptions(
 ): WindowOptions {
   return {
     id: "sticky-note",
+    title: t("window.sticker"),
     kind: "panel",
     frame: "none",
     level: "floating",
@@ -96,6 +106,7 @@ export function createEditWindowOptions(
 
   return {
     id: "edit-window",
+    title: t("window.edit"),
     kind: "panel",
     frame: "none",
     level: "floating",
@@ -115,7 +126,7 @@ export function createEditWindowOptions(
 export function createViewerWindowOptions(): WindowOptions {
   return {
     id: "gallery-viewer",
-    title: "PixWit · 媒体查看器与历史画廊",
+    title: t("window.viewer"),
     kind: "normal",
     frame: "none",
     level: "normal",
@@ -139,7 +150,7 @@ export function createViewerWindowOptions(): WindowOptions {
 export function createRecordingBarWindowOptions(): WindowOptions {
   return {
     id: "recording-bar",
-    title: "PixWit · 正在录屏",
+    title: t("window.recordingBar"),
     kind: "panel",
     frame: "none",
     level: "floating",
@@ -166,7 +177,7 @@ export function createRecordingFrameWindowOptions(
   const pad = 5;
   return {
     id: "recording-frame",
-    title: "PixWit · 录制范围框",
+    title: t("window.recordingFrame"),
     kind: "overlay",
     frame: "none",
     level: "screenSaver",
@@ -198,7 +209,7 @@ export function createRecordingAnnotationWindowOptions(
 ): WindowOptions {
   return {
     id: "recording-annot",
-    title: "PixWit · 录制实时标注",
+    title: t("window.recordingAnnot"),
     kind: "overlay",
     frame: "none",
     level: "floating",
@@ -222,7 +233,7 @@ export function createRecordingAnnotationWindowOptions(
 export function createScrollCaptureBarWindowOptions(pos?: { x: number; y: number }): WindowOptions {
   return {
     id: "scroll-bar",
-    title: "PixWit · 长截图控制条",
+    title: t("window.scrollBar"),
     kind: "panel",
     frame: "none",
     level: "floating",
@@ -248,7 +259,7 @@ export function createScrollFrameOverlayWindowOptions(
   const pad = 6;
   return {
     id: "scroll-frame",
-    title: "PixWit · 长截图范围框",
+    title: t("window.scrollFrame"),
     kind: "overlay",
     frame: "none",
     level: "floating",
@@ -269,7 +280,7 @@ export function createScrollFrameOverlayWindowOptions(
 export function createSettingsWindowOptions(): WindowOptions {
   return {
     id: "settings-window",
-    title: "PixWit · 偏好设置",
+    title: t("window.settings"),
     kind: "normal",
     frame: "none",
     level: "normal",
@@ -294,7 +305,7 @@ export function createSettingsWindowOptions(): WindowOptions {
 export function createFolderPickerWindowOptions(): WindowOptions {
   return {
     id: "folder-picker",
-    title: "选择文件夹",
+    title: t("window.folderPicker"),
     kind: "dialog",
     frame: "none",
     level: "floating",
@@ -314,7 +325,7 @@ export function createFolderPickerWindowOptions(): WindowOptions {
 export function createVideoPickerWindowOptions(): WindowOptions {
   return {
     id: "video-picker",
-    title: "选择视频文件",
+    title: t("window.videoPicker"),
     kind: "dialog",
     frame: "none",
     level: "floating",

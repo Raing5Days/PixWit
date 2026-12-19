@@ -65,6 +65,11 @@ export interface ThemePalette {
   successDot: string;
   successText: string;
   dangerText: string;
+  warningText: string;
+  warningBg: string;
+  warningBorder: string;
+  /** Foreground/thumbs drawn on saturated accent fills. */
+  textOnAccent: string;
 }
 
 const SHARED_GLASS = {
@@ -90,6 +95,10 @@ const SHARED_GLASS = {
   successDot: "#34D399",
   successText: "#34D399",
   dangerText: "#FDA4AF",
+  warningText: "#FCD34D",
+  warningBg: "rgba(245, 158, 11, 0.10)",
+  warningBorder: "rgba(245, 158, 11, 0.28)",
+  textOnAccent: "#FFFFFF",
 } as const;
 
 export const THEMES: Record<ThemeId, ThemePalette> = {
@@ -335,6 +344,10 @@ const SHARED_LIGHT = {
   successDot: "#059669",
   successText: "#047857",
   dangerText: "#BE123C",
+  warningText: "#B45309",
+  warningBg: "rgba(245, 158, 11, 0.14)",
+  warningBorder: "rgba(180, 83, 9, 0.35)",
+  textOnAccent: "#FFFFFF",
 } as const;
 
 const LIGHT_ACCENTS: Record<
@@ -454,6 +467,7 @@ export const activeThemeMode = signal<ThemeMode>("dark");
 const systemLightTheme = signal<boolean>(false);
 
 let themeChangedHandler: ((theme: ThemePalette) => void) | null = null;
+let lastAppliedThemeSignature = "";
 
 export function normalizeThemeId(raw: unknown): ThemeId {
   if (typeof raw === "string") {
@@ -479,7 +493,8 @@ export function resolveThemeMode(mode: ThemeMode = activeThemeMode()): "light" |
 }
 
 export function setSystemLightTheme(light: boolean) {
-  systemLightTheme.set(!!light);
+  const next = !!light;
+  if (systemLightTheme() !== next) systemLightTheme.set(next);
 }
 
 export function getTheme(): ThemePalette {
@@ -495,7 +510,10 @@ export function applyAppTheme(id: ThemeId, opts?: { syncNative?: boolean }): The
   const normalized = normalizeThemeId(id);
   activeThemeId.set(normalized);
   const theme = getTheme();
-  if (themeChangedHandler) {
+  const signature = `${normalized}:${resolveThemeMode()}`;
+  const effectiveChanged = signature !== lastAppliedThemeSignature;
+  lastAppliedThemeSignature = signature;
+  if (themeChangedHandler && effectiveChanged) {
     try {
       themeChangedHandler(theme);
     } catch {
@@ -537,8 +555,9 @@ export function refreshSystemThemeFromNative(): boolean {
   } catch {
     light = false;
   }
+  const previous = systemLightTheme();
   setSystemLightTheme(light);
-  if (activeThemeMode() === "system") {
+  if (activeThemeMode() === "system" && previous !== !!light) {
     applyAppTheme(activeThemeId(), { syncNative: false });
   }
   return light;
