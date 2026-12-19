@@ -1,4 +1,4 @@
-import { Canvas, Image, mount, PanResponder, Scroll, signal, Text, View } from "nsh";
+import { Canvas, Image, mount, PanResponder, Scroll, signal, Text, View, type ViewRef } from "nsh";
 import { Button, Input } from "nsh/base";
 import {
   Application,
@@ -30,21 +30,32 @@ import {
   applySelectionDrag,
   clampRectToBounds,
   computeArrowWings,
+  computeCroppedStickySize,
   computeFloatingBarLayout,
   computeStickyDragOrigin,
   extractImagePathFromArgs,
+  findDetectedWindowAtPoint,
   findWindowRectAtPoint,
+  formatControlLabel,
   getSelectionHandles,
   hitTestSelection,
+  mapStickyCropToPixels,
+  pickControlHoverRect,
+  sameControlHover,
+  shouldRefreshControlProbe,
+  shouldSkipControlProbe,
   type DetectedWindow,
   type DragMode,
   type Rect,
+  type UiControlHover,
+  type UiControlProbe,
 } from "./selectionGeometry";
 import {
   CAPTURE_SHORTCUTS,
   createMainCapsuleWindowOptions,
-  createMediaStudioWindowOptions,
+  createRecordingAnnotationWindowOptions,
   createRecordingBarWindowOptions,
+  createRecordingFrameWindowOptions,
   createRegionOverlayWindowOptions,
   createScrollCaptureBarWindowOptions,
   createScrollFrameOverlayWindowOptions,
@@ -52,8 +63,10 @@ import {
   createStickyWindowOptions,
   createViewerWindowOptions,
 } from "./windowOptions";
-import { loadMediaFile, MediaStudioWindow } from "./MediaStudioWindow";
+import { formatRecordingMeta, physicalRectToLogicalRect } from "./recordingLogic";
+import { cleanupEditorSession } from "./MediaEditor";
 import {
+  getConfiguredRecordAudio,
   getConfiguredRecordFps,
   isFloatingCapsuleEnabled,
   loadPreferences,
@@ -161,6 +174,43 @@ interface RecordStatusResult {
   paused: boolean;
   elapsedSec: number;
   filePath: string;
+  captureMode?: string;
+  encoder?: string;
+  audio?: string;
+  message: string;
+}
+
+interface RecordFinalizeStatus {
+  active: boolean;
+  done: boolean;
+  result: RecordStatusResult | null;
+}
+
+interface UiProbeResult {
+  ok: boolean;
+  controls: UiControlProbe[];
+  source: string;
+  elapsedMs: number;
+  message: string;
+}
+
+interface UiProbeRequestToken {
+  requestId: number;
+}
+
+interface AsyncUiProbeResult {
+  requestId: number;
+  inFlight: boolean;
+  result: UiProbeResult | null;
+}
+
+interface PinCropResult {
+  ok: boolean;
+  previewUrl: string;
+  width: number;
+  height: number;
+  undoDepth: number;
+  elapsedMs: number;
   message: string;
 }
 
@@ -238,6 +288,7 @@ const frozenHeight = signal<number>(1080);
 const overlayStage = signal<OverlayStage>("idle");
 const detectedWindows = signal<DetectedWindow[]>([]);
 const hoverWindowRect = signal<Rect | null>(null);
+const hoverControlHover = signal<UiControlHover | null>(null);
 const selRect = signal<Rect>({ x: 0, y: 0, w: 0, h: 0 });
 const overlayBounds = signal<{ width: number; height: number }>({ width: 1920, height: 1080 });
 const overlayScreenOrigin = signal<{ x: number; y: number }>({ x: 0, y: 0 });
@@ -264,14 +315,27 @@ const stickyBaseSize = signal<{ width: number; height: number }>({ width: 380, h
 const stickyZoom = signal<number>(1.0);
 const stickyOpacity = signal<number>(1.0);
 const stickyHover = signal<boolean>(false);
+const stickyCropMode = signal<boolean>(false);
+const stickyCropRect = signal<Rect | null>(null);
+const stickyLayoutSize = signal<{ width: number; height: number }>({ width: 0, height: 0 });
 
 const overlayOcrText = signal<string | null>(null);
 const overlayOcrMs = signal<number>(0);
-const recState = signal<{ recording: boolean; paused: boolean; elapsedSec: number }>({
+const recState = signal<{ recording: boolean; paused: boolean }>({
   recording: false,
   paused: false,
-  elapsedSec: 0,
 });
+const recElapsedSec = signal<number>(0);
+const recMeta = signal<{ captureMode: string; encoder: string; audio: string }>({
+  captureMode: "",
+  encoder: "",
+  audio: "",
+});
+const recFrameBlinkOn = signal<boolean>(true);
+const recAnnotActive = signal<boolean>(false);
+const recAnnotStrokes = signal<Array<Array<{ x: number; y: number }>>>([]);
+const recCurrentStroke = signal<Array<{ x: number; y: number }>>([]);
+const recAnnotRevision = signal<number>(0);
 const lastRecordedVideoPath = signal<string>("");
 const scrollState = signal<ScrollCaptureStatus>({
   ok: false,
@@ -288,9 +352,93 @@ const scrollState = signal<ScrollCaptureStatus>({
 const toastMessage = signal<string | null>(null);
 
 let recPollTimer: number | undefined;
+let recFinalizeTimer: number | undefined;
+let recWindowLogicalRect: { x: number; y: number; width: number; height: number } | null = null;
+let recFrameBlinkTimer: number | undefined;
 let scrollStatusPollTimer: number | undefined;
 let toastTimer: number | undefined;
 let suppressCancelRestore = false;
+
+let lastControlProbeKey = "";
+let lastControlProbePos = { x: 0, y: 0 };
+let lastControlProbeTs = 0;
+let uiProbePollTimer: number | undefined;
+let uiProbeWaitId = 0;
+let uiProbeWaitKey = "";
+let uiProbeWaitUntil = 0;
+let pendingControlSnap: UiControlHover | null = null;
+let stickyCropOrigin: { x: number; y: number } | null = null;
+let stickyRootRef: ViewRef | null = null;
+
+// Esc is only registered globally while realtime annotation mode is active;
+// it is not a capture hotkey (CAPTURE_SHORTCUTS stays alt+w only).
+const ANNOTATION_EXIT_SHORTCUT = "escape";
+let annotEscWant = false;
+let annotEscBusy = false;
+let annotEscRegistered = false;
+let annotEscWarned = false;
+let recAnnotViewRef: ViewRef | null = null;
+
+function syncAnnotationEscShortcut(want: boolean) {
+  annotEscWant = want && isAvailable;
+  if (!annotEscWant) {
+    if (annotEscRegistered) {
+      GlobalShortcut.unregister(ANNOTATION_EXIT_SHORTCUT);
+      annotEscRegistered = false;
+    }
+    return;
+  }
+  if (annotEscRegistered || annotEscBusy) {
+    return;
+  }
+  annotEscBusy = true;
+  void GlobalShortcut.register(ANNOTATION_EXIT_SHORTCUT, () => exitRecordingAnnotation())
+    .then((ok) => {
+      annotEscBusy = false;
+      if (ok) {
+        if (annotEscWant) {
+          annotEscRegistered = true;
+        } else {
+          GlobalShortcut.unregister(ANNOTATION_EXIT_SHORTCUT);
+        }
+      } else if (annotEscWant && !annotEscWarned) {
+        annotEscWarned = true;
+        PixWitCore.logViewerEvent("annot escape global shortcut rejected; falling back to overlay focus");
+        const annotWin = Window.get("recording-annot");
+        if (annotWin) {
+          annotWin.set({ focusable: true });
+          annotWin.focus();
+          setTimeout(() => {
+            if (recAnnotActive()) {
+              recAnnotViewRef?.focus();
+            }
+          }, 30);
+        }
+      }
+    })
+    .catch((err) => {
+      annotEscBusy = false;
+      PixWitCore.logViewerEvent(`annot escape global shortcut error: ${String(err)}`);
+    });
+}
+
+function startRecordingFrameBlink() {
+  if (recFrameBlinkTimer !== undefined) {
+    clearInterval(recFrameBlinkTimer);
+  }
+  recFrameBlinkOn.set(true);
+  recFrameBlinkTimer = setInterval(() => {
+    recFrameBlinkOn.set(!recFrameBlinkOn());
+  }, 520);
+}
+
+function stopRecordingFrameBlink() {
+  if (recFrameBlinkTimer !== undefined) {
+    clearInterval(recFrameBlinkTimer);
+    recFrameBlinkTimer = undefined;
+  }
+  recFrameBlinkOn.set(true);
+}
 
 function showToast(msg: string) {
   statusHint.set(msg);
@@ -299,6 +447,53 @@ function showToast(msg: string) {
     clearTimeout(toastTimer);
   }
   toastTimer = setTimeout(() => toastMessage.set(null), 2200);
+}
+
+function stopControlProbeWait() {
+  if (uiProbePollTimer !== undefined) {
+    clearTimeout(uiProbePollTimer);
+    uiProbePollTimer = undefined;
+  }
+  uiProbeWaitId = 0;
+  uiProbeWaitKey = "";
+}
+
+function pollControlProbe() {
+  uiProbePollTimer = undefined;
+  if (uiProbeWaitId <= 0) return;
+  const res = parseJson<AsyncUiProbeResult | null>(PixWitCore.pollUiProbe(), null);
+  if (res && res.result && res.requestId === uiProbeWaitId) {
+    const expectedKey = uiProbeWaitKey;
+    stopControlProbeWait();
+    if (overlayStage() !== "idle" || !expectedKey || expectedKey !== lastControlProbeKey) {
+      return;
+    }
+    const winRect = hoverWindowRect();
+    if (!winRect) return;
+    const curOb = overlayBounds();
+    const probe = res.result;
+    const picked = probe.ok
+      ? pickControlHoverRect(
+          probe.controls ?? [],
+          winRect,
+          frozenOriginX(),
+          frozenOriginY(),
+          curOb.width,
+          curOb.height,
+          frozenWidth(),
+          frozenHeight(),
+        )
+      : null;
+    if (!sameControlHover(picked, hoverControlHover())) {
+      hoverControlHover.set(picked);
+    }
+    return;
+  }
+  if (Date.now() >= uiProbeWaitUntil) {
+    stopControlProbeWait();
+    return;
+  }
+  uiProbePollTimer = setTimeout(pollControlProbe, 16);
 }
 
 function getCapsuleDefaultPosition(): { x: number; y: number } {
@@ -388,6 +583,7 @@ function openWindowSafely(
 }
 
 function closeOverlaySilently(restoreCapsule: boolean) {
+  stopControlProbeWait();
   suppressCancelRestore = true;
   try {
     if (isAvailable) {
@@ -432,6 +628,12 @@ function executeFreezeAndOpenOverlay(preselectFullScreen = false) {
     : parseJson<DetectedWindow[]>(PixWitCore.listVisibleWindows(), []);
   detectedWindows.set(wins);
   hoverWindowRect.set(null);
+  hoverControlHover.set(null);
+  pendingControlSnap = null;
+  stopControlProbeWait();
+  lastControlProbeKey = "";
+  lastControlProbePos = { x: 0, y: 0 };
+  lastControlProbeTs = 0;
 
   frozenUrl.set(res.previewUrl);
   frozenOriginX.set(res.originX);
@@ -667,6 +869,9 @@ function handleOverlayPin() {
   stickyZoom.set(1.0);
   stickyOpacity.set(1.0);
   stickyHover.set(false);
+  stickyCropMode.set(false);
+  stickyCropRect.set(null);
+  stickyCropOrigin = null;
 
   closeOverlaySilently(false);
   if (isAvailable) {
@@ -707,15 +912,69 @@ function handleOpenHistory() {
   PixWitCore.openHistoryFolder();
 }
 
-function openMediaStudio(path?: string) {
-  if (!isAvailable) return;
-  const win = openWindowSafely(MediaStudioWindow, createMediaStudioWindowOptions(), "视频剪辑窗打开失败");
-  if (win) {
-    win.focus();
-    if (path) {
-      setTimeout(() => loadMediaFile(path), 16);
+function applyRecStatusMeta(st: RecordStatusResult) {
+  if (st.captureMode || st.encoder || st.audio) {
+    const next = {
+      captureMode: st.captureMode ?? "",
+      encoder: st.encoder ?? "",
+      audio: st.audio ?? "",
+    };
+    const prev = recMeta();
+    if (
+      prev.captureMode !== next.captureMode ||
+      prev.encoder !== next.encoder ||
+      prev.audio !== next.audio
+    ) {
+      recMeta.set(next);
     }
   }
+}
+
+function applyRecPollState(recording: boolean, paused: boolean, elapsedSec: number) {
+  const prev = recState();
+  if (prev.recording !== recording || prev.paused !== paused) {
+    recState.set({ recording, paused });
+  }
+  if (recElapsedSec() !== elapsedSec) {
+    recElapsedSec.set(elapsedSec);
+  }
+}
+
+function stopRecordFinalizePoll() {
+  if (recFinalizeTimer !== undefined) {
+    clearTimeout(recFinalizeTimer);
+    recFinalizeTimer = undefined;
+  }
+}
+
+function startRecordFinalizePoll(fallbackPath: string) {
+  stopRecordFinalizePoll();
+  const tick = () => {
+    const poll = parseJson<RecordFinalizeStatus>(PixWitCore.pollRecordingFinalize(), {
+      active: false,
+      done: false,
+      result: null,
+    });
+    if (poll.active) {
+      recFinalizeTimer = setTimeout(tick, 100);
+      return;
+    }
+    recFinalizeTimer = undefined;
+    if (poll.done && poll.result) {
+      const path = poll.result.filePath || fallbackPath;
+      if (poll.result.ok && path) {
+        lastRecordedVideoPath.set(path);
+        statusHint.set(poll.result.message || "录屏已保存");
+        PixWitCore.revealImageFile(path);
+        syncTrayMenu();
+      } else {
+        statusHint.set(poll.result.message || "录屏保存失败");
+      }
+      return;
+    }
+    statusHint.set("录屏保存状态未知");
+  };
+  recFinalizeTimer = setTimeout(tick, 100);
 }
 
 function startRecordingTimer() {
@@ -731,7 +990,8 @@ function startRecordingTimer() {
       filePath: "",
       message: "",
     });
-    recState.set({ recording: st.recording, paused: st.paused, elapsedSec: st.elapsedSec });
+    applyRecPollState(st.recording, st.paused, st.elapsedSec);
+    applyRecStatusMeta(st);
     if (!st.recording && recPollTimer !== undefined) {
       clearInterval(recPollTimer);
       recPollTimer = undefined;
@@ -739,23 +999,97 @@ function startRecordingTimer() {
   }, 500);
 }
 
+function closeRecordingWindows() {
+  recWindowLogicalRect = null;
+  syncAnnotationEscShortcut(false);
+  stopRecordingFrameBlink();
+  recAnnotActive.set(false);
+  recAnnotStrokes.set([]);
+  recCurrentStroke.set([]);
+  recAnnotRevision.update((n) => n + 1);
+  if (isAvailable) {
+    Window.get("recording-annot")?.set({ pointerEvents: "none", focusable: false });
+    Window.get("recording-annot")?.close();
+    Window.get("recording-frame")?.close();
+    Window.get("recording-bar")?.close();
+  }
+}
+
+function setRecordingAnnotationActive(next: boolean) {
+  recAnnotActive.set(next);
+  if (!next) {
+    recCurrentStroke.set([]);
+  }
+  recAnnotRevision.update((n) => n + 1);
+  syncAnnotationEscShortcut(next);
+  if (!isAvailable) return;
+  if (next) {
+    let annotWin = Window.get("recording-annot");
+    if (!annotWin && recWindowLogicalRect) {
+      annotWin = openWindowSafely(
+        RecordingAnnotationOverlay,
+        createRecordingAnnotationWindowOptions(
+          recWindowLogicalRect.x,
+          recWindowLogicalRect.y,
+          recWindowLogicalRect.width,
+          recWindowLogicalRect.height,
+        ),
+        "录制实时标注层打开失败",
+      );
+    }
+    annotWin?.set({ pointerEvents: "auto" });
+  } else {
+    Window.get("recording-annot")?.set({ pointerEvents: "none", focusable: false });
+  }
+  // Keep the control bar focused/topmost so its toggle and stop buttons remain clickable.
+  Window.get("recording-bar")?.focus();
+}
+
+function exitRecordingAnnotation() {
+  if (!recAnnotActive()) return;
+  setRecordingAnnotationActive(false);
+}
+
 function startScreenRecording(x: number, y: number, w: number, h: number) {
-  const res = parseJson<RecordStatusResult>(PixWitCore.startRecording(x, y, w, h, getConfiguredRecordFps()), {
-    ok: false,
-    recording: false,
-    paused: false,
-    elapsedSec: 0,
-    filePath: "",
-    message: "启动录屏失败",
-  });
+  const audioCfg = getConfiguredRecordAudio();
+  const res = parseJson<RecordStatusResult>(
+    PixWitCore.startRecording(x, y, w, h, getConfiguredRecordFps(), audioCfg.system, audioCfg.mic),
+    {
+      ok: false,
+      recording: false,
+      paused: false,
+      elapsedSec: 0,
+      filePath: "",
+      message: "启动录屏失败",
+    },
+  );
   if (!res.ok) {
     statusHint.set(res.message);
     showCapsule();
     return;
   }
-  recState.set({ recording: true, paused: false, elapsedSec: 0 });
+  stopRecordFinalizePoll();
+  syncAnnotationEscShortcut(false);
+  applyRecPollState(true, false, 0);
+  recMeta.set({
+    captureMode: res.captureMode ?? "",
+    encoder: res.encoder ?? "",
+    audio: res.audio ?? "",
+  });
+  recAnnotActive.set(false);
+  recAnnotStrokes.set([]);
+  recCurrentStroke.set([]);
+  recAnnotRevision.update((n) => n + 1);
   startRecordingTimer();
   if (isAvailable) {
+    const logical = physicalRectToLogicalRect({ x, y, width: w, height: h }, displays());
+    recWindowLogicalRect = logical;
+    startRecordingFrameBlink();
+    openWindowSafely(
+      RecordingFrameOverlay,
+      createRecordingFrameWindowOptions(logical.x, logical.y, logical.width, logical.height),
+      "录制红框打开失败",
+    );
     openWindowSafely(RecordingBarView, createRecordingBarWindowOptions(), "录屏状态条打开失败");
   }
 }
@@ -923,7 +1257,7 @@ function handleOverlayOcr() {
 
 function openGalleryViewer() {
   if (!isAvailable) return;
-  const win = openWindowSafely(ViewerWindow, createViewerWindowOptions(), "图片查看器打开失败");
+  const win = openWindowSafely(ViewerWindow, createViewerWindowOptions(), "媒体查看器打开失败");
   if (win) {
     win.focus();
     setTimeout(() => refreshGallery(), 16);
@@ -949,7 +1283,7 @@ function openImageFileInViewer(filePath: string) {
     PixWitCore.logViewerEvent(`openDirectImageFile error: ${String(err)}`);
   }
   const existing = Window.get("gallery-viewer");
-  const win = existing ?? openWindowSafely(ViewerWindow, createViewerWindowOptions(), "图片查看器打开失败");
+  const win = existing ?? openWindowSafely(ViewerWindow, createViewerWindowOptions(), "媒体查看器打开失败");
   if (win) {
     win.restore();
     win.show();
@@ -992,6 +1326,9 @@ function pinImageFileToSticky(filePath: string) {
   stickyZoom.set(1.0);
   stickyOpacity.set(1.0);
   stickyHover.set(false);
+  stickyCropMode.set(false);
+  stickyCropRect.set(null);
+  stickyCropOrigin = null;
   openWindowSafely(StickyNoteView, createStickyWindowOptions(x, y, w, h), "贴图窗口打开失败");
 }
 
@@ -1041,6 +1378,9 @@ function pinClipboardToSticky() {
   stickyZoom.set(1.0);
   stickyOpacity.set(1.0);
   stickyHover.set(false);
+  stickyCropMode.set(false);
+  stickyCropRect.set(null);
+  stickyCropOrigin = null;
   openWindowSafely(StickyNoteView, createStickyWindowOptions(x, y, w, h), "剪贴板贴图打开失败");
 }
 
@@ -1065,8 +1405,7 @@ function syncTrayMenu() {
       { label: "录屏：当前显示器", onSelect: () => startFullscreenRecording("cursor") },
       { label: "录屏：全跨屏虚拟桌面", onSelect: () => startFullscreenRecording("virtual") },
       ...(latestRec ? [{ label: "定位最近录屏", onSelect: () => PixWitCore.revealImageFile(latestRec) }] : []),
-      { label: "视频剪辑 / GIF 导出", onSelect: () => openMediaStudio() },
-      { label: "历史画廊 / 图片查看器", onSelect: openGalleryViewer },
+      { label: "历史画廊 / 媒体查看器", onSelect: openGalleryViewer },
       { label: "偏好设置", onSelect: openSettingsWindow },
       { label: "显示悬浮胶囊", onSelect: () => showCapsule(true) },
       { label: "打开历史目录", onSelect: handleOpenHistory },
@@ -1149,8 +1488,15 @@ function initDesktopIntegrations() {
   }, 180);
 
   Application.on("quit", () => {
-    if (recState().recording) {
-      PixWitCore.stopRecording();
+    cleanupEditorSession(true);
+    const hasPendingRecording = recState().recording || recFinalizeTimer !== undefined;
+    stopRecordFinalizePoll();
+    if (recPollTimer !== undefined) {
+      clearInterval(recPollTimer);
+      recPollTimer = undefined;
+    }
+    if (hasPendingRecording) {
+      PixWitCore.stopRecordingBlocking();
     }
     stopScrollStatusPoller();
     PixWitCore.cancelScrollCapture();
@@ -1320,7 +1666,10 @@ function RegionSelectorOverlay() {
       dragMode.set(mode);
       dragOrigin.set({ x: e.locationX, y: e.locationY });
       dragStartRect.set(r);
+      pendingControlSnap = hoverControlHover();
+      stopControlProbeWait();
       hoverWindowRect.set(null);
+      hoverControlHover.set(null);
       overlayStage.set("dragging");
 
       if (mode === "new") {
@@ -1437,8 +1786,22 @@ function RegionSelectorOverlay() {
       const ob = overlayBounds();
       const dist = Math.hypot(e.locationX - dragOrigin().x, e.locationY - dragOrigin().y);
       if (mode === "new" && dist < 6) {
-        const snapped =
-          findWindowRectAtPoint(
+        const ctrlSnap = pendingControlSnap;
+        pendingControlSnap = null;
+        let snapped: Rect | null = null;
+        if (ctrlSnap) {
+          const cr = ctrlSnap.rect;
+          const nearControl =
+            e.locationX >= cr.x - 8 &&
+            e.locationX <= cr.x + cr.w + 8 &&
+            e.locationY >= cr.y - 8 &&
+            e.locationY <= cr.y + cr.h + 8;
+          if (nearControl) {
+            snapped = cr;
+          }
+        }
+        if (!snapped) {
+          snapped = findWindowRectAtPoint(
             detectedWindows(),
             e.locationX,
             e.locationY,
@@ -1448,11 +1811,14 @@ function RegionSelectorOverlay() {
             ob.height,
             frozenWidth(),
             frozenHeight(),
-          ) ?? { x: 0, y: 0, w: ob.width, h: ob.height };
-        selRect.set(snapped);
+          );
+        }
+        selRect.set(snapped ?? { x: 0, y: 0, w: ob.width, h: ob.height });
+        hoverControlHover.set(null);
         overlayStage.set("selected");
         return;
       }
+      pendingControlSnap = null;
 
       const finalRect = clampRectToBounds(selRect(), ob.width, ob.height, 16);
       selRect.set(finalRect);
@@ -1593,6 +1959,72 @@ function RegionSelectorOverlay() {
             );
             hoverWindowRect.set(hit);
             hoverZone.set("new");
+            const winInfo = hit
+              ? findDetectedWindowAtPoint(
+                  detectedWindows(),
+                  e.position.x,
+                  e.position.y,
+                  frozenOriginX(),
+                  frozenOriginY(),
+                  curOb.width,
+                  curOb.height,
+                  frozenWidth(),
+                  frozenHeight(),
+                )
+              : null;
+            const hwndVal =
+              winInfo && typeof winInfo.hwnd === "number" && Number.isFinite(winInfo.hwnd) && winInfo.hwnd > 0
+                ? Math.trunc(winInfo.hwnd)
+                : 0;
+            const probeKey = hwndVal > 0 ? String(hwndVal) : "";
+            if (!hit || !probeKey) {
+              if (hoverControlHover() !== null) hoverControlHover.set(null);
+              pendingControlSnap = null;
+              lastControlProbeKey = "";
+              stopControlProbeWait();
+            } else {
+              const currentHover = hoverControlHover();
+              if (
+                !shouldSkipControlProbe(lastControlProbeKey, currentHover, probeKey, e.position.x, e.position.y)
+              ) {
+                if (lastControlProbeKey && lastControlProbeKey !== probeKey && currentHover !== null) {
+                  hoverControlHover.set(null);
+                }
+                const nowProbe = Date.now();
+                if (
+                  shouldRefreshControlProbe(
+                    lastControlProbeKey,
+                    lastControlProbePos.x,
+                    lastControlProbePos.y,
+                    lastControlProbeTs,
+                    probeKey,
+                    e.position.x,
+                    e.position.y,
+                    nowProbe,
+                    currentHover === null,
+                  )
+                ) {
+                  lastControlProbeKey = probeKey;
+                  lastControlProbePos = { x: e.position.x, y: e.position.y };
+                  lastControlProbeTs = nowProbe;
+                  const pSx = curOb.width > 0 ? frozenWidth() / curOb.width : 1;
+                  const pSy = curOb.height > 0 ? frozenHeight() / curOb.height : 1;
+                  const screenX = Math.round(frozenOriginX() + e.position.x * pSx);
+                  const screenY = Math.round(frozenOriginY() + e.position.y * pSy);
+                  const token = parseJson<UiProbeRequestToken | null>(
+                    PixWitCore.requestUiProbe(hwndVal, screenX, screenY),
+                    null,
+                  );
+                  if (token && token.requestId > 0) {
+                    uiProbeWaitId = token.requestId;
+                    uiProbeWaitKey = probeKey;
+                    uiProbeWaitUntil = Date.now() + 2000;
+                    if (uiProbePollTimer !== undefined) clearTimeout(uiProbePollTimer);
+                    uiProbePollTimer = setTimeout(pollControlProbe, 16);
+                  }
+                }
+              }
+            }
             colorPointerPos.set({ x: e.position.x, y: e.position.y });
             const now = Date.now();
             if (now - lastColorSampleTs >= 28) {
@@ -1606,6 +2038,14 @@ function RegionSelectorOverlay() {
             }
           } else if (st === "selected") {
             hoverZone.set(hitTestSelection(e.position.x, e.position.y, r(), 10));
+          }
+        }}
+        onMouseLeave={() => {
+          if (stage() === "idle") {
+            hoverControlHover.set(null);
+            pendingControlSnap = null;
+            lastControlProbeKey = "";
+            stopControlProbeWait();
           }
         }}
         onAuxClick={(e) => {
@@ -1651,6 +2091,21 @@ function RegionSelectorOverlay() {
           const maskColor = isIdleHover ? T.idleDimMask : T.dimMask;
           const pillLeft = box.y < 28 ? box.x + 8 : box.x;
           const pillTop = box.y >= 28 ? box.y - 26 : box.y + 8;
+          const ctrlHover = isIdleHover ? hoverControlHover() : null;
+          const ctrlBox = ctrlHover ? ctrlHover.rect : null;
+          const ctrlLabel = ctrlHover ? formatControlLabel(ctrlHover.controlType, ctrlHover.name, 26) : "";
+          const curOverlay = ob();
+          const ctrlPillLeft = ctrlBox
+            ? Math.max(0, Math.min(ctrlBox.x, Math.max(0, curOverlay.width - 236)))
+            : 0;
+          let ctrlPillTop = ctrlBox
+            ? ctrlBox.y >= 28
+              ? ctrlBox.y - 24
+              : ctrlBox.y + ctrlBox.h + 4
+            : 0;
+          if (ctrlBox && ctrlPillTop + 20 > curOverlay.height) {
+            ctrlPillTop = Math.max(0, curOverlay.height - 20);
+          }
           return (
             <>
               <View style={{ position: "absolute", left: 0, top: 0, right: 0, height: Math.max(0, box.y), backgroundColor: maskColor }} />
@@ -1678,6 +2133,56 @@ function RegionSelectorOverlay() {
                   borderColor: isIdleHover ? T.violetTint : T.selectionBorder,
                 }}
               />
+
+              {/* 悬停窗口内的 UIA/MSAA 子控件精细吸附高亮 */}
+              {ctrlBox ? (
+                <>
+                  <View
+                    style={{
+                      position: "absolute",
+                      left: ctrlBox.x,
+                      top: ctrlBox.y,
+                      width: ctrlBox.w,
+                      height: ctrlBox.h,
+                      borderWidth: 2,
+                      borderRadius: 3,
+                      borderColor: T.violetTint,
+                      boxShadow: [{ x: 0, y: 0, blur: 7, color: T.borderActiveViolet }],
+                      pointerEvents: "none",
+                    }}
+                  />
+                  <View
+                    style={{
+                      position: "absolute",
+                      left: ctrlPillLeft,
+                      top: ctrlPillTop,
+                      height: 20,
+                      maxWidth: 236,
+                      borderRadius: 5,
+                      backgroundColor: T.glassToolbar,
+                      borderWidth: 1,
+                      borderColor: T.borderActiveViolet,
+                      paddingLeft: 6,
+                      paddingRight: 6,
+                      justifyContent: "center",
+                      overflow: "hidden",
+                      boxShadow: [{ x: 0, y: 2, blur: 6, color: "rgba(0, 0, 0, 0.4)" }],
+                    }}
+                  >
+                    <Text
+                      style={{
+                        color: T.violetTint,
+                        fontSize: 10.5,
+                        fontWeight: "600",
+                        numberOfLines: 1,
+                        textOverflow: "ellipsis",
+                      }}
+                    >
+                      {ctrlLabel}
+                    </Text>
+                  </View>
+                </>
+              ) : null}
 
               {/* 8 个 Snipaste 风格调大小手柄 */}
               {!isIdleHover && activeTool() === "none" && box.w >= 20 && box.h >= 20
@@ -2577,6 +3082,106 @@ function applyStickyZoom(nextZoom: number) {
   }
 }
 
+function enterStickyCropMode() {
+  if (imgWidth() <= 0 || imgHeight() <= 0) {
+    showToast("暂无可裁剪图像");
+    return;
+  }
+  stickyCropRect.set(null);
+  stickyCropOrigin = null;
+  stickyCropMode.set(true);
+  stickyRootRef?.focus();
+  if (isAvailable) {
+    Window.get("sticky-note")?.set({ closeOnEscape: false });
+  }
+}
+
+function exitStickyCropMode() {
+  stickyCropMode.set(false);
+  stickyCropRect.set(null);
+  stickyCropOrigin = null;
+  if (isAvailable) {
+    Window.get("sticky-note")?.set({ closeOnEscape: true });
+  }
+}
+
+function stickyCropLayoutSize(): { width: number; height: number } {
+  const layout = stickyLayoutSize();
+  if (layout.width > 4 && layout.height > 4) {
+    return layout;
+  }
+  const bounds = isAvailable ? Window.get("sticky-note")?.state()?.bounds.size : undefined;
+  if (bounds && bounds.width > 4 && bounds.height > 4) {
+    return { width: Math.max(1, bounds.width - 2), height: Math.max(1, bounds.height - 2) };
+  }
+  return layout;
+}
+
+function makeStickyCropRect(origin: { x: number; y: number }, x: number, y: number): Rect {
+  return {
+    x: Math.min(origin.x, x),
+    y: Math.min(origin.y, y),
+    w: Math.abs(x - origin.x),
+    h: Math.abs(y - origin.y),
+  };
+}
+
+function applyStickyCropNow(rect: Rect | null) {
+  const layout = stickyCropLayoutSize();
+  const mapped = rect
+    ? mapStickyCropToPixels(rect, layout.width, layout.height, imgWidth(), imgHeight())
+    : null;
+  if (!mapped) {
+    PixWitCore.logViewerEvent(
+      `sticky crop invalid rect=${JSON.stringify(rect)} layout=${layout.width}x${layout.height} img=${imgWidth()}x${imgHeight()}`,
+    );
+    showToast("裁剪区域过小，请重新框选");
+    stickyCropRect.set(null);
+    return;
+  }
+  const raw = PixWitCore.cropCurrentPin(mapped.x, mapped.y, mapped.width, mapped.height);
+  const res = parseJson<PinCropResult>(raw, {
+    ok: false,
+    previewUrl: "",
+    width: 0,
+    height: 0,
+    undoDepth: 0,
+    elapsedMs: 0,
+    message: "裁剪失败",
+  });
+  if (!res.ok || !res.previewUrl) {
+    PixWitCore.logViewerEvent(
+      `sticky crop failed rect=${JSON.stringify(rect)} layout=${layout.width}x${layout.height} img=${imgWidth()}x${imgHeight()} mapped=${mapped.x},${mapped.y},${mapped.width}x${mapped.height} raw=${raw.slice(0, 240)}`,
+    );
+    showToast(res.message || "裁剪失败");
+    stickyCropRect.set(null);
+    return;
+  }
+  const oldW = imgWidth();
+  const oldH = imgHeight();
+  const win = isAvailable ? Window.get("sticky-note") : null;
+  const curSize = win?.state()?.bounds.size ?? {
+    width: Math.round(stickyBaseSize().width * stickyZoom()),
+    height: Math.round(stickyBaseSize().height * stickyZoom()),
+  };
+  previewUrl.set(res.previewUrl);
+  annotatedUrl.set(res.previewUrl);
+  imgWidth.set(res.width);
+  imgHeight.set(res.height);
+  undoDepth.set(res.undoDepth);
+  const nextSize = computeCroppedStickySize(curSize.width, curSize.height, oldW, oldH, res.width, res.height);
+  const zoom = Math.max(0.25, stickyZoom());
+  stickyBaseSize.set({
+    width: Math.max(80, Math.round(nextSize.width / zoom)),
+    height: Math.max(60, Math.round(nextSize.height / zoom)),
+  });
+  if (win) {
+    win.setBounds({ size: { width: nextSize.width, height: nextSize.height } });
+  }
+  exitStickyCropMode();
+  showToast(res.message || "已裁剪");
+}
+
 function StickyNoteView() {
   const cycleOpacity = () => {
     const cur = stickyOpacity();
@@ -2586,9 +3191,10 @@ function StickyNoteView() {
   };
 
   const stickyPan = PanResponder.create({
-    onStartShouldSetPanResponder: () => true,
-    onMoveShouldSetPanResponder: () => true,
+    onStartShouldSetPanResponder: () => !stickyCropMode(),
+    onMoveShouldSetPanResponder: () => !stickyCropMode(),
     onPanResponderGrant: (e) => {
+      if (stickyCropMode()) return;
       const now = Date.now();
       const dist = Math.hypot(e.locationX - lastStickyTapPos.x, e.locationY - lastStickyTapPos.y);
       if (now - lastStickyTapTs <= 320 && dist <= 12) {
@@ -2645,8 +3251,66 @@ function StickyNoteView() {
     },
   });
 
+  const cropPan = PanResponder.create({
+    onStartShouldSetPanResponder: () => stickyCropMode(),
+    onMoveShouldSetPanResponder: () => stickyCropMode(),
+    onPanResponderGrant: (e) => {
+      if (!stickyCropMode()) return;
+      const lay = stickyCropLayoutSize();
+      const x = clampNum(e.locationX, 0, Math.max(1, lay.width));
+      const y = clampNum(e.locationY, 0, Math.max(1, lay.height));
+      stickyCropOrigin = { x, y };
+      stickyCropRect.set({ x, y, w: 0, h: 0 });
+    },
+    onPanResponderMove: (e) => {
+      if (!stickyCropMode() || !stickyCropOrigin) return;
+      const lay = stickyCropLayoutSize();
+      const x = clampNum(e.locationX, 0, Math.max(1, lay.width));
+      const y = clampNum(e.locationY, 0, Math.max(1, lay.height));
+      stickyCropRect.set(makeStickyCropRect(stickyCropOrigin, x, y));
+    },
+    onPanResponderRelease: (e) => {
+      if (!stickyCropMode()) return;
+      const origin = stickyCropOrigin;
+      stickyCropOrigin = null;
+      let rect = stickyCropRect();
+      if (origin) {
+        const lay = stickyCropLayoutSize();
+        const x = clampNum(e.locationX, 0, Math.max(1, lay.width));
+        const y = clampNum(e.locationY, 0, Math.max(1, lay.height));
+        rect = makeStickyCropRect(origin, x, y);
+        stickyCropRect.set(rect);
+      }
+      applyStickyCropNow(rect);
+    },
+    onPanResponderTerminate: () => {
+      stickyCropOrigin = null;
+      stickyCropRect.set(null);
+    },
+  });
+
   return (
-    <View style={{ flex: 1 }}>
+    <View
+      ref={(node) => {
+        stickyRootRef = node;
+      }}
+      focusable
+      onKeyDown={(e) => {
+        const mod = e.modifiers.control || e.modifiers.platform;
+        if (mod && (e.key === "x" || e.key === "X")) {
+          if (stickyCropMode()) {
+            exitStickyCropMode();
+          } else {
+            enterStickyCropMode();
+          }
+          return;
+        }
+        if (e.key === "Escape" && stickyCropMode()) {
+          exitStickyCropMode();
+        }
+      }}
+      style={{ flex: 1 }}
+    >
       {(() => {
         const T = getTheme();
         return (
@@ -2666,7 +3330,18 @@ function StickyNoteView() {
         overflow: "hidden",
       }}
     >
-      <View {...stickyPan.panHandlers} style={{ flex: 1, cursor: "move", opacity: stickyOpacity() }}>
+      <View
+        {...stickyPan.panHandlers}
+        onLayout={(e) => {
+          const w = e.bounds.size.width;
+          const h = e.bounds.size.height;
+          const prev = stickyLayoutSize();
+          if (prev.width !== w || prev.height !== h) {
+            stickyLayoutSize.set({ width: w, height: h });
+          }
+        }}
+        style={{ flex: 1, cursor: stickyCropMode() ? "crosshair" : "move", opacity: stickyOpacity() }}
+      >
         {previewUrl() ? (
           <Image
             src={previewUrl()}
@@ -2679,7 +3354,114 @@ function StickyNoteView() {
         ) : null}
       </View>
 
-      {stickyHover() ? (
+      {stickyCropMode() ? (
+        <View
+          {...cropPan.panHandlers}
+          style={{
+            position: "absolute",
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+            pointerEvents: "box-only",
+            cursor: "crosshair",
+          }}
+        >
+          {(() => {
+            const cr = stickyCropRect();
+            const lay = stickyCropLayoutSize();
+            if (!cr || lay.width <= 0 || lay.height <= 0) {
+              return (
+                <View
+                  style={{
+                    position: "absolute",
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                    backgroundColor: "rgba(9, 9, 14, 0.32)",
+                  }}
+                />
+              );
+            }
+            const mask = "rgba(9, 9, 14, 0.56)";
+            const pixW = Math.max(1, Math.round((cr.w * imgWidth()) / Math.max(1, lay.width)));
+            const pixH = Math.max(1, Math.round((cr.h * imgHeight()) / Math.max(1, lay.height)));
+            const pillLeft = Math.max(0, Math.min(Math.round(cr.x), Math.max(0, lay.width - 124)));
+            let pillTop = cr.y >= 26 ? Math.round(cr.y) - 24 : Math.round(cr.y + cr.h) + 4;
+            if (pillTop + 20 > lay.height) {
+              pillTop = Math.max(0, lay.height - 20);
+            }
+            return (
+              <>
+                <View style={{ position: "absolute", left: 0, top: 0, right: 0, height: Math.max(0, cr.y), backgroundColor: mask }} />
+                <View style={{ position: "absolute", left: 0, top: cr.y + cr.h, right: 0, bottom: 0, backgroundColor: mask }} />
+                <View style={{ position: "absolute", left: 0, top: cr.y, width: Math.max(0, cr.x), height: cr.h, backgroundColor: mask }} />
+                <View style={{ position: "absolute", left: cr.x + cr.w, top: cr.y, right: 0, height: cr.h, backgroundColor: mask }} />
+                <View
+                  style={{
+                    position: "absolute",
+                    left: cr.x,
+                    top: cr.y,
+                    width: cr.w,
+                    height: cr.h,
+                    borderWidth: 1.5,
+                    borderColor: T.violetTint,
+                    backgroundColor: "rgba(0, 0, 0, 0.04)",
+                    boxShadow: [{ x: 0, y: 0, blur: 6, color: T.borderActiveViolet }],
+                  }}
+                />
+                {cr.w >= 24 && cr.h >= 16 ? (
+                  <View
+                    style={{
+                      position: "absolute",
+                      left: pillLeft,
+                      top: pillTop,
+                      height: 20,
+                      paddingLeft: 7,
+                      paddingRight: 7,
+                      borderRadius: 5,
+                      backgroundColor: T.glassToolbar,
+                      borderWidth: 1,
+                      borderColor: T.borderActiveViolet,
+                      justifyContent: "center",
+                    }}
+                  >
+                    <Text
+                      style={{
+                        color: T.violetTint,
+                        fontSize: 10,
+                        fontWeight: "600",
+                        fontVariant: ["tabular-nums"],
+                      }}
+                    >
+                      {`${pixW} × ${pixH}`}
+                    </Text>
+                  </View>
+                ) : null}
+              </>
+            );
+          })()}
+          <View style={{ position: "absolute", left: 6, right: 6, bottom: 6, alignItems: "center", pointerEvents: "none" }}>
+            <View
+              style={{
+                height: 22,
+                paddingLeft: 9,
+                paddingRight: 9,
+                borderRadius: 999,
+                backgroundColor: T.glassToolbar,
+                borderWidth: 1,
+                borderColor: T.borderActiveViolet,
+                justifyContent: "center",
+              }}
+            >
+              <Text style={{ color: T.violetTint, fontSize: 10 }}>拖拽框选裁剪区域 · Ctrl+X 取消</Text>
+            </View>
+          </View>
+        </View>
+      ) : null}
+
+      {stickyHover() && !stickyCropMode() ? (
         <View style={{ position: "absolute", top: 6, left: 4, right: 4, alignItems: "center" }}>
           <View
             style={{
@@ -2747,6 +3529,29 @@ function StickyNoteView() {
               <Text style={{ color: T.textSecondary, fontSize: 10 }}>去底</Text>
             </Button>
 
+            <Button
+              onPress={() => {
+                if (stickyCropMode()) {
+                  exitStickyCropMode();
+                } else {
+                  enterStickyCropMode();
+                }
+              }}
+              tooltip="局部裁剪 (Ctrl+X)"
+              hoverStyle={{ backgroundColor: T.ghostHover }}
+              style={{
+                paddingLeft: 5,
+                paddingRight: 5,
+                height: 18,
+                borderRadius: 999,
+                alignItems: "center",
+                justifyContent: "center",
+                backgroundColor: stickyCropMode() ? T.accentSoftBg : "transparent",
+              }}
+            >
+              <Text style={{ color: stickyCropMode() ? T.violetTint : T.textSecondary, fontSize: 10 }}>裁剪</Text>
+            </Button>
+
             <View style={{ width: 1, height: 11, backgroundColor: "rgba(255, 255, 255, 0.14)" }} />
 
             <Button
@@ -2804,7 +3609,7 @@ function StickyNoteView() {
   );
 }
 
-// 4. 紧凑录屏控制悬浮胶囊（时间 + 暂停 + 停止剪辑）
+// 4. 录屏控制悬浮胶囊（时间 + 采集/编码/音频标识 + 暂停 + 实时标注 + 停止）
 function RecordingBarView() {
   const formatClock = (sec: number) => {
     const m = Math.floor(sec / 60);
@@ -2813,112 +3618,354 @@ function RecordingBarView() {
   };
 
   return (
-    <View style={{ flex: 1 }}>
+    <View
+      focusable
+      onKeyDown={(e) => {
+        if (e.key === "Escape" && recAnnotActive()) {
+          exitRecordingAnnotation();
+        }
+      }}
+      style={{ flex: 1 }}
+    >
       {(() => {
         const T = getTheme();
+        const meta = recMeta();
+        const metaText = formatRecordingMeta(meta.captureMode, meta.encoder, meta.audio);
+        const annotOn = recAnnotActive();
         return (
           <View
             desktop={{ windowDrag: true }}
-      style={{
-        flex: 1,
-        backgroundColor: T.glassToolbar,
-        borderRadius: 999,
-        borderWidth: 1,
-        borderColor: T.borderActiveViolet,
-        paddingLeft: 12,
-        paddingRight: 10,
-        flexDirection: "row",
-        alignItems: "center",
-        justifyContent: "space-between",
-        gap: 8,
-      }}
-    >
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-        <View
-          style={{
-            width: 8,
-            height: 8,
-            borderRadius: 999,
-            backgroundColor: recState().paused ? "#F59E0B" : "#F43F5E",
-          }}
-        />
-        <Text style={{ color: T.textPrimary, fontSize: 12, fontWeight: "600", fontVariant: ["tabular-nums"] }}>
-          {formatClock(recState().elapsedSec)}
-        </Text>
-      </View>
+            style={{
+              flex: 1,
+              backgroundColor: T.glassToolbar,
+              borderRadius: 999,
+              borderWidth: 1,
+              borderColor: annotOn ? T.violetTint : T.borderActiveViolet,
+              paddingLeft: 12,
+              paddingRight: 8,
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 6,
+            }}
+          >
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 6, minWidth: 0, flex: 1 }}>
+              <View
+                style={{
+                  width: 8,
+                  height: 8,
+                  borderRadius: 999,
+                  backgroundColor: recState().paused ? "#F59E0B" : "#F43F5E",
+                }}
+              />
+              <Text style={{ color: T.textPrimary, fontSize: 12, fontWeight: "600", fontVariant: ["tabular-nums"] }}>
+                {formatClock(recElapsedSec())}
+              </Text>
+              {metaText ? (
+                <Text
+                  style={{
+                    color: T.textMuted,
+                    fontSize: 10,
+                    fontWeight: "500",
+                    numberOfLines: 1,
+                    textOverflow: "ellipsis",
+                    flex: 1,
+                    minWidth: 0,
+                  }}
+                >
+                  {metaText}
+                </Text>
+              ) : null}
+            </View>
 
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-        <Button
-          onPress={() => {
-            const res = parseJson<RecordStatusResult>(PixWitCore.togglePauseRecording(), {
-              ok: false,
-              recording: false,
-              paused: false,
-              elapsedSec: 0,
-              filePath: "",
-              message: "",
-            });
-            if (res.ok) {
-              recState.set({ recording: res.recording, paused: res.paused, elapsedSec: res.elapsedSec });
-            }
-          }}
-          hoverStyle={{ backgroundColor: T.ghostHover }}
-          style={{
-            height: 26,
-            paddingLeft: 8,
-            paddingRight: 8,
-            borderRadius: 6,
-            backgroundColor: "rgba(255,255,255,0.08)",
-            justifyContent: "center",
-          }}
-        >
-          <Text style={{ color: T.textPrimary, fontSize: 11 }}>{recState().paused ? "继续" : "暂停"}</Text>
-        </Button>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
+              {annotOn ? (
+                <>
+                  <Button
+                    onPress={() => {
+                      recAnnotStrokes.update((list) => list.slice(0, Math.max(0, list.length - 1)));
+                      recAnnotRevision.update((n) => n + 1);
+                    }}
+                    hoverStyle={{ backgroundColor: T.ghostHover }}
+                    style={{
+                      height: 26,
+                      paddingLeft: 7,
+                      paddingRight: 7,
+                      borderRadius: 6,
+                      backgroundColor: "rgba(255,255,255,0.08)",
+                      justifyContent: "center",
+                    }}
+                  >
+                    <Text style={{ color: T.textPrimary, fontSize: 11 }}>撤销</Text>
+                  </Button>
+                  <Button
+                    onPress={() => {
+                      recAnnotStrokes.set([]);
+                      recCurrentStroke.set([]);
+                      recAnnotRevision.update((n) => n + 1);
+                    }}
+                    hoverStyle={{ backgroundColor: T.ghostHover }}
+                    style={{
+                      height: 26,
+                      paddingLeft: 7,
+                      paddingRight: 7,
+                      borderRadius: 6,
+                      backgroundColor: "rgba(255,255,255,0.08)",
+                      justifyContent: "center",
+                    }}
+                  >
+                    <Text style={{ color: T.textPrimary, fontSize: 11 }}>清空</Text>
+                  </Button>
+                </>
+              ) : null}
 
-        <Button
-          onPress={() => {
-            if (recPollTimer !== undefined) {
-              clearInterval(recPollTimer);
-              recPollTimer = undefined;
-            }
-            const res = parseJson<RecordStatusResult>(PixWitCore.stopRecording(), {
-              ok: false,
-              recording: false,
-              paused: false,
-              elapsedSec: 0,
-              filePath: "",
-              message: "停止失败",
-            });
-            recState.set({ recording: false, paused: false, elapsedSec: 0 });
-            if (isAvailable) {
-              Window.get("recording-bar")?.close();
-            }
-            showCapsule();
-            if (res.ok && res.filePath) {
-              lastRecordedVideoPath.set(res.filePath);
-              statusHint.set("录屏已保存");
-              PixWitCore.revealImageFile(res.filePath);
-              syncTrayMenu();
-            } else {
-              statusHint.set(res.message);
-            }
-          }}
-          hoverStyle={{ backgroundColor: "#E11D48" }}
-          style={{
-            height: 26,
-            paddingLeft: 10,
-            paddingRight: 10,
-            borderRadius: 6,
-            backgroundColor: "#F43F5E",
-            justifyContent: "center",
-          }}
-        >
-          <Text style={{ color: "#FFFFFF", fontSize: 11, fontWeight: "600" }}>停止</Text>
-        </Button>
-      </View>
-    </View>
+              <Button
+                onPress={() => setRecordingAnnotationActive(!recAnnotActive())}
+                tooltip="切换录制实时标注（本轮笔迹会进入视频）"
+                hoverStyle={{ backgroundColor: annotOn ? T.accentSoftBg : T.ghostHover }}
+                style={{
+                  height: 26,
+                  paddingLeft: 8,
+                  paddingRight: 8,
+                  borderRadius: 6,
+                  backgroundColor: annotOn ? T.accentSoftBg : "rgba(255,255,255,0.08)",
+                  borderWidth: annotOn ? 1 : 0,
+                  borderColor: annotOn ? T.borderActiveViolet : "transparent",
+                  justifyContent: "center",
+                }}
+              >
+                <Text
+                  style={{
+                    color: annotOn ? T.violetTint : T.textPrimary,
+                    fontSize: 11,
+                    fontWeight: annotOn ? "600" : "400",
+                  }}
+                >
+                  {annotOn ? "标注中" : "标注"}
+                </Text>
+              </Button>
+
+              <Button
+                onPress={() => {
+                  const res = parseJson<RecordStatusResult>(PixWitCore.togglePauseRecording(), {
+                    ok: false,
+                    recording: false,
+                    paused: false,
+                    elapsedSec: 0,
+                    filePath: "",
+                    message: "",
+                  });
+                  if (res.ok) {
+                    applyRecPollState(res.recording, res.paused, res.elapsedSec);
+                    applyRecStatusMeta(res);
+                  }
+                }}
+                hoverStyle={{ backgroundColor: T.ghostHover }}
+                style={{
+                  height: 26,
+                  paddingLeft: 8,
+                  paddingRight: 8,
+                  borderRadius: 6,
+                  backgroundColor: "rgba(255,255,255,0.08)",
+                  justifyContent: "center",
+                }}
+              >
+                <Text style={{ color: T.textPrimary, fontSize: 11 }}>{recState().paused ? "继续" : "暂停"}</Text>
+              </Button>
+
+              <Button
+                onPress={() => {
+                  if (recPollTimer !== undefined) {
+                    clearInterval(recPollTimer);
+                    recPollTimer = undefined;
+                  }
+                  const res = parseJson<RecordStatusResult>(PixWitCore.stopRecording(), {
+                    ok: false,
+                    recording: false,
+                    paused: false,
+                    elapsedSec: 0,
+                    filePath: "",
+                    message: "停止失败",
+                  });
+                  applyRecPollState(false, false, 0);
+                  recMeta.set({ captureMode: "", encoder: "", audio: "" });
+                  closeRecordingWindows();
+                  showCapsule();
+                  if (res.ok) {
+                    statusHint.set(res.message || "正在保存录屏…");
+                    startRecordFinalizePoll(res.filePath || "");
+                  } else {
+                    statusHint.set(res.message);
+                  }
+                }}
+                hoverStyle={{ backgroundColor: "#E11D48" }}
+                style={{
+                  height: 26,
+                  paddingLeft: 10,
+                  paddingRight: 10,
+                  borderRadius: 6,
+                  backgroundColor: "#F43F5E",
+                  justifyContent: "center",
+                }}
+              >
+                <Text style={{ color: "#FFFFFF", fontSize: 11, fontWeight: "600" }}>停止</Text>
+              </Button>
+            </View>
+          </View>
         );
       })()}
+    </View>
+  );
+}
+
+// 4a. 录制红框闪烁层（位于录制选区外侧 5px，点击完全穿透，不污染视频画面）
+function RecordingFrameOverlay() {
+  return (
+    <View style={{ flex: 1, pointerEvents: "none" }}>
+      {(() => {
+        const on = recFrameBlinkOn();
+        const paused = recState().paused;
+        const rgb = paused ? "245, 158, 11" : "244, 63, 94";
+        return (
+          <View
+            style={{
+              flex: 1,
+              borderWidth: 3,
+              borderRadius: 7,
+              borderColor: `rgba(${rgb}, ${on ? "0.98" : "0.26"})`,
+              backgroundColor: "transparent",
+              pointerEvents: "none",
+            }}
+          />
+        );
+      })()}
+    </View>
+  );
+}
+
+// 4b. 录制实时标注层（默认穿透；开启标注模式后捕获指针，笔迹随屏幕合成进入视频）
+function RecordingAnnotationOverlay() {
+  const annotPan = PanResponder.create({
+    onStartShouldSetPanResponder: () => recAnnotActive(),
+    onMoveShouldSetPanResponder: () => recAnnotActive(),
+    onPanResponderGrant: (e) => {
+      if (!recAnnotActive()) return;
+      recCurrentStroke.set([{ x: e.locationX, y: e.locationY }]);
+      recAnnotRevision.update((n) => n + 1);
+    },
+    onPanResponderMove: (e) => {
+      if (!recAnnotActive()) return;
+      const pt = { x: e.locationX, y: e.locationY };
+      recCurrentStroke.update((pts) => {
+        const last = pts[pts.length - 1];
+        if (!last || Math.hypot(pt.x - last.x, pt.y - last.y) >= 1.5) {
+          return [...pts, pt];
+        }
+        return pts;
+      });
+      recAnnotRevision.update((n) => n + 1);
+    },
+    onPanResponderRelease: () => {
+      if (!recAnnotActive()) return;
+      const pts = recCurrentStroke();
+      recCurrentStroke.set([]);
+      if (pts.length > 0) {
+        const stroke =
+          pts.length === 1 ? [pts[0], { x: pts[0].x + 0.5, y: pts[0].y + 0.5 }] : pts;
+        recAnnotStrokes.update((list) => [...list, stroke]);
+      }
+      recAnnotRevision.update((n) => n + 1);
+    },
+    onPanResponderTerminate: () => {
+      recCurrentStroke.set([]);
+      recAnnotRevision.update((n) => n + 1);
+    },
+  });
+
+  const active = recAnnotActive();
+  const revision = recAnnotRevision();
+  const strokeColor = activeColor();
+  return (
+    <View
+      {...annotPan.panHandlers}
+      ref={(node) => {
+        recAnnotViewRef = node;
+      }}
+      focusable
+      onKeyDown={(e) => {
+        if (e.key === "Escape" && recAnnotActive()) {
+          exitRecordingAnnotation();
+        }
+      }}
+      onAuxClick={(e) => {
+        if (e.button === "right" && recAnnotActive()) {
+          exitRecordingAnnotation();
+        }
+      }}
+      style={{
+        flex: 1,
+        backgroundColor: "transparent",
+        pointerEvents: active ? "box-only" : "none",
+      }}
+    >
+      <View style={{ position: "absolute", left: 0, top: 0, right: 0, bottom: 0, pointerEvents: "none" }}>
+        <Canvas
+          style={{ flex: 1 }}
+          draw={(cx) => {
+            void revision;
+            const strokes = recAnnotStrokes();
+            const current = recCurrentStroke();
+            cx.clearRect(0, 0, 99999, 99999);
+            cx.lineCap = "round";
+            cx.lineJoin = "round";
+            cx.lineWidth = 5;
+            cx.strokeStyle = strokeColor;
+            const all = current.length > 0 ? [...strokes, current] : strokes;
+            for (const pts of all) {
+              if (pts.length === 0) continue;
+              cx.beginPath();
+              cx.moveTo(pts[0].x, pts[0].y);
+              for (let i = 1; i < pts.length; i += 1) {
+                cx.lineTo(pts[i].x, pts[i].y);
+              }
+              if (pts.length === 1) {
+                cx.lineTo(pts[0].x + 0.5, pts[0].y + 0.5);
+              }
+              cx.stroke();
+            }
+          }}
+        />
+      </View>
+      {active ? (
+        <View
+          style={{
+            position: "absolute",
+            left: 0,
+            right: 0,
+            bottom: 14,
+            alignItems: "center",
+            pointerEvents: "none",
+          }}
+        >
+          <View
+            style={{
+              height: 24,
+              paddingLeft: 10,
+              paddingRight: 10,
+              borderRadius: 999,
+              backgroundColor: "rgba(8, 47, 73, 0.94)",
+              borderWidth: 1,
+              borderColor: "rgba(34, 211, 238, 0.7)",
+              justifyContent: "center",
+              boxShadow: [{ x: 0, y: 2, blur: 8, color: "rgba(0, 0, 0, 0.4)" }],
+            }}
+          >
+            <Text style={{ color: "#CFFAFE", fontSize: 10.5, fontWeight: "600" }}>
+              实时标注中 · 拖动绘制 · 右键或 Esc 退出
+            </Text>
+          </View>
+        </View>
+      ) : null}
     </View>
   );
 }
@@ -3014,6 +4061,9 @@ function ScrollCaptureBarView() {
       stickyZoom.set(1.0);
       stickyOpacity.set(1.0);
       stickyHover.set(false);
+      stickyCropMode.set(false);
+      stickyCropRect.set(null);
+      stickyCropOrigin = null;
       if (isAvailable) {
         openWindowSafely(StickyNoteView, createStickyWindowOptions(180, 100, sw, sh), "长截图贴图失败");
       }

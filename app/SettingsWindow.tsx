@@ -7,6 +7,7 @@ import { PixWitCore } from "pixwit-native";
 import closeIcon from "./assets/icons/close.svg";
 import folderIcon from "./assets/icons/folder.svg";
 import { openFolderPicker } from "./FolderPickerWindow";
+import { classifyMediaPath } from "./mediaKinds";
 import {
   activeThemeId,
   applyAppTheme,
@@ -21,6 +22,8 @@ interface SettingsPayload {
   autoCopyOnCapture: boolean;
   recordFps: number;
   showFloatingCapsule: boolean;
+  recordSystemAudio: boolean;
+  recordMicAudio: boolean;
   themeId?: string;
 }
 
@@ -30,6 +33,8 @@ interface SaveSettingsResult {
   recordFps: number;
   autoCopyOnCapture: boolean;
   showFloatingCapsule: boolean;
+  recordSystemAudio: boolean;
+  recordMicAudio: boolean;
   themeId?: string;
   message: string;
 }
@@ -72,6 +77,8 @@ const effectiveHistoryDir = signal<string>("");
 const autoCopyOnCapture = signal<boolean>(true);
 const recordFps = signal<number>(30);
 const showFloatingCapsule = signal<boolean>(true);
+const recordSystemAudio = signal<boolean>(true);
+const recordMicAudio = signal<boolean>(true);
 const assocEntries = signal<ExtAssocEntry[]>([
   { ext: ".png", registered: false, activeProgId: "", isSystemDefault: false },
   { ext: ".jpg", registered: false, activeProgId: "", isSystemDefault: false },
@@ -80,6 +87,12 @@ const assocEntries = signal<ExtAssocEntry[]>([
   { ext: ".bmp", registered: false, activeProgId: "", isSystemDefault: false },
   { ext: ".gif", registered: false, activeProgId: "", isSystemDefault: false },
   { ext: ".ico", registered: false, activeProgId: "", isSystemDefault: false },
+  { ext: ".mp4", registered: false, activeProgId: "", isSystemDefault: false },
+  { ext: ".m4v", registered: false, activeProgId: "", isSystemDefault: false },
+  { ext: ".mkv", registered: false, activeProgId: "", isSystemDefault: false },
+  { ext: ".mov", registered: false, activeProgId: "", isSystemDefault: false },
+  { ext: ".avi", registered: false, activeProgId: "", isSystemDefault: false },
+  { ext: ".webm", registered: false, activeProgId: "", isSystemDefault: false },
 ]);
 
 function parseJson<T>(raw: string, fallback: T): T {
@@ -90,6 +103,24 @@ function parseJson<T>(raw: string, fallback: T): T {
   }
 }
 
+function readFileAssocStatus(): FileAssocStatus {
+  return parseJson<FileAssocStatus>(PixWitCore.getFileAssociations(), {
+    ok: false,
+    exePath: "",
+    entries: assocEntries(),
+    message: "读取关联状态失败",
+  });
+}
+
+function refreshAssocStatus(): FileAssocStatus {
+  const status = readFileAssocStatus();
+  if (status.entries.length > 0) {
+    assocEntries.set(status.entries);
+  }
+  assocDirty.set(false);
+  return status;
+}
+
 export function loadPreferences() {
   const payload = parseJson<SettingsPayload>(PixWitCore.getSettings(), {
     historyDir: "",
@@ -97,6 +128,8 @@ export function loadPreferences() {
     autoCopyOnCapture: true,
     recordFps: 30,
     showFloatingCapsule: true,
+    recordSystemAudio: true,
+    recordMicAudio: true,
     themeId: "violet",
   });
   historyDirInput.set(payload.historyDir);
@@ -104,18 +137,11 @@ export function loadPreferences() {
   autoCopyOnCapture.set(payload.autoCopyOnCapture);
   recordFps.set(payload.recordFps);
   showFloatingCapsule.set(payload.showFloatingCapsule);
+  recordSystemAudio.set(payload.recordSystemAudio !== false);
+  recordMicAudio.set(payload.recordMicAudio !== false);
   applyAppTheme(normalizeThemeId(payload.themeId), { syncNative: true });
 
-  const assoc = parseJson<FileAssocStatus>(PixWitCore.getFileAssociations(), {
-    ok: false,
-    exePath: "",
-    entries: assocEntries(),
-    message: "",
-  });
-  if (assoc.entries.length > 0) {
-    assocEntries.set(assoc.entries);
-  }
-  assocDirty.set(false);
+  refreshAssocStatus();
 
   const diag = parseJson<RuntimeDiagnostics | null>(PixWitCore.getRuntimeDiagnostics(), null);
   runtimeDiag.set(diag);
@@ -131,6 +157,10 @@ export function getConfiguredRecordFps(): number {
   return recordFps();
 }
 
+export function getConfiguredRecordAudio(): { system: boolean; mic: boolean } {
+  return { system: recordSystemAudio(), mic: recordMicAudio() };
+}
+
 export function isFloatingCapsuleEnabled(): boolean {
   return showFloatingCapsule();
 }
@@ -143,6 +173,8 @@ function persistSettingsNow(hintText?: string) {
         autoCopyOnCapture: autoCopyOnCapture(),
         recordFps: recordFps(),
         showFloatingCapsule: showFloatingCapsule(),
+        recordSystemAudio: recordSystemAudio(),
+        recordMicAudio: recordMicAudio(),
         themeId: activeThemeId(),
       }),
     ),
@@ -152,6 +184,8 @@ function persistSettingsNow(hintText?: string) {
       recordFps: recordFps(),
       autoCopyOnCapture: autoCopyOnCapture(),
       showFloatingCapsule: showFloatingCapsule(),
+      recordSystemAudio: recordSystemAudio(),
+      recordMicAudio: recordMicAudio(),
       themeId: activeThemeId(),
       message: "保存失败",
     },
@@ -161,6 +195,8 @@ function persistSettingsNow(hintText?: string) {
     recordFps.set(res.recordFps);
     autoCopyOnCapture.set(res.autoCopyOnCapture);
     showFloatingCapsule.set(res.showFloatingCapsule);
+    recordSystemAudio.set(res.recordSystemAudio !== false);
+    recordMicAudio.set(res.recordMicAudio !== false);
   }
   settingsStatus.set(hintText && res.ok ? hintText : res.message);
 }
@@ -312,7 +348,7 @@ export function SettingsWindow() {
                   {`当前主题：${S.name}`}
                 </Text>
                 <Text style={{ color: S.textSecondary, fontSize: 11.5, lineHeight: 16 }}>
-                  同步切换应用配色、托盘图标、任务栏图标与图片关联图标
+                  同步切换应用配色、托盘图标、任务栏图标与媒体关联图标
                 </Text>
               </View>
             </View>
@@ -553,10 +589,42 @@ export function SettingsWindow() {
                 </View>
               }
             />
+
+            <View style={{ height: 1, backgroundColor: S.borderDivider }} />
+
+            <SettingRow
+              title="录制系统声"
+              desc="采集系统回放音频（WASAPI 回环，与画面合流为 AAC）"
+              right={
+                <PillSwitch
+                  checked={recordSystemAudio}
+                  label="录制系统声"
+                  onToggle={() => {
+                    recordSystemAudio.set(!recordSystemAudio());
+                    persistSettingsNow();
+                  }}
+                />
+              }
+            />
+
+            <View style={{ height: 1, backgroundColor: S.borderDivider }} />
+
+            <SettingRow
+              title="录制麦克风"
+              desc="同步混入麦克风输入，与系统声饱和叠加"
+              right={
+                <PillSwitch
+                  checked={recordMicAudio}
+                  label="录制麦克风"
+                  onToggle={() => {
+                    recordMicAudio.set(!recordMicAudio());
+                    persistSettingsNow();
+                  }}
+                />
+              }
+            />
           </View>
         </View>
-
-        {/* 分组三：存储路径 */}
         <View style={{ gap: 7 }}>
           <Text style={{ color: S.textSection, fontSize: 11, fontWeight: "600", letterSpacing: 0.4, paddingLeft: 4 }}>
             存储位置
@@ -653,10 +721,10 @@ export function SettingsWindow() {
           </View>
         </View>
 
-        {/* 分组四：独立看图器与默认文件关联 */}
+        {/* 分组四：独立媒体查看器与默认文件关联 */}
         <View style={{ gap: 7 }}>
           <Text style={{ color: S.textSection, fontSize: 11, fontWeight: "600", letterSpacing: 0.4, paddingLeft: 4 }}>
-            图片查看器与默认文件关联
+            图片 / 视频查看器与默认文件关联
           </Text>
           <View
             style={{
@@ -670,58 +738,65 @@ export function SettingsWindow() {
             }}
           >
             <View style={{ gap: 3 }}>
-              <Text style={{ color: S.textPrimary, fontSize: 13, fontWeight: "500" }}>绑定图片后缀直接打开</Text>
+              <Text style={{ color: S.textPrimary, fontSize: 13, fontWeight: "500" }}>绑定图片 / 视频后缀直接打开</Text>
               <Text style={{ color: S.textSecondary, fontSize: 11.5, lineHeight: 16 }}>
-                选中后支持右键「打开方式」或双击直达 PixWit 看图器（HKCU 免管理员）
+                选中后支持右键「打开方式」或双击直达 PixWit 查看器（图片预览、视频原生播放，HKCU 免管理员）
               </Text>
             </View>
 
-            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-              {assocEntries().map((entry) => {
-                const checked = entry.registered;
-                return (
-                  <Button
-                    onPress={() => {
-                      assocEntries.update((list) =>
-                        list.map((it) => (it.ext === entry.ext ? { ...it, registered: !it.registered } : it)),
-                      );
-                      assocDirty.set(true);
-                    }}
-                    hoverStyle={{ backgroundColor: checked ? S.accentSegBg : S.ghostHover }}
-                    style={{
-                      height: 28,
-                      paddingLeft: 10,
-                      paddingRight: 10,
-                      borderRadius: 7,
-                      backgroundColor: checked ? S.accentSegBg : S.bgWell,
-                      borderWidth: 1,
-                      borderColor: checked ? S.borderViolet : S.borderHairline,
-                      flexDirection: "row",
-                      alignItems: "center",
-                      gap: 5,
-                    }}
-                  >
-                    <View
-                      style={{
-                        width: 6,
-                        height: 6,
-                        borderRadius: 999,
-                        backgroundColor: checked ? S.violetTint : S.trackOff,
-                      }}
-                    />
-                    <Text
-                      style={{
-                        color: checked ? S.textPrimary : "#9CA3AF",
-                        fontSize: 11.5,
-                        fontWeight: checked ? "600" : "500",
-                      }}
-                    >
-                      {entry.ext}
-                    </Text>
-                  </Button>
-                );
-              })}
-            </View>
+            {(["image", "video"] as const).map((kind) => (
+              <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+                <Text style={{ color: S.textSecondary, fontSize: 11, width: 32 }}>
+                  {kind === "image" ? "图片" : "视频"}
+                </Text>
+                {assocEntries()
+                  .filter((like) => classifyMediaPath(like.ext) === kind)
+                  .map((entry) => {
+                    const checked = entry.registered;
+                    return (
+                      <Button
+                        onPress={() => {
+                          assocEntries.update((list) =>
+                            list.map((it) => (it.ext === entry.ext ? { ...it, registered: !it.registered } : it)),
+                          );
+                          assocDirty.set(true);
+                        }}
+                        hoverStyle={{ backgroundColor: checked ? S.accentSegBg : S.ghostHover }}
+                        style={{
+                          height: 28,
+                          paddingLeft: 10,
+                          paddingRight: 10,
+                          borderRadius: 7,
+                          backgroundColor: checked ? S.accentSegBg : S.bgWell,
+                          borderWidth: 1,
+                          borderColor: checked ? S.borderViolet : S.borderHairline,
+                          flexDirection: "row",
+                          alignItems: "center",
+                          gap: 5,
+                        }}
+                      >
+                        <View
+                          style={{
+                            width: 6,
+                            height: 6,
+                            borderRadius: 999,
+                            backgroundColor: checked ? S.violetTint : S.trackOff,
+                          }}
+                        />
+                        <Text
+                          style={{
+                            color: checked ? S.textPrimary : "#9CA3AF",
+                            fontSize: 11.5,
+                            fontWeight: checked ? "600" : "500",
+                          }}
+                        >
+                          {entry.ext}
+                        </Text>
+                      </Button>
+                    );
+                  })}
+              </View>
+            ))}
 
             <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
               <Button
@@ -790,7 +865,7 @@ export function SettingsWindow() {
               <Button
                 onPress={() => {
                   const opened = PixWitCore.openDefaultAppsSettings();
-                  settingsStatus.set(opened ? "已打开系统默认应用设置，可在其中确认为默认看图" : "无法打开系统设置");
+                  settingsStatus.set(opened ? "已打开系统默认应用设置，可在其中确认为默认看图和视频播放程序" : "无法打开系统设置");
                 }}
                 hoverStyle={{ backgroundColor: S.ghostHover }}
                 style={{
@@ -833,6 +908,24 @@ export function SettingsWindow() {
               >
                 <Text style={{ color: "#9CA3AF", fontSize: 11.5 }}>全部取消</Text>
               </Button>
+
+              <Button
+                onPress={() => {
+                  const status = refreshAssocStatus();
+                  settingsStatus.set(status.ok ? "已刷新系统关联状态" : "读取关联状态失败");
+                }}
+                hoverStyle={{ backgroundColor: S.ghostHover }}
+                style={{
+                  height: 30,
+                  paddingLeft: 10,
+                  paddingRight: 10,
+                  borderRadius: 7,
+                  backgroundColor: "transparent",
+                  justifyContent: "center",
+                }}
+              >
+                <Text style={{ color: "#9CA3AF", fontSize: 11.5 }}>刷新状态</Text>
+              </Button>
             </View>
 
             {(() => {
@@ -859,16 +952,16 @@ export function SettingsWindow() {
                     }}
                   >
                     <Text style={{ color: "#FCD34D", fontSize: 11, lineHeight: 16 }}>
-                      {`检测到系统图片关联当前指向旧目录的 PixWit（${staleSample}）。因为你从新目录启动了本程序，点击上方「全选并应用」即可一键更新为当前版本路径。`}
+                      {`检测到系统媒体关联当前指向旧目录的 PixWit（${staleSample}）。因为你从新目录启动了本程序，点击上方「全选并应用」即可一键更新为当前版本路径。`}
                     </Text>
                   </View>
                 );
               }
               if (otherApps.length > 0) {
-                const sample = otherApps
-                  .slice(0, 3)
-                  .map((e) => `${e.ext}(${e.activeProgId})`)
-                  .join("、");
+                const lockedExts = otherApps.map((e) => e.ext).join("、");
+                const lockedTargets = Array.from(new Set(otherApps.map((e) => e.activeProgId)));
+                const targetLabel =
+                  lockedTargets.length === 1 ? lockedTargets[0] : lockedTargets.slice(0, 3).join("、");
                 return (
                   <View
                     style={{
@@ -883,7 +976,7 @@ export function SettingsWindow() {
                     }}
                   >
                     <Text style={{ color: "#FCD34D", fontSize: 11, lineHeight: 16 }}>
-                      {`检测到当前系统默认仍被其他/残留程序占用：${sample}。点击上方「系统默认应用...」将 PixWit 设为默认，或右键图片「打开方式 → 选择 PixWit → 始终」即可双击直开。`}
+                      {`PixWit 已注册进「打开方式」，但 Windows 默认打开方式尚未指向 PixWit：${lockedExts} 仍指向 ${targetLabel}。系统不允许应用静默修改默认程序，请点「系统默认应用...」或右键对应视频「打开方式 → 选择其他应用 → PixWit → 始终使用」；设置完成后点「刷新状态」即可消除此提示。`}
                     </Text>
                   </View>
                 );

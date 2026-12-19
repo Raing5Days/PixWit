@@ -1,11 +1,10 @@
-//! Zero-UAC HKCU Windows file association management for PixWit's standalone Image Viewer.
+//! Zero-UAC HKCU Windows file association management for PixWit's standalone media viewer.
 
 use serde::Serialize;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const SUPPORTED_IMAGE_EXTS: &[&str] =
-    &[".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".ico"];
+pub const SUPPORTED_MEDIA_EXTS: &[&str] = crate::media_kinds::MEDIA_EXTENSIONS;
 const PROG_ID: &str = "PixWit.Image";
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -39,7 +38,7 @@ pub fn normalize_extensions(raw: &[String]) -> Vec<String> {
         } else {
             format!(".{trimmed}")
         };
-        if SUPPORTED_IMAGE_EXTS.contains(&with_dot.as_str()) && !out.contains(&with_dot) {
+        if SUPPORTED_MEDIA_EXTS.contains(&with_dot.as_str()) && !out.contains(&with_dot) {
             out.push(with_dot);
         }
     }
@@ -54,10 +53,44 @@ pub fn command_matches_current_exe(cmd: &str, exe_path: &str) -> bool {
     cmd.to_ascii_lowercase().contains(&clean_exe)
 }
 
+pub fn dev_open_bridge_script_path() -> PathBuf {
+    crate::gallery::app_data_dir().join("dev-open-bridge.vbs")
+}
+
+pub fn command_invokes_dev_bridge(cmd: &str, bridge_path: &Path) -> bool {
+    let script = bridge_path
+        .to_string_lossy()
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+    if script.is_empty() {
+        return false;
+    }
+    let normalized_cmd = cmd.replace('/', "\\").to_ascii_lowercase();
+    normalized_cmd.contains(&script) && normalized_cmd.contains("wscript")
+}
+
+fn decode_pending_open_text(bytes: &[u8]) -> String {
+    if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    if bytes.len() >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
 #[cfg(windows)]
 mod win_reg {
     use super::{
-        ExtAssocEntry, FileAssocStatus, PROG_ID, SUPPORTED_IMAGE_EXTS, command_matches_current_exe,
+        ExtAssocEntry, FileAssocStatus, PROG_ID, SUPPORTED_MEDIA_EXTS, command_matches_current_exe,
     };
     use std::os::windows::process::CommandExt;
     use std::process::Command;
@@ -181,6 +214,109 @@ mod win_reg {
             || lower.contains("\\target\\debug\\")
     }
 
+    fn exe_file_name(exe_path: &str) -> Option<String> {
+        std::path::Path::new(exe_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_owned)
+    }
+
+    fn wscript_exe_path() -> String {
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_owned());
+        format!("{root}\\System32\\wscript.exe")
+    }
+
+    fn write_dev_bridge_script(host_process: &str) -> Result<std::path::PathBuf, String> {
+        let script_path = super::dev_open_bridge_script_path();
+        if let Some(parent) = script_path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("无法创建开发模式桥接目录：{e}"))?;
+        }
+        let process_wql = host_process.replace('\'', "''");
+        let script = format!(
+            r#"Option Explicit
+Dim fso, sh, queueDir, parentDir, i, stamp, tmpName, tmpPath, txtPath, f, svc, procs, hasHost
+If WScript.Arguments.Count = 0 Then WScript.Quit 0
+Set fso = CreateObject("Scripting.FileSystemObject")
+Set sh = CreateObject("WScript.Shell")
+
+hasHost = True
+On Error Resume Next
+Set svc = GetObject("winmgmts:\\.\root\cimv2")
+Set procs = svc.ExecQuery("SELECT ProcessId FROM Win32_Process WHERE Name='{process_wql}'")
+If Err.Number = 0 Then
+  hasHost = (procs.Count > 0)
+End If
+Err.Clear
+On Error GoTo 0
+
+If Not hasHost Then
+  MsgBox "PixWit 开发实例尚未运行，请先在项目目录执行 nsh run 后再试。", vbInformation, "PixWit"
+  WScript.Quit 0
+End If
+
+queueDir = sh.ExpandEnvironmentStrings("%LOCALAPPDATA%") & "\PixWit\open_queue"
+parentDir = fso.GetParentFolderName(queueDir)
+If Not fso.FolderExists(parentDir) Then fso.CreateFolder(parentDir)
+If Not fso.FolderExists(queueDir) Then fso.CreateFolder(queueDir)
+stamp = CStr(DateDiff("s", "1970-01-01 00:00:00", Now))
+For i = 0 To WScript.Arguments.Count - 1
+  tmpName = fso.GetTempName()
+  tmpPath = queueDir & "\" & tmpName
+  txtPath = queueDir & "\" & stamp & "_" & CStr(i) & "_" & fso.GetBaseName(tmpName) & ".txt"
+  Set f = fso.CreateTextFile(tmpPath, True, True)
+  f.WriteLine WScript.Arguments(i)
+  f.Close
+  fso.MoveFile tmpPath, txtPath
+Next
+"#,
+            process_wql = process_wql
+        );
+        let mut bytes = vec![0xFFu8, 0xFE];
+        for unit in script.encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        std::fs::write(&script_path, bytes)
+            .map_err(|e| format!("无法写入开发模式桥接脚本：{e}"))?;
+        Ok(script_path)
+    }
+
+    fn dev_bridge_open_command(exe_path: &str) -> Result<String, String> {
+        let host_name = exe_file_name(exe_path)
+            .unwrap_or_else(|| "nsh-app-pixwit-native-windows-host.exe".to_owned());
+        let script_path = write_dev_bridge_script(&host_name)?;
+        Ok(format!(
+            "\"{}\" //nologo \"{}\" \"%1\"",
+            wscript_exe_path(),
+            script_path.to_string_lossy()
+        ))
+    }
+
+    fn application_key_names(exe_path: &str) -> Vec<String> {
+        let mut names = vec!["PixWit.exe".to_owned()];
+        if is_dev_host_exe(exe_path) {
+            if let Some(name) = exe_file_name(exe_path) {
+                if !names.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
+                    names.push(name);
+                }
+            }
+        }
+        names
+    }
+
+    fn register_application_entry(
+        app_name: &str,
+        display_name: &str,
+        default_icon: &str,
+        open_cmd: &str,
+    ) -> Result<(), String> {
+        let base = format!("Software\\Classes\\Applications\\{app_name}");
+        reg_set_sz(&base, None, display_name)
+            .and_then(|_| reg_set_sz(&base, Some("FriendlyAppName"), display_name))
+            .and_then(|_| reg_set_sz(&format!("{base}\\DefaultIcon"), None, default_icon))
+            .and_then(|_| reg_set_sz(&format!("{base}\\shell\\open\\command"), None, open_cmd))
+    }
+
     pub(crate) fn command_target_is_existing_pixwit(cmd: &str) -> bool {
         let trimmed = cmd.trim();
         let exe_part = if let Some(rest) = trimmed.strip_prefix('"') {
@@ -199,20 +335,26 @@ mod win_reg {
     pub fn get_file_associations() -> FileAssocStatus {
         let exe_path = current_exe_path_string();
         let dev_mode = is_dev_host_exe(&exe_path);
-        let prog_cmd_ok = reg_get_sz(&format!("Software\\Classes\\{PROG_ID}\\shell\\open\\command"), None)
-            .map(|cmd| {
-                command_matches_current_exe(&cmd, &exe_path)
-                    || (dev_mode && command_target_is_existing_pixwit(&cmd))
-            })
-            .unwrap_or(false);
-        let app_cmd_ok = reg_get_sz("Software\\Classes\\Applications\\PixWit.exe\\shell\\open\\command", None)
-            .map(|cmd| {
-                command_matches_current_exe(&cmd, &exe_path)
-                    || (dev_mode && command_target_is_existing_pixwit(&cmd))
-            })
-            .unwrap_or(false);
+        let app_names = application_key_names(&exe_path);
+        let bridge_path = super::dev_open_bridge_script_path();
+        let cmd_matches = |subkey: &str| {
+            reg_get_sz(subkey, None)
+                .map(|cmd| {
+                    command_matches_current_exe(&cmd, &exe_path)
+                        || (dev_mode
+                            && (command_target_is_existing_pixwit(&cmd)
+                                || super::command_invokes_dev_bridge(&cmd, &bridge_path)))
+                })
+                .unwrap_or(false)
+        };
+        let prog_cmd_ok = cmd_matches(&format!("Software\\Classes\\{PROG_ID}\\shell\\open\\command"));
+        let app_cmd_ok = cmd_matches("Software\\Classes\\Applications\\PixWit.exe\\shell\\open\\command");
+        let dev_app_cmd_ok = app_names
+            .iter()
+            .filter(|name| !name.eq_ignore_ascii_case("PixWit.exe"))
+            .any(|name| cmd_matches(&format!("Software\\Classes\\Applications\\{name}\\shell\\open\\command")));
 
-        let entries = SUPPORTED_IMAGE_EXTS
+        let entries = SUPPORTED_MEDIA_EXTS
             .iter()
             .map(|&ext| {
                 let cap_matches = reg_get_sz("Software\\PixWit\\Capabilities\\FileAssociations", Some(ext))
@@ -231,13 +373,19 @@ mod win_reg {
                     .or_else(|| reg_get_sz(&user_choice_key, Some("ProgId")).filter(|s| !s.is_empty()))
                     .or_else(|| reg_get_sz(&ext_key, None))
                     .unwrap_or_default();
-                let is_pixwit_prog = active_prog_id.eq_ignore_ascii_case(PROG_ID)
-                    || active_prog_id.eq_ignore_ascii_case("Applications\\PixWit.exe")
+                let is_listed_pixwit_app = active_prog_id.eq_ignore_ascii_case("Applications\\PixWit.exe")
                     || active_prog_id.eq_ignore_ascii_case("PixWit.exe");
+                let is_dev_pixwit_app = app_names.iter().any(|name| {
+                    !name.eq_ignore_ascii_case("PixWit.exe")
+                        && (active_prog_id.eq_ignore_ascii_case(&format!("Applications\\{name}"))
+                            || active_prog_id.eq_ignore_ascii_case(name))
+                });
+                let is_pixwit_prog = active_prog_id.eq_ignore_ascii_case(PROG_ID)
+                    || is_listed_pixwit_app
+                    || is_dev_pixwit_app;
                 let is_system_default = (active_prog_id.eq_ignore_ascii_case(PROG_ID) && prog_cmd_ok)
-                    || ((active_prog_id.eq_ignore_ascii_case("Applications\\PixWit.exe")
-                        || active_prog_id.eq_ignore_ascii_case("PixWit.exe"))
-                        && app_cmd_ok);
+                    || (is_listed_pixwit_app && app_cmd_ok)
+                    || (is_dev_pixwit_app && dev_app_cmd_ok);
                 ExtAssocEntry {
                     ext: ext.to_owned(),
                     registered: cap_matches,
@@ -252,7 +400,7 @@ mod win_reg {
             ok: true,
             exe_path,
             entries,
-            message: "已读取当前用户图片关联状态".to_owned(),
+            message: "已读取当前用户图片/视频关联状态".to_owned(),
         }
     }
 
@@ -267,21 +415,45 @@ mod win_reg {
             };
         }
 
-        let open_cmd = format!("\"{exe_path}\" \"%1\"");
+        let dev_mode = is_dev_host_exe(&exe_path);
+        let open_cmd = if dev_mode && !selected.is_empty() {
+            match dev_bridge_open_command(&exe_path) {
+                Ok(cmd) => cmd,
+                Err(message) => {
+                    return FileAssocStatus {
+                        ok: false,
+                        exe_path,
+                        entries: get_file_associations().entries,
+                        message,
+                    };
+                }
+            }
+        } else {
+            format!("\"{exe_path}\" \"%1\"")
+        };
+        let app_names = application_key_names(&exe_path);
         let theme_id = crate::load_saved_theme_id();
         let default_icon = crate::theme_icon::write_theme_ico_file(&theme_id)
             .map(|p| format!("\"{}\",0", p.to_string_lossy()))
             .unwrap_or_else(|_| format!("\"{exe_path}\",0"));
 
         if !selected.is_empty() {
-            if let Err(e) = reg_set_sz(&format!("Software\\Classes\\{PROG_ID}"), None, "PixWit 图片")
+            let mut reg_error = reg_set_sz(&format!("Software\\Classes\\{PROG_ID}"), None, "PixWit")
                 .and_then(|_| reg_set_sz(&format!("Software\\Classes\\{PROG_ID}\\DefaultIcon"), None, &default_icon))
                 .and_then(|_| reg_set_sz(&format!("Software\\Classes\\{PROG_ID}\\shell\\open\\command"), None, &open_cmd))
-                .and_then(|_| reg_set_sz("Software\\Classes\\Applications\\PixWit.exe\\shell\\open\\command", None, &open_cmd))
                 .and_then(|_| reg_set_sz("Software\\PixWit\\Capabilities", Some("ApplicationName"), "PixWit"))
-                .and_then(|_| reg_set_sz("Software\\PixWit\\Capabilities", Some("ApplicationDescription"), "PixWit 超高速图片查看器与截图工具"))
+                .and_then(|_| reg_set_sz("Software\\PixWit\\Capabilities", Some("ApplicationDescription"), "PixWit 超高速图片/视频查看器与截图工具"))
                 .and_then(|_| reg_set_sz("Software\\RegisteredApplications", Some("PixWit"), "Software\\PixWit\\Capabilities"))
-            {
+                .err();
+            if reg_error.is_none() {
+                for app_name in &app_names {
+                    if let Err(e) = register_application_entry(app_name, "PixWit", &default_icon, &open_cmd) {
+                        reg_error = Some(e);
+                        break;
+                    }
+                }
+            }
+            if let Some(e) = reg_error {
                 return FileAssocStatus {
                     ok: false,
                     exe_path,
@@ -291,21 +463,31 @@ mod win_reg {
             }
         }
 
-        for &ext in SUPPORTED_IMAGE_EXTS {
+        for &ext in SUPPORTED_MEDIA_EXTS {
             let is_selected = selected.iter().any(|s| s == ext);
             let ext_key = format!("Software\\Classes\\{ext}");
             let owp_key = format!("Software\\Classes\\{ext}\\OpenWithProgids");
-            let sup_key = "Software\\Classes\\Applications\\PixWit.exe\\SupportedTypes";
 
             if is_selected {
                 let _ = reg_set_sz("Software\\PixWit\\Capabilities\\FileAssociations", Some(ext), PROG_ID);
                 let _ = reg_set_sz(&owp_key, Some(PROG_ID), "");
-                let _ = reg_set_sz(sup_key, Some(ext), "");
+                for app_name in &app_names {
+                    let _ = reg_set_sz(
+                        &format!("Software\\Classes\\Applications\\{app_name}\\SupportedTypes"),
+                        Some(ext),
+                        "",
+                    );
+                }
                 let _ = reg_set_sz(&ext_key, None, PROG_ID);
             } else {
                 reg_delete_value("Software\\PixWit\\Capabilities\\FileAssociations", Some(ext));
                 reg_delete_value(&owp_key, Some(PROG_ID));
-                reg_delete_value(sup_key, Some(ext));
+                for app_name in &app_names {
+                    reg_delete_value(
+                        &format!("Software\\Classes\\Applications\\{app_name}\\SupportedTypes"),
+                        Some(ext),
+                    );
+                }
                 if reg_get_sz(&ext_key, None).as_deref() == Some(PROG_ID) {
                     reg_delete_value(&ext_key, None);
                 }
@@ -324,12 +506,12 @@ mod win_reg {
             .map(|e| e.ext.clone())
             .collect();
         updated.message = if selected.is_empty() {
-            "已取消 PixWit 的图片后缀关联".to_owned()
+            "已取消 PixWit 的图片/视频后缀关联".to_owned()
         } else if locked.is_empty() {
-            format!("已应用 {} 项图片格式关联并生效", selected.len())
+            format!("已应用 {} 项图片/视频格式关联并生效", selected.len())
         } else {
             format!(
-                "已注册 {} 项关联；其中 {} 仍被系统 UserChoice 锁定，请点「系统默认应用...」或右键图片「打开方式→始终」确认",
+                "已注册 {} 项「打开方式」；{} 项尚未设为系统默认（Windows UserChoice 锁定），请在系统默认应用中确认",
                 selected.len(),
                 locked.join("/")
             )
@@ -384,13 +566,13 @@ mod win_reg {
 
 #[cfg(not(windows))]
 mod win_reg {
-    use super::{ExtAssocEntry, FileAssocStatus, SUPPORTED_IMAGE_EXTS};
+    use super::{ExtAssocEntry, FileAssocStatus, SUPPORTED_MEDIA_EXTS};
 
     pub fn get_file_associations() -> FileAssocStatus {
         FileAssocStatus {
             ok: false,
             exe_path: String::new(),
-            entries: SUPPORTED_IMAGE_EXTS
+            entries: SUPPORTED_MEDIA_EXTS
                 .iter()
                 .map(|&ext| ExtAssocEntry {
                     ext: ext.to_owned(),
@@ -437,9 +619,7 @@ pub fn extract_image_arg_from_list(args: &[String], cwd: Option<&Path>) -> Optio
             }
             continue;
         }
-        let lower = candidate.to_ascii_lowercase();
-        let is_supported = SUPPORTED_IMAGE_EXTS.iter().any(|ext| lower.ends_with(ext));
-        if !is_supported {
+        if !crate::media_kinds::is_supported_media_name(candidate) {
             continue;
         }
         let p = Path::new(candidate);
@@ -503,7 +683,9 @@ pub fn take_pending_open_file() -> String {
             .and_then(|mt| now.duration_since(mt).ok())
             .map(|age| age.as_secs() > 15)
             .unwrap_or(false);
-        let content = fs::read_to_string(&path).ok();
+        let content = fs::read(&path)
+            .ok()
+            .map(|bytes| decode_pending_open_text(&bytes));
         let _ = fs::remove_file(&path);
         if is_stale {
             continue;
@@ -546,13 +728,27 @@ mod tests {
             "  jpg ".to_owned(),
             ".WebP".to_owned(),
             "ico".to_owned(),
+            "MP4".to_owned(),
+            ".mkv".to_owned(),
+            "  .WebM ".to_owned(),
+            ".mov".to_owned(),
             ".exe".to_owned(),
             "".to_owned(),
         ];
         assert_eq!(
             normalize_extensions(&input),
-            vec![".png", ".jpg", ".webp", ".ico"]
+            vec![".png", ".jpg", ".webp", ".ico", ".mp4", ".mkv", ".webm", ".mov"]
         );
+    }
+
+    #[test]
+    fn test_get_file_associations_lists_images_and_videos() {
+        let status = get_file_associations();
+        let exts: Vec<&str> = status.entries.iter().map(|e| e.ext.as_str()).collect();
+        for expected in [".png", ".jpg", ".webp", ".ico", ".mp4", ".mkv", ".mov", ".avi", ".webm"] {
+            assert!(exts.contains(&expected), "missing association entry {expected}");
+        }
+        assert_eq!(exts.len(), crate::media_kinds::MEDIA_EXTENSIONS.len());
     }
 
     #[test]
@@ -573,6 +769,43 @@ mod tests {
             extract_image_arg_from_list(&["shot.JPG".to_owned()], Some(cwd)),
             Some("C:\\Users\\test\\Desktop\\shot.JPG".to_owned())
         );
+        assert_eq!(
+            extract_image_arg_from_list(
+                &["C:\\Videos\\录制 片段.MP4".to_owned()],
+                Some(cwd)
+            ),
+            Some("C:\\Videos\\录制 片段.MP4".to_owned())
+        );
+        assert_eq!(
+            extract_image_arg_from_list(&["clip.webm".to_owned()], Some(cwd)),
+            Some("C:\\Users\\test\\Desktop\\clip.webm".to_owned())
+        );
+    }
+
+    #[test]
+    fn test_command_invokes_dev_bridge_matches_generated_script_only() {
+        let script = Path::new("C:\\Users\\wty80\\AppData\\Local\\PixWit\\dev-open-bridge.vbs");
+        let cmd = "\"C:\\Windows\\System32\\wscript.exe\" //nologo \"C:\\Users\\wty80\\AppData\\Local\\PixWit\\dev-open-bridge.vbs\" \"%1\"";
+        assert!(command_invokes_dev_bridge(cmd, script));
+        assert!(!command_invokes_dev_bridge(
+            "\"C:\\Windows\\System32\\wscript.exe\" //nologo \"C:\\Other\\dev-open-bridge.vbs\" \"%1\"",
+            script
+        ));
+        assert!(!command_invokes_dev_bridge(
+            "\"D:\\PixWit\\PixWit.exe\" \"%1\"",
+            script
+        ));
+    }
+
+    #[test]
+    fn test_decode_pending_open_text_supports_utf8_and_utf16le() {
+        let path = "C:\\Videos\\演示-测试视频.mp4";
+        assert_eq!(decode_pending_open_text(path.as_bytes()), path);
+        let mut utf16 = vec![0xFF, 0xFE];
+        for unit in path.encode_utf16() {
+            utf16.extend_from_slice(&unit.to_le_bytes());
+        }
+        assert_eq!(decode_pending_open_text(&utf16), path);
     }
 
     #[test]

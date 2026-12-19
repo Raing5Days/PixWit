@@ -1,21 +1,42 @@
 # PixWit Fork 研发看板（待办与功能对齐）
 
-> Fork：`Raing5Days/PixWit`（分支：`perf/optimization`，最新发布：`v2.1.6-nsh.1`）｜对标闭源 Target：`C:\Users\wty80\AppData\Local\PixWit\PixWit.exe`（保留不删；不含扫码能力）
+> Fork：`Raing5Days/PixWit`（分支：`perf/optimization`，最新发布：`v2.1.7-nsh.1`）｜对标闭源 Target：`C:\Users\wty80\AppData\Local\PixWit\PixWit.exe`（保留不删；不含扫码能力）
 > 已解决的问题与技术避坑已沉淀至知识库：[NSH_KNOWLEDGE_BASE.md](file:///D:/Proj/PixWit_2开/docs/NSH_KNOWLEDGE_BASE.md)
 
 ---
 
 ## P0 — 当前阻塞项
 
-> 暂无（前期全部 P0 与 `v2.1.6-nsh.1` 核心修复已实机验收并归档至 Done）。
+> 暂无（P0 已清零；`v2.1.7-nsh.1` 已实机验收并归档至 Done）。
 
 ---
 
 ## P1 — 下一阶段功能对齐（对标闭源 PixWit，不含扫码）
 
-- [ ] **MSAA / UIA 控件级选区探测**：在现有 DWM 顶层窗口吸附基础上，补齐窗口内子控件边界探测（输入框、按钮、侧栏、标签页等精细吸附）。
-- [ ] **贴图增强（局部裁剪 & 快捷键）**：在已完成的「剪贴板图文直贴」与「去底透明」基础上，补齐贴图二次局部裁剪；评估是否开放剪贴板直贴快捷键（需先核准热键规则）。
-- [ ] **WGC 硬件帧捕获 & WASAPI 双轨混音录屏**：升级 GDI 抓帧为 Windows Graphics Capture + 硬件编码、支持系统声/麦克风混音、录制红框闪烁、鼠标点击/按键高亮特效与录制实时标注。
+- [x] **MSAA / UIA 控件级选区探测**：在现有 DWM 顶层窗口吸附基础上，补齐窗口内子控件边界探测（输入框、按钮、侧栏、标签页等精细吸附）。
+  - 已实现（已实机验收）：新增 [ui_probe.rs](file:///D:/Proj/PixWit_2开/app/ext/pixwit-native/src/ui_probe.rs)（UIA → MSAA `accHitTest` → HWND 回退）与 `requestUiProbe`/`pollUiProbe` 异步 FFI（同步 `probeUiControls` 导出已移除）；悬停顶层窗口时按 80ms/6px 节流探测，在窗口紫框内叠加主题色子控件高亮与类型/名称标签，点击优先吸附到最深子控件；子控件框内复用上次命中跳过重复 UIA/MSAA 探测，空结果退避至 160ms/12px，Rust 侧缓存线程内 `IUIAutomation`/cache request 并以线程内懒加载控件树缓存复用已发现的 rect 与子节点，降低悬停响应延迟；单测覆盖控件拾取/去重/格式化/复用节流与缓存 TTL 策略。
+  - 性能修复（已实机复测）：控件探测改由 Rust 后台工作线程执行（`requestUiProbe`/`pollUiProbe`，latest-wins 合并请求 + 结果缓存），overlay 的 `onMouseMove` 只发请求并用 16ms 定时器异步取结果，不再在 UI 线程同步阻塞 UIA/MSAA 跨进程 COM 调用；移出窗口/开始拖拽/关闭 overlay 即取消等待，忽略过期结果。实机确认异步化后截图悬停不再卡顿；同步 `probeUiControls` FFI 导出已移除，`nsh check` 可拦截旧同步调用，经验已沉淀至知识库。
+  - 性能优化（已实现，已实机验收）：定位 UIA 热路径瓶颈为 provider `FindAllBuildCache`（Chromium/OpenBitFun 每子项约 0.5–1 ms：n=21 约 11–16 ms、n=55 约 16–18 ms、n=35 约 25–28 ms）及逐节点元数据查询；改为 `rect_req` 只缓存 `BoundingRectangle` 做遍历、命中链按需 `BuildUpdatedCache(meta_req)` 取类型/名称/标签/HWND，并新增线程内 `tree_cache`（懒加载子节点列表、沿光标最小包含矩形下钻、最多 4 个窗口、空闲 TTL 600 ms 滑动续期 + 1.8 s 硬上限以限制陈旧布局）。临时桌面基准：同窗口后续探测 OpenBitFun 0.5–1.9 ms（此前单次 44.8–118.3 ms）、Windows 输入体验 1.2–1.6 ms（此前 9.1–34.2 ms）、Program Manager 约 0–0.1 ms（此前 59.3–63.4 ms）；以 100 ms 间隔连续扫描已缓存窗口 0–2.2 ms，无 600 ms 到期重建尖峰；首次冷探测仍约 25–67 ms（provider 首次建树，已由异步线程隔离）。本次验证：`nsh check` 通过；`nsh test` 75/75 通过（含新增缓存 TTL 策略单测）；用户实机确认控件吸附与悬停高亮已非常快、优化方向正确，条目收口为 `[x]`，后续若发现特定应用/控件特例再续开。
+- [x] **贴图增强（局部裁剪 & 快捷键）**：在已完成的「剪贴板图文直贴」与「去底透明」基础上，补齐贴图二次局部裁剪；评估是否开放剪贴板直贴快捷键（需先核准热键规则）。
+  - 已实现（已实机验收）：新增 `cropCurrentPin` FFI（裁剪结果入撤销栈并返回预览），贴图悬浮栏新增「裁剪」按钮，贴图内 `Ctrl+X` 进入/取消框选裁剪（`Esc` 取消），拖拽出矩形后按原始像素裁剪、同步窗口比例与尺寸并显示像素尺寸浮标。
+  - 修复（已实机复测通过）：裁剪覆盖层补 `pointerEvents: "box-only"` 避免子遮罩拦截指针事件，释放时按起点与释放坐标重算选区，裁剪期间隐藏悬浮工具栏并聚焦贴图根节点；失败信息写入 `viewer_launch.log` 便于续查。用户已实机验证裁剪成功，条目收口为 `[x]`。
+  - 热键评估结论：不开放新的全局剪贴板直贴快捷键，保持 `CAPTURE_SHORTCUTS = ["alt+w"]` 为唯一全局捕获热键；贴图内二次裁剪使用窗口本地 `Ctrl+X`。
+- [x] **WGC 硬件帧捕获 & WASAPI 双轨混音录屏**：升级 GDI 抓帧为 Windows Graphics Capture + 硬件编码、支持系统声/麦克风混音、录制红框闪烁、鼠标点击/按键高亮特效与录制实时标注。
+  - 已实现（已实机验收）：新增 [wgc_capture.rs](file:///D:/Proj/PixWit_2开/app/ext/pixwit-native/src/wgc_capture.rs)（D3D11 帧池 + staging 裁剪，失败自动回退 GDI）与 [wasapi_audio.rs](file:///D:/Proj/PixWit_2开/app/ext/pixwit-native/src/wasapi_audio.rs)（WASAPI PCM16 48k 系统声 loopback + 麦克风混音，暂停补静音，停止后 ffmpeg AAC 封装进 MP4）；`start_recording` 探测 `h264_amf`/`h264_qsv`/`h264_nvenc`/`libx264` 并按可用硬件编码；录制区外侧 5px 新增闪烁红框（暂停转琥珀色）与指针穿透实时标注层；标注激活期间临时注册全局 `Esc`（仅标注模式生效，退出/停止即注销，不作为采集热键；被占用时回退标注层焦点）以支持 `Esc` 或右键退出，状态条标记与贴图裁剪/子控件高亮均跟随当前主题色；状态条显示 `采集 · 编码 · 音频` 元数据并提供标注/撤销/清空/暂停/停止，轮询状态/元数据更新去重；画面内叠加左/中/右键点击波纹与按键组合徽标；偏好设置新增「录制系统声 / 录制麦克风」开关。
+  - 音画同步与性能改造（已实现，已实机复测通过）：新增 [recording_clock.rs](file:///D:/Proj/PixWit_2开/app/ext/pixwit-native/src/recording_clock.rs) 作为音视频共享 QPC 活动时钟，`StartGate` 让 WASAPI 采集线程与视频 worker 就绪后同一起点开闸；WASAPI 数据包与视频帧统一映射到活动时间线（暂停区间不计时，恢复分段衔接，起点前/暂停中旧包裁掉），视频按 `floor(active*fps)+1` 网格补齐，停止时先冻结同一时间戳再 flush 音频尾部与视频尾帧，随后仍以 `-c:v copy -c:a aac` 封装；`wasapi_audio.rs` 150ms 预缓冲、按 QPC 对齐/补静音/裁重叠、暂停/恢复分段与最终 flush 保留。
+  - 响应速度改造（已实现，已实机复测通过）：`wgc_capture.rs` 移除每帧整帧 `fill(0)` 清零（保留上一帧缓冲，抓帧失败不再输出黑帧），帧等待 120ms→30ms、帧池轮询 4ms→2ms；按键特效采样线程轮询 4ms→8ms；前端拆分 `recElapsedSec` 与 `recState`，状态条计时每秒刷新不再触发全区域录制红框重绘，去掉红框透明层的 `boxShadow` 模糊层；录制实时标注的透明 Canvas 窗口改为首次点击「标注」时才懒创建（关闭录制仍清理）。
+  - 停止流程改造（已实现，已实机复测通过）：`stop_recording` 改为非阻塞，先冻结共享时钟并置停止标志后立即返回「正在保存录屏…」，后台线程 `pixwit-record-finalize` 完成视频 worker join、WASAPI flush、WAV 与 MP4 封装；新增 `pollRecordingFinalize` FFI（前端 100ms 轮询）完成后才 reveal 文件并更新状态；新增 `stopRecordingBlocking` FFI 供应用退出时同步等待保存完成。
+  - 实机反馈（已修并实机验收通过）：
+    - **音视频不同步**：改用共享活动时钟统一音视频起止与暂停边界（原 WAV 独立时间线与视频帧率近似定时存在漂移/起止错位）；实机复测已正常。
+    - **录制界面响应速度过慢**：WGC 抓帧热路径降开销、红框 overlay 去整区重绘/阴影、标注层懒加载；实机复测录制流畅性与交互响应正常。
+    - **结束录制响应过慢**：停止按钮立即关闭录屏窗口并恢复胶囊，保存与封装转后台异步、轮询完成后提示与 reveal；实机复测停止响应与文件保存正常。
+  - 录屏验收时验证：`nsh check` 通过；`nsh test` 74/74 通过（含新增 `recording_clock` 4 项共享时钟/开闸/帧音时长对齐单测与既有 Rust 探测/异步探测/音频/编码特效/时间线混音单测及前端控件吸附、贴图裁剪、录屏元数据/DPI 测试）；录屏三项已经用户实机验收通过（含流畅性），条目收口为 `[x]`，后续若发现问题再续开；截图悬停异步化已实机确认不卡顿，UIA 控件探测自身性能优化已在上一 P1 条目实机确认（当前全量基线 `nsh test` 75/75）。
+- [x] **高性能查看器补齐 MP4 及常见基础视频格式（统一内置图片/视频编辑器）**：当前高性能查看器仅覆盖部分图片格式，需将 MP4 及常见基础视频格式纳入同一打开/查看链路；视频格式暂未覆盖的根因是内置视频编辑器尚未完善，目标是把视频编辑能力作为内置查看器的一部分，而非独立入口。
+  - 交互形态：打开图片或视频时默认以展示/播放为主，仅当用户主动点击编辑选项后才进入编辑模式；保持查看/播放主链路的高性能，编辑界面不默认挤占大部分空间（多数场景无需编辑）。
+  - 进展（已实现并实机验收）：查看器扩展 MP4/M4V/MKV/MOV/AVI/WebM 的目录合并、网格标识与本机原生 `<Video>` 播放（Space/←→/进度条拖动/倍速/静音/全屏/切项）；视频默认直接进入查看模式且不触发 ffprobe/抽帧/缩略图请求，打开失败提供重试、系统播放器与编辑回退。编辑器改为查看器内嵌 `MediaEditorPanel`（`MediaEditor.tsx`），保留异步 probe、原生播放、区间剪辑与后台导出，仅在点击「编辑」/`E` 后进入；已移除独立 `MediaStudioWindow` 窗口与托盘旧入口，退出/关闭统一清理会话；`nsh.json` 授予本地读取能力。最终无头验证：`nsh check` 通过；`nsh test` 84/84 通过（含媒体分类/参数提取/视频播放纯函数/目录合并、关联桥接与 Rust 单测）。
+  - 实机问题修复（已实机确认）：修复视频预览一直停在「正在加载视频...」：根因是 `<Video>` 的 `onLoad` 已成功拿到 8s/640×360 后，加载回调里更新 `galleryItems` 与 `currentIsVideo()` 分支/`src` 依赖触发 `<Video>` 重新加载，随即 `onLoadStart` 将 `viewerVideoLoaded` 重置为 false，形成约 150ms 一次的重载死循环。现改为独立稳定信号 `viewerVideoSrc`/`viewerShowsVideo` 驱动 `<Video>`（不随画廊元数据更新重算），加载成功仅在宽高/时长确有变化时回写画廊、且不再无条件 `seek(0)`；实测测试视频 `onLoadStart → onLoad` 仅一次（打开到就绪约 0.6s），可直接显示首帧并播放（进度 00:06/00:08）。
+  - 文件关联补齐（已实机验证）：Rust 新增统一 `MEDIA_EXTENSIONS`（图片 7 + 视频 MP4/M4V/MKV/MOV/AVI/WebM）替换原仅图片后缀表，`get/setFileAssociations` 的注册/取消/检测与 HKCU 操作覆盖全部 13 项；ProgID 显示名与描述更新为「PixWit 媒体查看器」；设置页改为「图片 / 视频查看器与默认文件关联」，按「图片」「视频」分组展示可勾选后缀并更新提示文案；单测新增媒体后缀表完整性与视频后缀归一化/关联条目断言。
+  - 开发宿主直开终端警告修复（已实机验证）：根因是开发宿主 `nsh-app-pixwit-native-windows-host.exe` 为控制台子系统且不读取 `singleInstance`/`fileTypes`，右键「打开方式 → PixWit」把 `%1` 直接传给它会弹出终端并打印 `WARN nsh_windows_host unknown argument <path>`，同时另起第二个开发实例。现 `assoc.rs` 在开发模式下生成 `%LOCALAPPDATA%/PixWit/dev-open-bridge.vbs` 并通过 `wscript.exe //nologo` 静默写入 `open_queue`（UTF-16LE，Rust 端兼容 UTF-8/UTF-16LE 读取），由当前 `nsh run` 实例在 180ms 轮询内打开查看器；若开发实例未运行则提示先 `nsh run`；正式 `PixWit.exe` 仍直接注册自身路径。已同步当前 HKCU 关联命令并用测试视频实测：命令由 `wscript` 静默执行，`ipcPendingOpen`/`openImageFileInViewer` 生效且弹出视频查看器，进程仍只有原宿主 PID 26576，无新增宿主/终端窗口；条目收口为 `[x]`。
 
 ---
 
@@ -29,13 +50,18 @@
 
 ## Done（已收口里程碑）
 
+- [x] **v2.1.7-nsh.1 — 高性能视频查看器、WGC/WASAPI 异步录屏、贴图裁剪与媒体文件关联**
+  - 统一高性能查看器纳入 MP4/M4V/MKV/MOV/AVI/WebM 原生播放与按需内嵌 `MediaEditorPanel` 编辑，移除独立 MediaStudio 窗口，修复 `<Video>` 重载死循环；
+  - 录屏升级 WGC 硬件帧捕获 + WASAPI 系统声/麦克风双轨混音 + 硬件编码探测、共享 QPC 音画同步时钟、非阻塞停止与后台封装、实时标注 Esc/右键退出与响应性能优化；
+  - 扩展图片/视频共 13 项文件关联，开发宿主通过 `dev-open-bridge.vbs` 静默转发打开队列，消除控制台警告与双实例；
+  - 完成 UIA/MSAA 子控件级吸附异步化与缓存性能优化、贴图局部裁剪与本地 `Ctrl+X`；`nsh check` 通过，`nsh test` 84/84 通过，均已经实机验收。
 - [x] **v2.1.6-nsh.1 — 1:1 极速 `Alt+W`、滚动长截图重做与全窗口即时主题 (`bdaf8ea`)**
   - 新增 [gdiplus_jpeg.rs](file:///D:/Proj/PixWit_2开/app/ext/pixwit-native/src/gdiplus_jpeg.rs) 原生 `gdiplus.dll` SIMD Q90 JPEG 编码，严格保留 1:1 清晰度；`2560×1600` 实测编码 `1,052.7ms → 36.8–44.2ms`，`Alt+W` 端到端 `1,143ms → 137–150ms`（提速 ~8.3×），并修复 `--icon` 启动参数误弹看图器；
   - 彻底重做 [scroll_capture.rs](file:///D:/Proj/PixWit_2开/app/ext/pixwit-native/src/scroll_capture.rs)（纵/横）：独立 Rust 后台线程自动监听手动滚轮并两阶段拼接（纹素加权 + 2D 像素对齐），自动滚配备 `ESC`/点击/移出选区/连续 2 帧无进展三重安全停机，搭配四角穿透范围框与非阻塞控制条；
   - 修复全应用 6 个窗口主题切换即时刷新、贴图拖动全局坐标零抖动、录屏与剪辑解耦及后台异步抽帧/胶片队列；
   - 补齐折线标注、谐波智能涂抹、自定义平铺水印与看图器单页 PDF 导出/比例压缩/快速裁剪；补齐 `PerMonitorV2` + `longPathAware` 清单、渐进式披露 `AGENTS.md` 与安全 Hook 护栏（53/53 无头测试通过）。
 - [x] **v2.1.5-nsh.1 — MediaStudio 可视化重构、跨屏录屏与屏幕拾色器 (`2b6df41`)**
-  - 完成 [MediaStudioWindow.tsx](file:///D:/Proj/PixWit_2开/app/MediaStudioWindow.tsx) 影院预览区、8 帧缩略图胶片双滑块时间轴、MP4/GIF 剪辑语义统一、异步 `-progress` 导出与取消、导出估算与快捷键；
+  - 完成 [MediaEditor.tsx](file:///D:/Proj/PixWit_2开/app/MediaEditor.tsx) 影院预览区、8 帧缩略图胶片双滑块时间轴、MP4/GIF 剪辑语义统一、异步 `-progress` 导出与取消、导出估算与快捷键；
   - 完成全屏跨屏/副屏录屏、自研暗色 [VideoPickerWindow.tsx](file:///D:/Proj/PixWit_2开/app/VideoPickerWindow.tsx)、便携依赖诊断与 `finalize-release.ps1`；
   - 完成选区 8× 像素放大镜拾色器（`C` 复制 `#HEX` / `Shift+C` 复制 `RGB`）、自由画笔/序号步标/局部模糊、剪贴板图文直贴与贴图去底、看图收藏与多格式导出及 [BENCHMARK_V2.md](file:///D:/Proj/PixWit_2开/docs/BENCHMARK_V2.md)（空载内存 `~10.1 MB` vs 闭源 `~141.4 MB`，降低 ~93%）。
 - [x] **v2.1.4-nsh.1 — 6 套颜色主题预设与 4 层动态图标切换 (`1392ede`, `40ef9c2`)**

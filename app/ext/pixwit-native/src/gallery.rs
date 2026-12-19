@@ -166,13 +166,7 @@ pub fn default_thumb_cache_dir() -> PathBuf {
 }
 
 fn is_supported_image(path: &Path) -> bool {
-    let Some(ext) = path.extension().and_then(|s| s.to_str()) else {
-        return false;
-    };
-    matches!(
-        ext.to_ascii_lowercase().as_str(),
-        "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif" | "ico"
-    )
+    crate::media_kinds::is_image_path(path)
 }
 
 fn mime_for_path(path: &Path) -> &'static str {

@@ -1,7 +1,7 @@
 {
   "name": "PixWit",
   "id": "io.github.raing5days.pixwit",
-  "version": "2.1.6",
+  "version": "2.1.7",
   "build": 1,
   "singleInstance": true,
   "icon": "assets/icon.png",
@@ -9,6 +9,9 @@
     "application": true,
     "clipboard": true,
     "picker": true,
+    "fs": {
+      "read": ["/"]
+    },
     "notifications": true,
     "windows": {
       "kinds": ["normal", "dialog", "panel", "popup", "overlay"],

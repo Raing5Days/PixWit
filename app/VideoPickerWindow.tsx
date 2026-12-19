@@ -166,7 +166,7 @@ export function VideoPickerWindow() {
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
           <Image src={V.brandIcon} style={{ width: 16, height: 16 }} />
           <Text style={{ color: V.textPrimary, fontSize: 13, fontWeight: "600" }}>选择视频文件</Text>
-          <Text style={{ color: V.textMuted, fontSize: 11 }}>MP4 / MKV / MOV / AVI / WebM</Text>
+          <Text style={{ color: V.textMuted, fontSize: 11 }}>MP4 / M4V / MKV / MOV / AVI / WebM</Text>
         </View>
         <Button
           onPress={closeVideoPicker}

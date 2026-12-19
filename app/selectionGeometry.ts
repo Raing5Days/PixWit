@@ -1,3 +1,5 @@
+import { extractMediaPathFromArgs } from "./mediaKinds";
+
 export interface Rect {
   x: number;
   y: number;
@@ -15,6 +17,26 @@ export interface DetectedWindow {
   y: number;
   width: number;
   height: number;
+  hwnd?: number;
+}
+
+export interface UiControlProbe {
+  hwnd?: number;
+  title?: string;
+  controlType: string;
+  name: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  source?: string;
+}
+
+export interface UiControlHover {
+  rect: Rect;
+  controlType: string;
+  name: string;
+  source: string;
 }
 
 export interface HandlePoint {
@@ -237,6 +259,269 @@ export function findWindowRectAtPoint(
   return null;
 }
 
+export function findDetectedWindowAtPoint(
+  windows: ReadonlyArray<DetectedWindow>,
+  px: number,
+  py: number,
+  frozenOriginX: number,
+  frozenOriginY: number,
+  overlayW: number,
+  overlayH: number,
+  frozenW: number,
+  frozenH: number,
+): DetectedWindow | null {
+  if (overlayW <= 0 || overlayH <= 0) {
+    return null;
+  }
+  const scaleX = frozenW > 0 ? overlayW / frozenW : 1;
+  const scaleY = frozenH > 0 ? overlayH / frozenH : 1;
+  const overlayArea = overlayW * overlayH;
+
+  for (const win of windows) {
+    if (win.title === "PixWit") {
+      continue;
+    }
+    const rawX = (win.x - frozenOriginX) * scaleX;
+    const rawY = (win.y - frozenOriginY) * scaleY;
+    const rawRight = rawX + win.width * scaleX;
+    const rawBottom = rawY + win.height * scaleY;
+
+    const x = clamp(rawX, 0, overlayW);
+    const y = clamp(rawY, 0, overlayH);
+    const right = clamp(rawRight, 0, overlayW);
+    const bottom = clamp(rawBottom, 0, overlayH);
+    const w = right - x;
+    const h = bottom - y;
+
+    if (w < 40 || h < 40) {
+      continue;
+    }
+    if (w * h >= overlayArea * 0.98) {
+      continue;
+    }
+    if (px >= x && px <= right && py >= y && py <= bottom) {
+      return win;
+    }
+  }
+
+  return null;
+}
+
+function isRectInsideRect(inner: Rect, outer: Rect, tolerance: number): boolean {
+  return (
+    inner.x >= outer.x - tolerance &&
+    inner.y >= outer.y - tolerance &&
+    inner.x + inner.w <= outer.x + outer.w + tolerance &&
+    inner.y + inner.h <= outer.y + outer.h + tolerance
+  );
+}
+
+export function pickControlHoverRect(
+  controls: ReadonlyArray<UiControlProbe>,
+  windowRect: Rect | null,
+  frozenOriginX: number,
+  frozenOriginY: number,
+  overlayW: number,
+  overlayH: number,
+  frozenW: number,
+  frozenH: number,
+): UiControlHover | null {
+  if (!windowRect || overlayW <= 0 || overlayH <= 0) {
+    return null;
+  }
+  const scaleX = frozenW > 0 ? overlayW / frozenW : 1;
+  const scaleY = frozenH > 0 ? overlayH / frozenH : 1;
+  const windowArea = windowRect.w * windowRect.h;
+  let best: UiControlHover | null = null;
+  let bestArea = Number.POSITIVE_INFINITY;
+
+  for (const ctrl of controls) {
+    if (!ctrl || ctrl.source === "hwnd") {
+      continue;
+    }
+    if (
+      !Number.isFinite(ctrl.x) ||
+      !Number.isFinite(ctrl.y) ||
+      !Number.isFinite(ctrl.width) ||
+      !Number.isFinite(ctrl.height) ||
+      ctrl.width <= 0 ||
+      ctrl.height <= 0
+    ) {
+      continue;
+    }
+    const rawX = (ctrl.x - frozenOriginX) * scaleX;
+    const rawY = (ctrl.y - frozenOriginY) * scaleY;
+    const x = clamp(rawX, 0, overlayW);
+    const y = clamp(rawY, 0, overlayH);
+    const right = clamp(rawX + ctrl.width * scaleX, 0, overlayW);
+    const bottom = clamp(rawY + ctrl.height * scaleY, 0, overlayH);
+    const w = right - x;
+    const h = bottom - y;
+    if (w < 20 || h < 14) {
+      continue;
+    }
+    const rect: Rect = { x: Math.round(x), y: Math.round(y), w: Math.round(w), h: Math.round(h) };
+    if (rect.w < 20 || rect.h < 14) {
+      continue;
+    }
+    if (!isRectInsideRect(rect, windowRect, 4)) {
+      continue;
+    }
+    const area = rect.w * rect.h;
+    if (area >= windowArea * 0.96) {
+      continue;
+    }
+    if (area >= bestArea) {
+      continue;
+    }
+    bestArea = area;
+    best = {
+      rect,
+      controlType: (ctrl.controlType || "控件").trim() || "控件",
+      name: (ctrl.name || "").trim(),
+      source: (ctrl.source || "uia").trim() || "uia",
+    };
+  }
+  return best;
+}
+
+export function formatControlLabel(controlType: string, name: string, maxChars = 24): string {
+  const kind = controlType.trim() || "控件";
+  const label = name.trim().replace(/\s+/g, " ");
+  if (!label) {
+    return kind.length > maxChars ? `${kind.slice(0, Math.max(1, maxChars - 1))}…` : kind;
+  }
+  const combined = `${kind} · ${label}`;
+  if (combined.length <= maxChars) {
+    return combined;
+  }
+  return `${combined.slice(0, Math.max(1, maxChars - 1))}…`;
+}
+
+export function shouldRefreshControlProbe(
+  prevKey: string,
+  prevX: number,
+  prevY: number,
+  prevTs: number,
+  nextKey: string,
+  nextX: number,
+  nextY: number,
+  now: number,
+  idleCooldown = false,
+): boolean {
+  if (!nextKey) {
+    return false;
+  }
+  if (prevKey !== nextKey) {
+    return true;
+  }
+  const minInterval = idleCooldown ? 160 : 80;
+  const minDistance = idleCooldown ? 12 : 6;
+  return now - prevTs >= minInterval && Math.hypot(nextX - prevX, nextY - prevY) >= minDistance;
+}
+
+/** While the pointer stays inside the already highlighted child control of the
+ * same top-level window, skip re-probing (UIA/MSAA traversal is the hot path). */
+export function shouldSkipControlProbe(
+  prevKey: string,
+  prevHover: UiControlHover | null,
+  nextKey: string,
+  px: number,
+  py: number,
+): boolean {
+  if (!prevHover || !prevKey || prevKey !== nextKey) {
+    return false;
+  }
+  const r = prevHover.rect;
+  return px >= r.x - 2 && px <= r.x + r.w + 2 && py >= r.y - 2 && py <= r.y + r.h + 2;
+}
+
+/** Value equality for hover highlights so identical probe results do not
+ * trigger redundant overlay re-renders. */
+export function sameControlHover(a: UiControlHover | null, b: UiControlHover | null): boolean {
+  if (a === b) {
+    return true;
+  }
+  if (!a || !b) {
+    return false;
+  }
+  return (
+    a.rect.x === b.rect.x &&
+    a.rect.y === b.rect.y &&
+    a.rect.w === b.rect.w &&
+    a.rect.h === b.rect.h &&
+    a.controlType === b.controlType &&
+    a.name === b.name &&
+    a.source === b.source
+  );
+}
+
+export function mapStickyCropToPixels(
+  rect: Rect,
+  layoutW: number,
+  layoutH: number,
+  imgW: number,
+  imgH: number,
+  minLogicalSize = 8,
+): { x: number; y: number; width: number; height: number } | null {
+  if (layoutW <= 4 || layoutH <= 4 || imgW <= 0 || imgH <= 0) {
+    return null;
+  }
+  const x = clamp(rect.x, 0, layoutW);
+  const y = clamp(rect.y, 0, layoutH);
+  const right = clamp(rect.x + rect.w, 0, layoutW);
+  const bottom = clamp(rect.y + rect.h, 0, layoutH);
+  const w = right - x;
+  const h = bottom - y;
+  if (w < minLogicalSize || h < minLogicalSize) {
+    return null;
+  }
+  const sx = imgW / layoutW;
+  const sy = imgH / layoutH;
+  const px = clamp(Math.round(x * sx), 0, imgW - 1);
+  const py = clamp(Math.round(y * sy), 0, imgH - 1);
+  const pw = clamp(Math.round(w * sx), 1, imgW - px);
+  const ph = clamp(Math.round(h * sy), 1, imgH - py);
+  if (pw < 4 || ph < 4) {
+    return null;
+  }
+  return { x: px, y: py, width: pw, height: ph };
+}
+
+export function computeCroppedStickySize(
+  currentW: number,
+  currentH: number,
+  oldImgW: number,
+  oldImgH: number,
+  newImgW: number,
+  newImgH: number,
+): { width: number; height: number } {
+  const safeW = Math.max(80, Math.round(currentW));
+  const safeH = Math.max(60, Math.round(currentH));
+  if (oldImgW <= 0 || oldImgH <= 0 || newImgW <= 0 || newImgH <= 0) {
+    return { width: safeW, height: safeH };
+  }
+  const scale = Math.min(safeW / oldImgW, safeH / oldImgH);
+  const aspect = newImgW / newImgH;
+  let width = Math.round(newImgW * scale);
+  let height = Math.round(newImgH * scale);
+  if (width < 80) {
+    width = 80;
+    height = Math.round(width / aspect);
+  }
+  if (height < 60) {
+    height = 60;
+    width = Math.round(height * aspect);
+  }
+  if (width < 80) {
+    width = 80;
+    height = Math.max(60, Math.round(width / aspect));
+  }
+  width = Math.min(width, 2400);
+  height = Math.min(height, 2000);
+  return { width: Math.max(80, width), height: Math.max(60, height) };
+}
+
 export function computeArrowWings(
   x1: number,
   y1: number,
@@ -261,40 +546,8 @@ export function computeArrowWings(
   };
 }
 
-const SUPPORTED_IMAGE_ARG_RE = /\.(png|jpe?g|webp|bmp|gif|ico)$/i;
-
-const VALUE_TAKING_FLAGS = new Set(["--icon", "--dev-server", "--app-id", "--name", "-i"]);
-
 export function extractImagePathFromArgs(args: ReadonlyArray<string>): string | null {
-  for (let i = 0; i < args.length; i += 1) {
-    const raw = args[i];
-    if (!raw) continue;
-    let candidate = raw.trim().replace(/^["']|["']$/g, "");
-    if (!candidate) continue;
-    if (candidate.startsWith("-")) {
-      if (VALUE_TAKING_FLAGS.has(candidate.toLowerCase())) {
-        i += 1;
-      }
-      continue;
-    }
-    if (/^file:\/\//i.test(candidate)) {
-      try {
-        let stripped = decodeURIComponent(candidate.replace(/^file:\/+/i, ""));
-        if (/^[A-Za-z]:\//.test(stripped)) {
-          stripped = stripped.replace(/\//g, "\\");
-        } else if (!stripped.startsWith("/") && !stripped.startsWith("\\")) {
-          stripped = `\\\\${stripped.replace(/\//g, "\\")}`;
-        }
-        candidate = stripped;
-      } catch {
-        continue;
-      }
-    }
-    if (SUPPORTED_IMAGE_ARG_RE.test(candidate)) {
-      return candidate;
-    }
-  }
-  return null;
+  return extractMediaPathFromArgs(args);
 }
 
 export function computeStickyDragOrigin(

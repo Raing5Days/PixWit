@@ -1,4 +1,4 @@
-import { Image, List, PanResponder, Scroll, signal, Text, View } from "nsh";
+import { Image, List, PanResponder, Scroll, signal, Text, Video, View } from "nsh";
 import { Button, Input } from "nsh/base";
 import { isAvailable, Window } from "nsh/desktop";
 import { PixWitCore } from "pixwit-native";
@@ -7,8 +7,27 @@ import closeIcon from "./assets/icons/close.svg";
 import copyIcon from "./assets/icons/copy.svg";
 import pinIcon from "./assets/icons/pin.svg";
 import { openFolderPicker } from "./FolderPickerWindow";
-import { extractImagePathFromArgs } from "./selectionGeometry";
+import {
+  classifyMediaPath,
+  extractMediaPathFromArgs,
+  fileExtension,
+  isImagePath,
+  type MediaKind,
+} from "./mediaKinds";
+import { cleanupEditorSession, handleEditorKeyDown, MediaEditorPanel, prepareEditorSession } from "./MediaEditor";
 import { getTheme } from "./theme";
+import { openVideoPicker } from "./VideoPickerWindow";
+import {
+  clampPlaybackTime,
+  formatPlaybackTime,
+  isPlaybackAtEnd,
+  nextPlaybackRate,
+  playheadFraction,
+  seekTimeFromRatio,
+  stepPlaybackTime,
+  stepVolume,
+  VIDEO_PLAYBACK_RATES,
+} from "./videoPlayerLogic";
 
 export interface GalleryItem {
   path: string;
@@ -20,6 +39,24 @@ export interface GalleryItem {
   modifiedTs: number;
   ocrText: string;
   favorite?: boolean;
+  mediaKind?: MediaKind;
+  durationSec?: number;
+}
+
+interface VideoListEntry {
+  name?: string;
+  path: string;
+  fileSize?: number;
+  modifiedTs?: number;
+}
+
+interface VideoListResult {
+  ok: boolean;
+  path: string;
+  parent: string;
+  dirs?: unknown[];
+  videos?: VideoListEntry[];
+  error?: string | null;
 }
 
 interface GalleryListResult {
@@ -71,7 +108,7 @@ const favoritesOnly = signal<boolean>(false);
 const galleryItems = signal<GalleryItem[]>([]);
 const galleryTotal = signal<number>(0);
 const galleryStatus = signal<string>("就绪");
-const viewMode = signal<"grid" | "viewer">("grid");
+const viewMode = signal<"grid" | "viewer" | "editor">("grid");
 
 const thumbUrlMap = signal<Record<string, string>>({});
 const gridCols = signal<number>(4);
@@ -87,15 +124,49 @@ const showEditMenu = signal<boolean>(false);
 const isDragOver = signal<boolean>(false);
 const pendingDeletePath = signal<string | null>(null);
 
+const viewerPlaying = signal<boolean>(false);
+const viewerVideoSrc = signal<string>("");
+const viewerShowsVideo = signal<boolean>(false);
+const viewerVideoTime = signal<number>(0);
+const viewerVideoDuration = signal<number>(0);
+const viewerVideoLoaded = signal<boolean>(false);
+const viewerVideoError = signal<string | null>(null);
+const viewerVideoBuffering = signal<boolean>(false);
+const viewerVideoMuted = signal<boolean>(false);
+const viewerVideoVolume = signal<number>(1);
+const viewerVideoRate = signal<number>(1);
+const viewerVideoResumeSec = signal<number>(0);
+const viewerVideoProgressWidth = signal<number>(180);
+
 const panStartOffset = signal<{ x: number; y: number }>({ x: 0, y: 0 });
 const panStartPointer = signal<{ x: number; y: number }>({ x: 0, y: 0 });
 
 let initialized = false;
 let thumbPollTimer: number | undefined;
 let deleteConfirmTimer: number | undefined;
+let viewerVideoSeekTimer: number | undefined;
+let viewerVideoDragging = false;
+let viewerVideoPendingSeek: number | null = null;
+let viewerVideoSeekGuardUntil = 0;
+let viewerVideoRef: { seek(seconds: number): void } | null = null;
+let viewerCloseUnsubscribe: (() => void) | null = null;
+let viewerBoundWindow: object | null = null;
 let lastViewerTapTs = 0;
 let lastViewerTapPos = { x: 0, y: 0 };
 let pinImageHandler: ((path: string) => void) | null = null;
+
+function itemMediaKind(item: GalleryItem | null | undefined): MediaKind {
+  if (!item) return "image";
+  return item.mediaKind ?? classifyMediaPath(item.path) ?? "image";
+}
+
+function formatSizeKb(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "--";
+  if (bytes >= 1024 * 1024) {
+    return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  }
+  return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+}
 
 export function setPinImageHandler(handler: (path: string) => void) {
   pinImageHandler = handler;
@@ -156,7 +227,7 @@ function scheduleThumbPolling() {
 
 function requestThumbnailsAsync(paths: string[]) {
   const map = thumbUrlMap();
-  const missing = paths.filter((p) => p && !map[p]);
+  const missing = paths.filter((p) => p && isImagePath(p) && !map[p]);
   if (missing.length === 0) return;
 
   const res = parseJson<ThumbBatchResult>(PixWitCore.requestThumbnails(JSON.stringify(missing), 260), {
@@ -169,6 +240,84 @@ function requestThumbnailsAsync(paths: string[]) {
   }
   if (res.pending > 0) {
     scheduleThumbPolling();
+  }
+}
+
+function listVideoEntriesForFolder(folder: string): VideoListEntry[] {
+  if (!folder) return [];
+  const res = parseJson<VideoListResult>(PixWitCore.listVideoEntries(folder), {
+    ok: false,
+    path: folder,
+    parent: "",
+    dirs: [],
+    videos: [],
+    error: null,
+  });
+  if (!res.ok || !Array.isArray(res.videos)) return [];
+  return res.videos.filter((v): v is VideoListEntry => Boolean(v && typeof v.path === "string"));
+}
+
+/**
+ * Merges folder images from SQLite with filesystem video entries. Images keep
+ * their SQLite order/OCR query semantics; videos are filtered by filename and
+ * sorted with images by modification time. Video entries never request image
+ * thumbnails.
+ */
+export function mergeFolderMediaItems(
+  imageItems: ReadonlyArray<GalleryItem>,
+  videoEntries: ReadonlyArray<VideoListEntry>,
+  query = "",
+): GalleryItem[] {
+  const q = query.trim().toLowerCase();
+  const seen = new Set<string>();
+  const merged: GalleryItem[] = [];
+
+  for (const item of imageItems) {
+    const key = normalizePathKey(item.path);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    merged.push({
+      ...item,
+      mediaKind: item.mediaKind ?? classifyMediaPath(item.path) ?? "image",
+    });
+  }
+
+  for (const entry of videoEntries) {
+    const rawPath = (entry.path ?? "").trim();
+    if (!rawPath || classifyMediaPath(rawPath) !== "video") continue;
+    const key = normalizePathKey(rawPath);
+    if (seen.has(key)) continue;
+    const sep = Math.max(rawPath.lastIndexOf("\\"), rawPath.lastIndexOf("/"));
+    const filename = (entry.name ?? "").trim() || rawPath.slice(sep + 1);
+    if (q && !filename.toLowerCase().includes(q)) continue;
+    seen.add(key);
+    merged.push({
+      path: rawPath,
+      folder: sep >= 0 ? rawPath.slice(0, sep) : "",
+      filename,
+      width: 0,
+      height: 0,
+      fileSize: entry.fileSize ?? 0,
+      modifiedTs: entry.modifiedTs ?? 0,
+      ocrText: "",
+      mediaKind: "video",
+    });
+  }
+
+  merged.sort((a, b) => (b.modifiedTs ?? 0) - (a.modifiedTs ?? 0));
+  return merged;
+}
+
+function prefetchImageNeighbors(items: ReadonlyArray<GalleryItem>, idx: number, offsets: ReadonlyArray<number>) {
+  const neighbors: string[] = [];
+  for (const offset of offsets) {
+    const ni = idx + offset;
+    if (ni >= 0 && ni < items.length && itemMediaKind(items[ni]) === "image") {
+      neighbors.push(items[ni].path);
+    }
+  }
+  if (neighbors.length > 0) {
+    PixWitCore.prefetchViewerImages(JSON.stringify(neighbors));
   }
 }
 
@@ -192,12 +341,35 @@ export function refreshGallery(
     galleryStatus.set(res.error ?? "读取画廊失败");
     return;
   }
-  galleryItems.set(res.items);
-  galleryTotal.set(res.total);
-  galleryStatus.set(`SQLite 索引耗时 ${res.elapsedMs.toFixed(1)} ms`);
+  const imageItems = res.items.map((it) => ({ ...it, mediaKind: "image" as const }));
+  let items: GalleryItem[] = imageItems;
+  let videoCount = 0;
+  let total = res.total;
 
-  if (res.items.length > 0) {
-    requestThumbnailsAsync(res.items.slice(0, gridCols() * 5).map((i) => i.path));
+  if (folder && !favOnly) {
+    const videos = listVideoEntriesForFolder(folder);
+    items = mergeFolderMediaItems(imageItems, videos, query);
+    videoCount = items.filter((it) => itemMediaKind(it) === "video").length;
+    total = Math.max(res.total + videoCount, items.length);
+  } else {
+    // History mode stays on the indexed SQLite order; annotate kinds only.
+    items = imageItems;
+  }
+
+  galleryItems.set(items);
+  galleryTotal.set(total);
+  galleryStatus.set(
+    videoCount > 0
+      ? `SQLite 索引耗时 ${res.elapsedMs.toFixed(1)} ms · 视频 ${videoCount} 项`
+      : `SQLite 索引耗时 ${res.elapsedMs.toFixed(1)} ms`,
+  );
+
+  const imagePaths = items
+    .filter((it) => itemMediaKind(it) === "image")
+    .slice(0, gridCols() * 5)
+    .map((i) => i.path);
+  if (imagePaths.length > 0) {
+    requestThumbnailsAsync(imagePaths);
   }
 }
 
@@ -205,12 +377,41 @@ function openImageInViewer(idx: number) {
   const items = galleryItems();
   if (idx < 0 || idx >= items.length) return;
   const target = items[idx];
+  const kind = itemMediaKind(target);
   selectedIndex.set(idx);
   viewMode.set("viewer");
+  viewerShowsVideo.set(kind === "video");
   viewerZoom.set(1.0);
   viewerOffset.set({ x: 0, y: 0 });
   viewerRotation.set(0);
   viewerOcrText.set(null);
+  showEditMenu.set(false);
+  pendingDeletePath.set(null);
+  stopViewerVideoPlayback();
+  viewerVideoRef = null;
+  viewerVideoSeekGuardUntil = 0;
+
+  if (kind === "video") {
+    viewerVideoSrc.set(target.path);
+    viewerImage.set(null);
+    viewerVideoLoaded.set(false);
+    viewerVideoError.set(null);
+    viewerVideoBuffering.set(false);
+    viewerVideoDuration.set(target.durationSec ?? 0);
+    viewerVideoTime.set(0);
+    viewerVideoResumeSec.set(0);
+    viewerVideoRate.set(1);
+    galleryStatus.set(`原生视频播放 · ${fileExtension(target.path).toUpperCase()}`);
+    return;
+  }
+
+  viewerVideoSrc.set("");
+  viewerVideoLoaded.set(false);
+  viewerVideoError.set(null);
+  viewerVideoBuffering.set(false);
+  viewerVideoDuration.set(0);
+  viewerVideoTime.set(0);
+  viewerVideoResumeSec.set(0);
 
   const res = parseJson<ViewerLoadResult>(PixWitCore.loadViewerImage(target.path), {
     ok: false,
@@ -225,42 +426,73 @@ function openImageInViewer(idx: number) {
   });
   viewerImage.set(res);
   galleryStatus.set(res.cached ? "内存 LRU 秒开" : `直读耗时 ${res.elapsedMs.toFixed(1)} ms`);
-
-  const neighbors: string[] = [];
-  for (const offset of [1, -1, 2]) {
-    const ni = idx + offset;
-    if (ni >= 0 && ni < items.length) {
-      neighbors.push(items[ni].path);
-    }
-  }
-  if (neighbors.length > 0) {
-    PixWitCore.prefetchViewerImages(JSON.stringify(neighbors));
-  }
+  prefetchImageNeighbors(items, idx, [1, -1, 2]);
 }
 
-export function openDirectImageFile(rawPath: string) {
+export function openDirectMediaFile(rawPath: string, startSec = 0) {
   const filePath = rawPath.trim();
   if (!filePath) return;
+  const kind = classifyMediaPath(filePath);
+  if (!kind) return;
 
+  if (viewMode() === "editor") {
+    cleanupEditorSession(true);
+  }
   initialized = true;
+  stopViewerVideoPlayback();
+  viewerVideoRef = null;
+  viewerVideoPendingSeek = null;
+  viewerVideoSeekGuardUntil = 0;
+
   viewMode.set("viewer");
+  viewerShowsVideo.set(kind === "video");
   viewerZoom.set(1.0);
   viewerOffset.set({ x: 0, y: 0 });
   viewerRotation.set(0);
   viewerOcrText.set(null);
+  showEditMenu.set(false);
+  showInfoHud.set(false);
+  pendingDeletePath.set(null);
 
-  const loaded = parseJson<ViewerLoadResult>(PixWitCore.loadViewerImage(filePath), {
-    ok: false,
-    path: filePath,
-    dataUrl: "",
-    width: 0,
-    height: 0,
-    fileSize: 0,
-    cached: false,
-    elapsedMs: 0,
-    error: "加载失败",
-  });
-  viewerImage.set(loaded);
+  let loadedWidth = 0;
+  let loadedHeight = 0;
+  let loadedSize = 0;
+  if (kind === "video") {
+    viewerVideoSrc.set(filePath);
+    viewerImage.set(null);
+    viewerVideoLoaded.set(false);
+    viewerVideoError.set(null);
+    viewerVideoBuffering.set(false);
+    viewerVideoDuration.set(0);
+    const initial = Number.isFinite(startSec) && startSec > 0 ? startSec : 0;
+    viewerVideoTime.set(initial);
+    viewerVideoResumeSec.set(initial);
+    viewerVideoRate.set(1);
+  } else {
+    viewerVideoSrc.set("");
+    viewerVideoLoaded.set(false);
+    viewerVideoError.set(null);
+    viewerVideoBuffering.set(false);
+    viewerVideoDuration.set(0);
+    viewerVideoTime.set(0);
+    viewerVideoResumeSec.set(0);
+    const loaded = parseJson<ViewerLoadResult>(PixWitCore.loadViewerImage(filePath), {
+      ok: false,
+      path: filePath,
+      dataUrl: "",
+      width: 0,
+      height: 0,
+      fileSize: 0,
+      cached: false,
+      elapsedMs: 0,
+      error: "加载失败",
+    });
+    viewerImage.set(loaded);
+    loadedWidth = loaded.width;
+    loadedHeight = loaded.height;
+    loadedSize = loaded.fileSize;
+    galleryStatus.set(loaded.cached ? "内存 LRU 秒开" : `直读耗时 ${loaded.elapsedMs.toFixed(1)} ms`);
+  }
 
   const sepIdx = Math.max(filePath.lastIndexOf("\\"), filePath.lastIndexOf("/"));
   const fileName = sepIdx >= 0 ? filePath.slice(sepIdx + 1) : filePath;
@@ -271,18 +503,21 @@ export function openDirectImageFile(rawPath: string) {
 
   const folderParts = parentDir.split(/[/\\]/).filter(Boolean);
   currentFolder.set(parentDir);
-  activeFolderLabel.set(folderParts[folderParts.length - 1] ?? (parentDir || "图片"));
-  galleryStatus.set(loaded.cached ? "内存 LRU 秒开" : `直读耗时 ${loaded.elapsedMs.toFixed(1)} ms`);
+  activeFolderLabel.set(folderParts[folderParts.length - 1] ?? (parentDir || (kind === "video" ? "视频" : "图片")));
+  if (kind === "video") {
+    galleryStatus.set(`正在加载视频 · ${fileExtension(filePath).toUpperCase()}`);
+  }
 
   const fallbackItem: GalleryItem = {
     path: filePath,
     folder: parentDir,
     filename: fileName,
-    width: loaded.width,
-    height: loaded.height,
-    fileSize: loaded.fileSize,
+    width: loadedWidth,
+    height: loadedHeight,
+    fileSize: loadedSize,
     modifiedTs: Math.floor(Date.now() / 1000),
     ocrText: "",
+    mediaKind: kind,
   };
   galleryItems.set([fallbackItem]);
   galleryTotal.set(1);
@@ -290,37 +525,214 @@ export function openDirectImageFile(rawPath: string) {
 
   if (!parentDir) return;
   setTimeout(() => {
-    const res = parseJson<GalleryListResult>(PixWitCore.listGalleryImages(parentDir, "", 1000, 0), {
+    const imgRes = parseJson<GalleryListResult>(PixWitCore.listGalleryImages(parentDir, "", 1000, 0), {
       ok: false,
       total: 0,
       folder: parentDir,
       items: [],
       elapsedMs: 0,
     });
-    if (!res.ok || res.items.length === 0) return;
+    const imageItems = imgRes.ok ? imgRes.items : [];
+    const videoEntries = listVideoEntriesForFolder(parentDir);
+    if (imageItems.length === 0 && videoEntries.length === 0) return;
 
     const targetKey = normalizePathKey(filePath);
-    let idx = res.items.findIndex((it) => normalizePathKey(it.path) === targetKey);
-    let items = res.items;
+    const merged = mergeFolderMediaItems(imageItems, videoEntries, "");
+    let idx = merged.findIndex((it) => normalizePathKey(it.path) === targetKey);
+    let items = merged;
     if (idx < 0) {
-      items = [fallbackItem, ...res.items];
+      items = [fallbackItem, ...merged];
       idx = 0;
     }
     galleryItems.set(items);
-    galleryTotal.set(Math.max(res.total, items.length));
+    galleryTotal.set(Math.max(imgRes.total, items.length));
     selectedIndex.set(idx);
-
-    const neighbors: string[] = [];
-    for (const offset of [1, -1, 2]) {
-      const ni = idx + offset;
-      if (ni >= 0 && ni < items.length) {
-        neighbors.push(items[ni].path);
-      }
-    }
-    if (neighbors.length > 0) {
-      PixWitCore.prefetchViewerImages(JSON.stringify(neighbors));
-    }
+    prefetchImageNeighbors(items, idx, [1, -1, 2]);
   }, 0);
+}
+
+export function openDirectImageFile(rawPath: string) {
+  openDirectMediaFile(rawPath, 0);
+}
+
+function clearViewerVideoSeekTimer() {
+  if (viewerVideoSeekTimer !== undefined) {
+    clearTimeout(viewerVideoSeekTimer);
+    viewerVideoSeekTimer = undefined;
+  }
+}
+
+function stopViewerVideoPlayback() {
+  viewerPlaying.set(false);
+  clearViewerVideoSeekTimer();
+  viewerVideoDragging = false;
+  viewerVideoPendingSeek = null;
+}
+
+function viewerSeekTo(nextSec: number, immediate = false) {
+  const dur = viewerVideoDuration();
+  if (dur <= 0) return;
+  const clamped = clampPlaybackTime(nextSec, dur);
+  viewerVideoTime.set(clamped);
+  clearViewerVideoSeekTimer();
+  if (!viewerVideoRef) {
+    viewerVideoResumeSec.set(clamped);
+    return;
+  }
+  if (immediate) {
+    viewerVideoPendingSeek = null;
+    viewerVideoRef.seek(clamped);
+    viewerVideoSeekGuardUntil = Date.now() + 180;
+  } else {
+    viewerVideoPendingSeek = clamped;
+    viewerVideoSeekTimer = setTimeout(() => {
+      viewerVideoSeekTimer = undefined;
+      const pending = viewerVideoPendingSeek;
+      viewerVideoPendingSeek = null;
+      if (pending !== null && viewerVideoRef) {
+        viewerVideoRef.seek(pending);
+        viewerVideoSeekGuardUntil = Date.now() + 180;
+      }
+    }, 55);
+  }
+}
+
+function toggleViewerPlayback() {
+  if (viewerVideoError() || !viewerVideoLoaded()) return;
+  if (viewerPlaying()) {
+    viewerPlaying.set(false);
+    return;
+  }
+  const dur = viewerVideoDuration();
+  if (isPlaybackAtEnd(viewerVideoTime(), dur)) {
+    viewerSeekTo(0, true);
+  }
+  viewerVideoSeekGuardUntil = Date.now() + 60;
+  viewerPlaying.set(true);
+}
+
+function handleViewerVideoLoad(e: { duration: number; size: { width: number; height: number } }) {
+  const dur = Number.isFinite(e.duration) && e.duration > 0 ? e.duration : viewerVideoDuration();
+  if (dur > 0) viewerVideoDuration.set(dur);
+  viewerVideoLoaded.set(true);
+  viewerVideoError.set(null);
+  viewerVideoBuffering.set(false);
+
+  const cur = galleryItems()[selectedIndex()];
+  const w = e.size?.width || cur?.width || 0;
+  const h = e.size?.height || cur?.height || 0;
+  if (
+    cur &&
+    itemMediaKind(cur) === "video" &&
+    (cur.width !== w || cur.height !== h || (dur > 0 && cur.durationSec !== dur))
+  ) {
+    galleryItems.update((list) =>
+      list.map((it) =>
+        it.path === cur.path
+          ? { ...it, width: w, height: h, durationSec: dur > 0 ? dur : it.durationSec }
+          : it,
+      ),
+    );
+  }
+  const resume = viewerVideoResumeSec() > 0.01 ? viewerVideoResumeSec() : viewerVideoTime();
+  viewerVideoResumeSec.set(0);
+  const desired = clampPlaybackTime(resume, dur);
+  viewerVideoTime.set(desired);
+  if (desired > 0.05) {
+    viewerVideoRef?.seek(desired);
+    viewerVideoSeekGuardUntil = Date.now() + 180;
+  }
+  galleryStatus.set("原生视频播放 · Space 播放/暂停 · ←/→ 跳转 1s · E 编辑");
+}
+
+function handleViewerVideoProgress(e: { currentTime: number; duration: number }) {
+  if (viewerVideoDragging) return;
+  const dur = Number.isFinite(e.duration) && e.duration > 0 ? e.duration : viewerVideoDuration();
+  if (dur > 0 && Math.abs(dur - viewerVideoDuration()) > 0.05) {
+    viewerVideoDuration.set(dur);
+  }
+  if (Date.now() < viewerVideoSeekGuardUntil) return;
+  if (viewerVideoPendingSeek !== null) return;
+  const current = clampPlaybackTime(e.currentTime, dur);
+  viewerVideoTime.set(current);
+}
+
+function handleViewerVideoEnd() {
+  viewerPlaying.set(false);
+  const dur = viewerVideoDuration();
+  if (dur > 0) viewerVideoTime.set(dur);
+  galleryStatus.set("播放结束 · Space 从头播放");
+}
+
+function handleViewerVideoError(e: { message: string; code?: string }) {
+  stopViewerVideoPlayback();
+  viewerVideoRef = null;
+  viewerVideoLoaded.set(false);
+  viewerVideoBuffering.set(false);
+  const reason = e.message || e.code || "无法播放该视频";
+  viewerVideoError.set(e.code ? `${e.message || reason}（${e.code}）` : reason);
+  galleryStatus.set(`视频播放失败：${reason}`);
+}
+
+function handleViewerVideoBuffer(e: { isBuffering: boolean }) {
+  viewerVideoBuffering.set(Boolean(e?.isBuffering));
+}
+
+function exitEditorToViewer(path: string, timeSec: number) {
+  const cur = galleryItems()[selectedIndex()] ?? null;
+  if (cur && normalizePathKey(cur.path) === normalizePathKey(path)) {
+    stopViewerVideoPlayback();
+    viewerVideoSrc.set(cur.path);
+    viewerVideoRef = null;
+    viewerVideoError.set(null);
+    viewerVideoBuffering.set(false);
+    viewerVideoLoaded.set(false);
+    const resume = clampPlaybackTime(timeSec, viewerVideoDuration());
+    viewerVideoTime.set(resume);
+    viewerVideoResumeSec.set(resume);
+    viewerVideoSeekGuardUntil = 0;
+    viewMode.set("viewer");
+    viewerShowsVideo.set(true);
+    galleryStatus.set("已返回查看 · Space 播放/暂停 · E 编辑");
+    return;
+  }
+  if (path) {
+    openDirectMediaFile(path, timeSec);
+  } else {
+    viewMode.set("viewer");
+    viewerShowsVideo.set(cur ? itemMediaKind(cur) === "video" : false);
+  }
+}
+
+function handleEnterViewerEditor() {
+  const cur = galleryItems()[selectedIndex()] ?? null;
+  if (!cur || itemMediaKind(cur) !== "video") return;
+  const startTimeSec = viewerVideoTime();
+  stopViewerVideoPlayback();
+  viewerVideoRef = null;
+  prepareEditorSession(cur.path, startTimeSec, exitEditorToViewer);
+  viewMode.set("editor");
+}
+
+function handleLeaveViewerToList() {
+  stopViewerVideoPlayback();
+  viewerVideoRef = null;
+  viewerVideoResumeSec.set(0);
+  viewerVideoSeekGuardUntil = 0;
+  showEditMenu.set(false);
+  showInfoHud.set(false);
+  pendingDeletePath.set(null);
+  if (viewMode() === "editor") {
+    cleanupEditorSession(true);
+  }
+  viewMode.set("grid");
+}
+
+function handleOpenVideoPickerFromViewer() {
+  openVideoPicker({
+    initialPath: currentFolder(),
+    onSelect: (chosen) => openDirectMediaFile(chosen, 0),
+  });
 }
 
 function stepViewerImage(delta: number) {
@@ -332,13 +744,13 @@ function stepViewerImage(delta: number) {
 
 function handlePickFolder() {
   openFolderPicker({
-    title: "选择要浏览的图片文件夹",
+    title: "选择要浏览的媒体文件夹",
     initialPath: currentFolder(),
     onSelect: (chosen) => {
       const parts = chosen.split(/[/\\]/).filter(Boolean);
       currentFolder.set(chosen);
       activeFolderLabel.set(parts[parts.length - 1] ?? chosen);
-      viewMode.set("grid");
+      handleLeaveViewerToList();
       refreshGallery(chosen, searchQuery());
     },
   });
@@ -347,13 +759,13 @@ function handlePickFolder() {
 function handleSwitchToHistory() {
   currentFolder.set("");
   activeFolderLabel.set("截图历史");
-  viewMode.set("grid");
+  handleLeaveViewerToList();
   refreshGallery("", searchQuery());
 }
 
 function handleViewerCopy() {
   const cur = galleryItems()[selectedIndex()];
-  if (!cur) return;
+  if (!cur || itemMediaKind(cur) !== "image") return;
   const res = parseJson<CopyResult>(PixWitCore.copyImageFile(cur.path), {
     ok: false,
     message: "复制失败",
@@ -363,7 +775,7 @@ function handleViewerCopy() {
 
 function handleViewerOcr() {
   const cur = galleryItems()[selectedIndex()];
-  if (!cur) return;
+  if (!cur || itemMediaKind(cur) !== "image") return;
   galleryStatus.set("正在离线识别文字...");
   setTimeout(() => {
     const res = parseJson<{ ok: boolean; text: string; elapsedMs: number; error?: string | null }>(
@@ -393,7 +805,7 @@ function handleViewerReveal() {
 
 function handleToggleFavorite() {
   const cur = galleryItems()[selectedIndex()];
-  if (!cur) return;
+  if (!cur || itemMediaKind(cur) !== "image") return;
   const res = parseJson<{ ok: boolean; favorite: boolean; message: string }>(
     PixWitCore.toggleGalleryFavorite(cur.path),
     { ok: false, favorite: Boolean(cur.favorite), message: "收藏操作失败" },
@@ -413,7 +825,7 @@ function handleToggleFavorite() {
 
 function handleExportFormat(format: "jpg" | "webp" | "ico" | "pdf") {
   const cur = galleryItems()[selectedIndex()];
-  if (!cur) return;
+  if (!cur || itemMediaKind(cur) !== "image") return;
   const res = parseJson<{ ok: boolean; outputPath: string; format: string; fileSize: number; message: string }>(
     PixWitCore.exportImageFormat(cur.path, format),
     { ok: false, outputPath: "", format, fileSize: 0, message: "导出失败" },
@@ -426,7 +838,7 @@ function handleExportFormat(format: "jpg" | "webp" | "ico" | "pdf") {
 
 function handleResizeCompress(maxWidth: number) {
   const cur = galleryItems()[selectedIndex()];
-  if (!cur) return;
+  if (!cur || itemMediaKind(cur) !== "image") return;
   const res = parseJson<{ ok: boolean; message: string }>(
     PixWitCore.resizeAndCompressImage(cur.path, maxWidth, 86),
     { ok: false, message: "压缩调整失败" },
@@ -440,7 +852,7 @@ function handleResizeCompress(maxWidth: number) {
 
 function handleQuickCrop(xPct: number, yPct: number, wPct: number, hPct: number) {
   const cur = galleryItems()[selectedIndex()];
-  if (!cur) return;
+  if (!cur || itemMediaKind(cur) !== "image") return;
   const res = parseJson<{ ok: boolean; message: string }>(
     PixWitCore.cropImageFile(cur.path, xPct, yPct, wPct, hPct),
     { ok: false, message: "裁剪失败" },
@@ -457,6 +869,10 @@ function handleViewerDelete() {
   const idx = selectedIndex();
   const cur = items[idx];
   if (!cur) return;
+  if (itemMediaKind(cur) === "video") {
+    galleryStatus.set("视频文件请在系统文件管理器中删除");
+    return;
+  }
 
   if (pendingDeletePath() !== cur.path) {
     pendingDeletePath.set(cur.path);
@@ -489,7 +905,7 @@ function handleViewerDelete() {
 
 function handleViewerPin() {
   const cur = galleryItems()[selectedIndex()];
-  if (!cur) return;
+  if (!cur || itemMediaKind(cur) !== "image") return;
   if (pinImageHandler) {
     pinImageHandler(cur.path);
     galleryStatus.set("已贴图到桌面");
@@ -506,14 +922,52 @@ function toggleViewerFullscreen() {
   win.setMode(isFs ? "normal" : "fullScreen");
 }
 
-function formatSizeKb(bytes: number): string {
-  if (bytes >= 1024 * 1024) {
-    return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+function bindViewerWindowLifecycle() {
+  if (!isAvailable) return;
+  const win = Window.get("gallery-viewer");
+  if (!win || viewerBoundWindow === win) return;
+  viewerCloseUnsubscribe?.();
+  viewerBoundWindow = win;
+  viewerCloseUnsubscribe = win.on("close", () => {
+    stopViewerVideoPlayback();
+    viewerVideoRef = null;
+    viewerVideoResumeSec.set(0);
+    viewerVideoSeekGuardUntil = 0;
+    if (thumbPollTimer !== undefined) {
+      clearTimeout(thumbPollTimer);
+      thumbPollTimer = undefined;
+    }
+    if (deleteConfirmTimer !== undefined) {
+      clearTimeout(deleteConfirmTimer);
+      deleteConfirmTimer = undefined;
+    }
+    if (viewMode() === "editor") {
+      cleanupEditorSession(true);
+      viewMode.set("grid");
+    }
+  });
+}
+
+function closeViewerWindow() {
+  stopViewerVideoPlayback();
+  viewerVideoRef = null;
+  if (viewMode() === "editor") {
+    cleanupEditorSession(true);
+    viewMode.set("grid");
   }
-  return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  if (thumbPollTimer !== undefined) {
+    clearTimeout(thumbPollTimer);
+    thumbPollTimer = undefined;
+  }
+  if (deleteConfirmTimer !== undefined) {
+    clearTimeout(deleteConfirmTimer);
+    deleteConfirmTimer = undefined;
+  }
+  if (isAvailable) Window.get("gallery-viewer")?.close();
 }
 
 export function ViewerWindow() {
+  bindViewerWindowLifecycle();
   if (!initialized) {
     initialized = true;
     if (isAvailable) {
@@ -552,8 +1006,31 @@ export function ViewerWindow() {
     },
   });
 
+  const videoProgressPan = PanResponder.create({
+    onStartShouldSetPanResponder: () => viewerVideoDuration() > 0 && !viewerVideoError(),
+    onMoveShouldSetPanResponder: () => viewerVideoDuration() > 0 && !viewerVideoError(),
+    onPanResponderGrant: (e) => {
+      viewerVideoDragging = true;
+      const target = seekTimeFromRatio(e.locationX, Math.max(1, viewerVideoProgressWidth()), viewerVideoDuration());
+      viewerSeekTo(target, false);
+    },
+    onPanResponderMove: (e) => {
+      const target = seekTimeFromRatio(e.locationX, Math.max(1, viewerVideoProgressWidth()), viewerVideoDuration());
+      viewerSeekTo(target, false);
+    },
+    onPanResponderRelease: (e) => {
+      const target = seekTimeFromRatio(e.locationX, Math.max(1, viewerVideoProgressWidth()), viewerVideoDuration());
+      viewerVideoDragging = false;
+      viewerSeekTo(target, true);
+    },
+    onPanResponderTerminate: () => {
+      viewerVideoDragging = false;
+    },
+  });
+
   const rows = () => groupItemsIntoRows(galleryItems(), gridCols());
   const currentItem = () => galleryItems()[selectedIndex()] ?? null;
+  const currentIsVideo = () => itemMediaKind(currentItem()) === "video";
 
   return (
     <View style={{ flex: 1 }}>
@@ -566,14 +1043,22 @@ export function ViewerWindow() {
       onFileDragLeave={() => isDragOver.set(false)}
       onFileDrop={(e) => {
         isDragOver.set(false);
-        const dropped = extractImagePathFromArgs(e.uris);
+        const dropped = extractMediaPathFromArgs(e.uris);
         if (dropped) {
-          openDirectImageFile(dropped);
+          openDirectMediaFile(dropped, 0);
         }
       }}
       onKeyDown={(e) => {
         const mod = e.modifiers.control || e.modifiers.platform;
-        if (e.key === "Escape") {
+        const k = e.key;
+        if (viewMode() === "editor") {
+          if (handleEditorKeyDown(e)) return;
+          if (k === "f" || k === "F" || k === "F11") {
+            toggleViewerFullscreen();
+          }
+          return;
+        }
+        if (k === "Escape") {
           if (viewerOcrText() !== null) {
             viewerOcrText.set(null);
           } else if (showEditMenu()) {
@@ -583,14 +1068,48 @@ export function ViewerWindow() {
           } else if (pendingDeletePath()) {
             pendingDeletePath.set(null);
           } else if (viewMode() === "viewer") {
-            viewMode.set("grid");
+            handleLeaveViewerToList();
           } else if (isAvailable) {
-            Window.get("gallery-viewer")?.close();
+            closeViewerWindow();
           }
           return;
         }
         if (viewMode() !== "viewer") return;
-        const k = e.key;
+        const cur = currentItem();
+        if (cur && itemMediaKind(cur) === "video") {
+          if (k === " " || k === "Space") {
+            toggleViewerPlayback();
+          } else if (k === "ArrowLeft") {
+            viewerSeekTo(viewerVideoTime() - 1, true);
+          } else if (k === "ArrowRight") {
+            viewerSeekTo(viewerVideoTime() + 1, true);
+          } else if (k === "PageUp") {
+            stepViewerImage(-1);
+          } else if (k === "PageDown") {
+            stepViewerImage(1);
+          } else if (k === "m" || k === "M") {
+            viewerVideoMuted.set(!viewerVideoMuted());
+            galleryStatus.set(viewerVideoMuted() ? "已静音 (M)" : "已恢复声音 (M)");
+          } else if (k === "[" || k === "]") {
+            const nextVol = stepVolume(viewerVideoVolume(), k === "[" ? -0.1 : 0.1);
+            viewerVideoVolume.set(nextVol);
+            if (nextVol > 0) viewerVideoMuted.set(false);
+            galleryStatus.set(`音量 ${Math.round(nextVol * 100)}%`);
+          } else if (k === "s" || k === "S") {
+            const nextRate = nextPlaybackRate(viewerVideoRate());
+            viewerVideoRate.set(nextRate);
+            galleryStatus.set(`播放倍速 ${nextRate}x`);
+          } else if (k === "e" || k === "E") {
+            handleEnterViewerEditor();
+          } else if (k === "i" || k === "I") {
+            showInfoHud.set(!showInfoHud());
+          } else if (k === "f" || k === "F" || k === "F11") {
+            toggleViewerFullscreen();
+          } else if (k === "Delete") {
+            handleViewerDelete();
+          }
+          return;
+        }
         if (mod && (k === "c" || k === "C")) {
           handleViewerCopy();
         } else if (k === "ArrowLeft" || k === "a" || k === "A") {
@@ -644,9 +1163,11 @@ export function ViewerWindow() {
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
           <Image src={V.brandIcon} style={{ width: 16, height: 16 }} />
           <Text style={{ color: V.textPrimary, fontSize: 12.5, fontWeight: "600" }}>
-            {viewMode() === "viewer" && currentItem()
-              ? `${currentItem()!.filename} · PixWit 看图`
-              : "PixWit · 超高速图片查看器与历史画廊"}
+            {viewMode() === "editor" && currentItem()
+              ? `${currentItem()!.filename} · PixWit 视频编辑`
+              : viewMode() === "viewer" && currentItem()
+                ? `${currentItem()!.filename} · ${currentIsVideo() ? "PixWit 视频播放" : "PixWit 看图"}`
+                : "PixWit · 媒体查看器与历史画廊"}
           </Text>
         </View>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
@@ -669,10 +1190,8 @@ export function ViewerWindow() {
             <Text style={{ color: V.textSecondary, fontSize: 11 }}>□</Text>
           </Button>
           <Button
-            onPress={() => {
-              if (isAvailable) Window.get("gallery-viewer")?.close();
-            }}
-            accessibilityLabel="关闭看图器"
+            onPress={closeViewerWindow}
+            accessibilityLabel="关闭查看器"
             hoverStyle={{ backgroundColor: V.dangerHover }}
             style={{ width: 26, height: 26, borderRadius: 6, alignItems: "center", justifyContent: "center" }}
           >
@@ -681,7 +1200,8 @@ export function ViewerWindow() {
         </View>
       </View>
 
-      {/* 顶部工具栏 */}
+      {/* 顶部工具栏（编辑模式由内嵌编辑器接管） */}
+      {viewMode() !== "editor" ? (
       <View
         style={{
           height: 48,
@@ -738,6 +1258,25 @@ export function ViewerWindow() {
           </Button>
 
           <Button
+            onPress={handleOpenVideoPickerFromViewer}
+            accessibilityLabel="打开视频"
+            hoverStyle={{ backgroundColor: V.ghostHover }}
+            style={{
+              height: 30,
+              paddingLeft: 10,
+              paddingRight: 10,
+              borderRadius: 7,
+              backgroundColor: V.bgCard,
+              borderWidth: 1,
+              borderColor: V.borderHairline,
+              alignItems: "center",
+              justifyContent: "center",
+            }}
+          >
+            <Text style={{ color: V.textPrimary, fontSize: 12 }}>打开视频...</Text>
+          </Button>
+
+          <Button
             onPress={() => {
               const next = !favoritesOnly();
               favoritesOnly.set(next);
@@ -785,7 +1324,7 @@ export function ViewerWindow() {
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
           <Input
             value={searchQuery()}
-            placeholder="搜索文件名 / OCR..."
+            placeholder="搜索图片 / 视频 / OCR..."
             onChange={(e) => {
               searchQuery.set(e.value);
               refreshGallery(currentFolder(), e.value);
@@ -817,7 +1356,7 @@ export function ViewerWindow() {
             }}
           >
             <Text style={{ color: V.violetTint, fontSize: 11, fontVariant: ["tabular-nums"] }}>
-              {`共 ${galleryTotal()} 张`}
+              {`共 ${galleryTotal()} 项`}
             </Text>
           </View>
 
@@ -826,7 +1365,7 @@ export function ViewerWindow() {
               if (viewMode() === "grid" && galleryItems().length > 0) {
                 openImageInViewer(Math.min(selectedIndex(), galleryItems().length - 1));
               } else {
-                viewMode.set("grid");
+                handleLeaveViewerToList();
               }
             }}
             accessibilityLabel="切换查看模式"
@@ -844,13 +1383,14 @@ export function ViewerWindow() {
             }}
           >
             <Text style={{ color: V.textPrimary, fontSize: 12 }}>
-              {viewMode() === "viewer" ? "返回网格" : "大图看图"}
+              {viewMode() === "viewer" ? "返回网格" : "打开查看"}
             </Text>
           </Button>
         </View>
       </View>
+      ) : null}
 
-      {/* 主内容区：虚拟化缩略图网格 或 超高速大图查看器 */}
+      {/* 主内容区：虚拟化缩略图网格 / 内嵌编辑器 / 高速媒体查看器 */}
       {viewMode() === "grid" ? (
         <View
           style={{ flex: 1 }}
@@ -887,12 +1427,12 @@ export function ViewerWindow() {
             empty={
               <View style={{ flex: 1, minHeight: 420, alignItems: "center", justifyContent: "center", gap: 8 }}>
                 <Text style={{ color: V.textPrimary, fontSize: 15, fontWeight: "600" }}>
-                  {searchQuery().trim() ? `未找到匹配「${searchQuery().trim()}」的图片` : "当前目录暂无图片"}
+                  {searchQuery().trim() ? `未找到匹配「${searchQuery().trim()}」的图片或视频` : "当前目录暂无图片或视频"}
                 </Text>
                 <Text style={{ color: V.textSecondary, fontSize: 12 }}>
                   {searchQuery().trim()
                     ? "请尝试更换文件名/OCR 关键词，或清空搜索框"
-                    : "使用 Alt+W 截图后将自动录入 SQLite 索引，或直接拖入图片 / 点击「打开文件夹...」"}
+                    : "使用 Alt+W 截图后将自动录入 SQLite 索引，或直接拖入图片 / 视频 / 文件夹"}
                 </Text>
               </View>
             }
@@ -902,6 +1442,8 @@ export function ViewerWindow() {
                 {() =>
                   rowAccessor().cells.map((cell) => {
                     const thumb = () => thumbUrlMap()[cell.item.path] ?? "";
+                    const kind = itemMediaKind(cell.item);
+                    const extLabel = fileExtension(cell.item.path).toUpperCase() || (kind === "video" ? "VIDEO" : "IMAGE");
                     return (
                       <Button
                         onPress={() => openImageInViewer(cell.index)}
@@ -930,7 +1472,25 @@ export function ViewerWindow() {
                             overflow: "hidden",
                           }}
                         >
-                          {thumb() ? (
+                          {kind === "video" ? (
+                            <View style={{ alignItems: "center", justifyContent: "center", gap: 4 }}>
+                              <View
+                                style={{
+                                  width: 38,
+                                  height: 38,
+                                  borderRadius: 19,
+                                  backgroundColor: "rgba(139, 92, 246, 0.24)",
+                                  borderWidth: 1,
+                                  borderColor: V.borderViolet,
+                                  alignItems: "center",
+                                  justifyContent: "center",
+                                }}
+                              >
+                                <Text style={{ color: V.violetTint, fontSize: 16, marginLeft: 2 }}>▶</Text>
+                              </View>
+                              <Text style={{ color: V.textSecondary, fontSize: 10.5 }}>{`${extLabel} 视频`}</Text>
+                            </View>
+                          ) : thumb() ? (
                             <Image
                               src={thumb()}
                               style={{ width: "100%", height: "100%", objectFit: "contain" }}
@@ -952,7 +1512,9 @@ export function ViewerWindow() {
                             {cell.item.filename}
                           </Text>
                           <Text style={{ color: V.textSecondary, fontSize: 11, fontVariant: ["tabular-nums"] }}>
-                            {`${cell.item.width}×${cell.item.height} · ${formatSizeKb(cell.item.fileSize)}`}
+                            {kind === "video"
+                              ? `${extLabel}${(cell.item.durationSec ?? 0) > 0 ? ` · ${formatPlaybackTime(cell.item.durationSec ?? 0)}` : ""} · ${formatSizeKb(cell.item.fileSize)}`
+                              : `${cell.item.width}×${cell.item.height} · ${formatSizeKb(cell.item.fileSize)}`}
                           </Text>
                         </View>
                       </Button>
@@ -968,8 +1530,149 @@ export function ViewerWindow() {
             )}
           </List>
         </View>
+      ) : viewMode() === "editor" ? (
+        <MediaEditorPanel />
       ) : (
         <View style={{ flex: 1, backgroundColor: "#0B0A12", overflow: "hidden" }}>
+          {viewerShowsVideo() ? (
+            <View
+              style={{
+                flex: 1,
+                alignItems: "center",
+                justifyContent: "center",
+                position: "relative",
+                backgroundColor: "#000000",
+              }}
+            >
+              {viewerVideoError() ? (
+                <View style={{ width: 420, maxWidth: "88%", alignItems: "center", gap: 10, padding: 18 }}>
+                  <Text style={{ color: "#FDA4AF", fontSize: 15, fontWeight: "600" }}>视频播放失败</Text>
+                  <Text style={{ color: V.textSecondary, fontSize: 12, textAlign: "center" }}>
+                    {viewerVideoError()}
+                  </Text>
+                  <Text style={{ color: V.textMuted, fontSize: 11, textAlign: "center" }}>
+                    该格式可能需要系统解码器；可尝试用系统播放器打开，或进入内置编辑器用 FFmpeg 异步解析与导出。
+                  </Text>
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: 8, marginTop: 4 }}>
+                    <Button
+                      onPress={() => {
+                        const resume = viewerVideoTime();
+                        viewerVideoRef = null;
+                        viewerVideoError.set(null);
+                        viewerVideoLoaded.set(false);
+                        viewerVideoBuffering.set(false);
+                        viewerVideoResumeSec.set(resume);
+                        viewerVideoSeekGuardUntil = 0;
+                      }}
+                      hoverStyle={{ backgroundColor: V.ghostHover }}
+                      style={{
+                        height: 32,
+                        paddingLeft: 12,
+                        paddingRight: 12,
+                        borderRadius: 7,
+                        backgroundColor: V.bgCard,
+                        borderWidth: 1,
+                        borderColor: V.borderHairline,
+                        justifyContent: "center",
+                      }}
+                    >
+                      <Text style={{ color: V.textPrimary, fontSize: 12 }}>重试</Text>
+                    </Button>
+                    <Button
+                      onPress={() => {
+                        const cur = currentItem();
+                        if (cur) PixWitCore.openFileInOs(cur.path);
+                      }}
+                      hoverStyle={{ backgroundColor: V.ghostHover }}
+                      style={{
+                        height: 32,
+                        paddingLeft: 12,
+                        paddingRight: 12,
+                        borderRadius: 7,
+                        backgroundColor: V.bgCard,
+                        borderWidth: 1,
+                        borderColor: V.borderHairline,
+                        justifyContent: "center",
+                      }}
+                    >
+                      <Text style={{ color: V.textPrimary, fontSize: 12 }}>用系统播放器打开</Text>
+                    </Button>
+                    <Button
+                      onPress={handleEnterViewerEditor}
+                      hoverStyle={{ backgroundColor: V.accentHover }}
+                      style={{
+                        height: 32,
+                        paddingLeft: 12,
+                        paddingRight: 12,
+                        borderRadius: 7,
+                        backgroundColor: V.accentSolid,
+                        justifyContent: "center",
+                      }}
+                    >
+                      <Text style={{ color: "#FFFFFF", fontSize: 12, fontWeight: "600" }}>进入编辑</Text>
+                    </Button>
+                  </View>
+                </View>
+              ) : (
+                <Video
+                  ref={(node) => {
+                    viewerVideoRef = node;
+                  }}
+                  src={viewerVideoSrc()}
+                  paused={!viewerPlaying()}
+                  muted={viewerVideoMuted()}
+                  volume={viewerVideoVolume()}
+                  rate={viewerVideoRate()}
+                  progressUpdateInterval={100}
+                  style={{ width: "100%", height: "100%", objectFit: "contain" }}
+                  onLoadStart={() => {
+                    viewerVideoLoaded.set(false);
+                    viewerVideoError.set(null);
+                    viewerVideoBuffering.set(false);
+                  }}
+                  onLoad={handleViewerVideoLoad}
+                  onProgress={handleViewerVideoProgress}
+                  onError={handleViewerVideoError}
+                  onEnd={handleViewerVideoEnd}
+                  onBuffer={handleViewerVideoBuffer}
+                />
+              )}
+              {!viewerVideoError() && !viewerVideoLoaded() ? (
+                <View
+                  style={{
+                    position: "absolute",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    paddingLeft: 12,
+                    paddingRight: 12,
+                    paddingTop: 6,
+                    paddingBottom: 6,
+                    borderRadius: 8,
+                    backgroundColor: "rgba(0, 0, 0, 0.62)",
+                  }}
+                >
+                  <Text style={{ color: V.textPrimary, fontSize: 12 }}>正在加载视频...</Text>
+                </View>
+              ) : null}
+              {!viewerVideoError() && viewerVideoLoaded() && viewerVideoBuffering() ? (
+                <View
+                  style={{
+                    position: "absolute",
+                    left: 14,
+                    bottom: 14,
+                    paddingLeft: 9,
+                    paddingRight: 9,
+                    paddingTop: 4,
+                    paddingBottom: 4,
+                    borderRadius: 6,
+                    backgroundColor: "rgba(0, 0, 0, 0.66)",
+                  }}
+                >
+                  <Text style={{ color: V.textPrimary, fontSize: 11 }}>缓冲中...</Text>
+                </View>
+              ) : null}
+            </View>
+          ) : (
           <View
             {...viewerPan.panHandlers}
             onWheel={(e) => {
@@ -1010,6 +1713,7 @@ export function ViewerWindow() {
               </Text>
             )}
           </View>
+          )}
 
           {/* 图像 EXIF / 元信息 HUD 浮层（快捷键 I） */}
           {showInfoHud() && currentItem() ? (
@@ -1029,7 +1733,9 @@ export function ViewerWindow() {
               }}
             >
               <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
-                <Text style={{ color: V.violetTint, fontSize: 12, fontWeight: "600" }}>图片信息 (I)</Text>
+                <Text style={{ color: V.violetTint, fontSize: 12, fontWeight: "600" }}>
+                  {currentIsVideo() ? "视频信息 (I)" : "图片信息 (I)"}
+                </Text>
                 <Button
                   onPress={() => showInfoHud.set(false)}
                   hoverStyle={{ backgroundColor: V.ghostHover }}
@@ -1050,10 +1756,14 @@ export function ViewerWindow() {
                 {currentItem()!.filename}
               </Text>
               <Text style={{ color: V.textSecondary, fontSize: 11, fontVariant: ["tabular-nums"] }}>
-                {`尺寸：${currentItem()!.width} × ${currentItem()!.height} (${((currentItem()!.width * currentItem()!.height) / 1_000_000).toFixed(2)} MP)`}
+                {currentIsVideo()
+                  ? `尺寸：${currentItem()!.width > 0 ? `${currentItem()!.width} × ${currentItem()!.height}` : "解析中"} · 时长 ${formatPlaybackTime(viewerVideoDuration())}`
+                  : `尺寸：${currentItem()!.width} × ${currentItem()!.height} (${((currentItem()!.width * currentItem()!.height) / 1_000_000).toFixed(2)} MP)`}
               </Text>
               <Text style={{ color: V.textSecondary, fontSize: 11, fontVariant: ["tabular-nums"] }}>
-                {`体积：${formatSizeKb(currentItem()!.fileSize)} · 缩放 ${Math.round(viewerZoom() * 100)}% · 旋转 ${viewerRotation()}°`}
+                {currentIsVideo()
+                  ? `体积：${formatSizeKb(currentItem()!.fileSize)} · 当前 ${formatPlaybackTime(viewerVideoTime())} · 倍速 ${viewerVideoRate()}x · 音量 ${viewerVideoMuted() ? "静音" : `${Math.round(viewerVideoVolume() * 100)}%`}`
+                  : `体积：${formatSizeKb(currentItem()!.fileSize)} · 缩放 ${Math.round(viewerZoom() * 100)}% · 旋转 ${viewerRotation()}°`}
               </Text>
               <Text
                 style={{
@@ -1066,13 +1776,15 @@ export function ViewerWindow() {
                 {currentItem()!.path}
               </Text>
               <Text style={{ color: "#71717A", fontSize: 10.5 }}>
-                快捷键：←/→ 切图 · 双击/滚轮缩放 · P 贴图 · R 旋转 · F 全屏
+                {currentIsVideo()
+                  ? "快捷键：Space 播放/暂停 · ←/→ 跳转 1s · PageUp/PageDown 切项 · M 静音 · E 编辑 · F 全屏"
+                  : "快捷键：←/→ 切图 · 双击/滚轮缩放 · P 贴图 · R 旋转 · F 全屏"}
               </Text>
             </View>
           ) : null}
 
           {/* OCR 识字结果浮层 */}
-          {viewerOcrText() !== null ? (
+          {!currentIsVideo() && viewerOcrText() !== null ? (
             <View
               style={{
                 position: "absolute",
@@ -1131,7 +1843,7 @@ export function ViewerWindow() {
           ) : null}
 
           {/* 底部快编栏（调尺寸压缩 + 快速裁剪） */}
-          {showEditMenu() && currentItem() ? (
+          {!currentIsVideo() && showEditMenu() && currentItem() ? (
             <View style={{ position: "absolute", bottom: 64, left: 0, right: 0, alignItems: "center" }}>
               <View
                 style={{
@@ -1185,8 +1897,192 @@ export function ViewerWindow() {
             </View>
           ) : null}
 
-          {/* 底部悬浮 HUD 看图控制条 */}
+          {/* 底部悬浮 HUD 控制条（视频播放 / 图片查看） */}
           <View style={{ position: "absolute", bottom: 16, left: 0, right: 0, alignItems: "center" }}>
+            {currentIsVideo() ? (
+              <View
+                style={{
+                  height: 44,
+                  backgroundColor: V.bgElevated,
+                  borderRadius: 10,
+                  borderCurve: "continuous",
+                  borderWidth: 1,
+                  borderColor: V.borderHairline,
+                  paddingLeft: 10,
+                  paddingRight: 10,
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 6,
+                  boxShadow: [{ x: 0, y: 8, blur: 24, color: "rgba(0, 0, 0, 0.55)" }],
+                }}
+              >
+                <Button
+                  onPress={() => stepViewerImage(-1)}
+                  tooltip="上一项 (PageUp)"
+                  hoverStyle={{ backgroundColor: V.ghostHover }}
+                  style={{ height: 28, paddingLeft: 7, paddingRight: 7, borderRadius: 6, justifyContent: "center" }}
+                >
+                  <Text style={{ color: V.textPrimary, fontSize: 11 }}>上一项</Text>
+                </Button>
+                <Button
+                  onPress={toggleViewerPlayback}
+                  tooltip="播放 / 暂停 (Space)"
+                  disabled={!viewerVideoLoaded() || !!viewerVideoError()}
+                  hoverStyle={{ backgroundColor: V.accentHover }}
+                  style={{
+                    height: 28,
+                    minWidth: 52,
+                    paddingLeft: 9,
+                    paddingRight: 9,
+                    borderRadius: 6,
+                    backgroundColor: !viewerVideoLoaded() || viewerVideoError() ? V.bgCard : V.accentSolid,
+                    justifyContent: "center",
+                    alignItems: "center",
+                  }}
+                >
+                  <Text style={{ color: "#FFFFFF", fontSize: 11, fontWeight: "600" }}>
+                    {viewerPlaying() ? "暂停" : "播放"}
+                  </Text>
+                </Button>
+                <Button
+                  onPress={() => stepViewerImage(1)}
+                  tooltip="下一项 (PageDown)"
+                  hoverStyle={{ backgroundColor: V.ghostHover }}
+                  style={{ height: 28, paddingLeft: 7, paddingRight: 7, borderRadius: 6, justifyContent: "center" }}
+                >
+                  <Text style={{ color: V.textPrimary, fontSize: 11 }}>下一项</Text>
+                </Button>
+
+                <View style={{ width: 1, height: 16, backgroundColor: "rgba(255, 255, 255, 0.14)" }} />
+
+                <Text
+                  style={{
+                    color: V.textPrimary,
+                    fontSize: 11,
+                    fontVariant: ["tabular-nums"],
+                    minWidth: 82,
+                    textAlign: "center",
+                  }}
+                >
+                  {`${formatPlaybackTime(viewerVideoTime())} / ${formatPlaybackTime(viewerVideoDuration())}`}
+                </Text>
+                {(() => {
+                  const fraction = playheadFraction(viewerVideoTime(), viewerVideoDuration());
+                  const trackWidth = Math.max(1, viewerVideoProgressWidth());
+                  const fillWidth = Math.round(fraction * trackWidth);
+                  return (
+                    <View
+                      onLayout={(e) => {
+                        const w = e.bounds.size.width;
+                        if (w > 40) viewerVideoProgressWidth.set(w);
+                      }}
+                      {...videoProgressPan.panHandlers}
+                      style={{ width: 150, height: 22, justifyContent: "center", cursor: "pointer" }}
+                    >
+                      <View
+                        style={{
+                          height: 4,
+                          borderRadius: 2,
+                          backgroundColor: "rgba(255, 255, 255, 0.16)",
+                          overflow: "hidden",
+                        }}
+                      >
+                        <View style={{ width: fillWidth, height: 4, backgroundColor: V.violetTint }} />
+                      </View>
+                      <View
+                        style={{
+                          position: "absolute",
+                          left: fillWidth - 5,
+                          width: 10,
+                          height: 10,
+                          borderRadius: 5,
+                          backgroundColor: "#FFFFFF",
+                        }}
+                      />
+                    </View>
+                  );
+                })()}
+
+                <Button
+                  onPress={() => viewerVideoRate.set(nextPlaybackRate(viewerVideoRate()))}
+                  tooltip="切换播放倍速 (S)"
+                  hoverStyle={{ backgroundColor: V.ghostHover }}
+                  style={{ height: 28, paddingLeft: 7, paddingRight: 7, borderRadius: 6, justifyContent: "center" }}
+                >
+                  <Text style={{ color: V.violetTint, fontSize: 11, fontVariant: ["tabular-nums"] }}>
+                    {`${viewerVideoRate()}x`}
+                  </Text>
+                </Button>
+                <Button
+                  onPress={() => viewerVideoMuted.set(!viewerVideoMuted())}
+                  tooltip="静音切换 (M)"
+                  hoverStyle={{ backgroundColor: V.ghostHover }}
+                  style={{
+                    height: 28,
+                    paddingLeft: 7,
+                    paddingRight: 7,
+                    borderRadius: 6,
+                    backgroundColor: viewerVideoMuted() ? "rgba(244, 63, 94, 0.22)" : "transparent",
+                    justifyContent: "center",
+                  }}
+                >
+                  <Text style={{ color: viewerVideoMuted() ? "#FDA4AF" : V.textPrimary, fontSize: 11 }}>
+                    {viewerVideoMuted() ? "静音" : "有声"}
+                  </Text>
+                </Button>
+
+                <View style={{ width: 1, height: 16, backgroundColor: "rgba(255, 255, 255, 0.14)" }} />
+
+                <Button
+                  onPress={handleEnterViewerEditor}
+                  tooltip="进入视频剪辑与导出 (E)"
+                  hoverStyle={{ backgroundColor: V.accentHover }}
+                  style={{
+                    height: 28,
+                    paddingLeft: 9,
+                    paddingRight: 9,
+                    borderRadius: 6,
+                    backgroundColor: V.accentSolid,
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 4,
+                  }}
+                >
+                  <Text style={{ color: "#FFFFFF", fontSize: 11, fontWeight: "600" }}>编辑</Text>
+                </Button>
+                <Button
+                  onPress={handleViewerReveal}
+                  tooltip="在文件管理器中定位"
+                  hoverStyle={{ backgroundColor: V.ghostHover }}
+                  style={{ height: 28, paddingLeft: 7, paddingRight: 7, borderRadius: 6, justifyContent: "center" }}
+                >
+                  <Text style={{ color: V.textPrimary, fontSize: 11 }}>定位</Text>
+                </Button>
+                <Button
+                  onPress={() => showInfoHud.set(!showInfoHud())}
+                  tooltip="切换信息面板 (I)"
+                  hoverStyle={{ backgroundColor: V.ghostHover }}
+                  style={{
+                    height: 28,
+                    paddingLeft: 7,
+                    paddingRight: 7,
+                    borderRadius: 6,
+                    backgroundColor: showInfoHud() ? "rgba(139, 92, 246, 0.22)" : "transparent",
+                    justifyContent: "center",
+                  }}
+                >
+                  <Text style={{ color: showInfoHud() ? V.violetTint : V.textPrimary, fontSize: 11 }}>信息</Text>
+                </Button>
+                <Button
+                  onPress={handleLeaveViewerToList}
+                  tooltip="返回媒体网格 (Esc)"
+                  hoverStyle={{ backgroundColor: V.ghostHover }}
+                  style={{ width: 28, height: 28, borderRadius: 6, alignItems: "center", justifyContent: "center" }}
+                >
+                  <Image src={closeIcon} style={{ width: 12, height: 12, tintColor: V.textSecondary }} />
+                </Button>
+              </View>
+            ) : (
             <View
               style={{
                 height: 40,
@@ -1396,6 +2292,7 @@ export function ViewerWindow() {
                 <Image src={closeIcon} style={{ width: 12, height: 12, tintColor: V.textSecondary }} />
               </Button>
             </View>
+            )}
           </View>
         </View>
       )}
@@ -1422,9 +2319,13 @@ export function ViewerWindow() {
             textOverflow: "ellipsis",
           }}
         >
-          {currentItem()
-            ? `${currentItem()!.filename} · ${currentItem()!.width}×${currentItem()!.height} · ${formatSizeKb(currentItem()!.fileSize)} · 第 ${selectedIndex() + 1}/${galleryItems().length} 张`
-            : "点击缩略图进入 60fps 预取大图看图 · 滚轮缩放 · 拖拽平移"}
+          {viewMode() === "editor"
+            ? `视频编辑模式 · ${currentItem()?.filename ?? ""} · Esc 或「返回查看」退出`
+            : currentItem()
+              ? currentIsVideo()
+                ? `${currentItem()!.filename} · ${currentItem()!.width > 0 ? `${currentItem()!.width}×${currentItem()!.height} · ` : ""}${viewerVideoDuration() > 0 ? `${formatPlaybackTime(viewerVideoDuration())} · ` : ""}${formatSizeKb(currentItem()!.fileSize)} · 第 ${selectedIndex() + 1}/${galleryItems().length} 项`
+                : `${currentItem()!.filename} · ${currentItem()!.width}×${currentItem()!.height} · ${formatSizeKb(currentItem()!.fileSize)} · 第 ${selectedIndex() + 1}/${galleryItems().length} 项`
+              : "点击缩略图进入高速查看 · 视频原生播放 · 图片 60fps 预取"}
         </Text>
         <Text style={{ color: V.violetTint, fontSize: 11 }}>{galleryStatus()}</Text>
       </View>

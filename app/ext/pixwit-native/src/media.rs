@@ -2,6 +2,7 @@
 
 use chrono::Local;
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -25,7 +26,18 @@ pub struct RecordStatusResult {
     pub paused: bool,
     pub elapsed_sec: u64,
     pub file_path: String,
+    pub capture_mode: String,
+    pub encoder: String,
+    pub audio: String,
     pub message: String,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordFinalizeStatus {
+    pub active: bool,
+    pub done: bool,
+    pub result: Option<RecordStatusResult>,
 }
 
 #[derive(Clone, Serialize)]
@@ -101,6 +113,15 @@ pub struct AsyncFilmstripResult {
     pub ok: bool,
     pub frames: Vec<FilmstripFrame>,
     pub error: Option<String>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AsyncVideoProbeResult {
+    pub ready: bool,
+    pub in_flight: bool,
+    pub request_id: u64,
+    pub result: Option<VideoProbeResult>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -200,16 +221,37 @@ fn export_ctrl() -> &'static ExportController {
 
 struct ActiveRecorder {
     file_path: String,
-    paused: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
-    started_at: Instant,
+    clock: Arc<crate::recording_clock::RecordingClock>,
     worker: Option<JoinHandle<()>>,
+    audio: Option<crate::wasapi_audio::AudioSession>,
+    capture_mode: String,
+    encoder: String,
+    audio_label: String,
+}
+
+struct FinalizeState {
+    active: bool,
+    result: Option<RecordStatusResult>,
 }
 
 static RECORDER: OnceLock<Mutex<Option<ActiveRecorder>>> = OnceLock::new();
+static RECORD_FINALIZE: OnceLock<(Mutex<FinalizeState>, Condvar)> = OnceLock::new();
 
 fn recorder_slot() -> &'static Mutex<Option<ActiveRecorder>> {
     RECORDER.get_or_init(|| Mutex::new(None))
+}
+
+fn finalize_slot() -> &'static (Mutex<FinalizeState>, Condvar) {
+    RECORD_FINALIZE.get_or_init(|| {
+        (
+            Mutex::new(FinalizeState {
+                active: false,
+                result: None,
+            }),
+            Condvar::new(),
+        )
+    })
 }
 
 pub fn round_even_dim(val: i32, min_val: i32) -> i32 {
@@ -494,12 +536,104 @@ mod gdi_pipe {
     }
 }
 
+/// Ordered H.264 encoder candidates: hardware encoders first, software x264 fallback.
+pub const H264_ENCODER_CANDIDATES: [&str; 4] =
+    ["h264_amf", "h264_qsv", "h264_nvenc", "libx264"];
+
+pub fn h264_encoder_args(encoder: &str) -> Vec<String> {
+    let args: &[&str] = match encoder {
+        "h264_amf" => &["-c:v", "h264_amf", "-quality", "speed", "-pix_fmt", "yuv420p"],
+        "h264_qsv" => &["-c:v", "h264_qsv", "-preset", "veryfast", "-pix_fmt", "yuv420p"],
+        "h264_nvenc" => &["-c:v", "h264_nvenc", "-preset", "p1", "-pix_fmt", "yuv420p"],
+        _ => &["-c:v", "libx264", "-preset", "ultrafast", "-crf", "23", "-pix_fmt", "yuv420p"],
+    };
+    args.iter().map(|s| (*s).to_owned()).collect()
+}
+
+fn probe_h264_encoder(ffmpeg: &Path, encoder: &str) -> bool {
+    if encoder == "libx264" {
+        return true;
+    }
+    let mut cmd = Command::new(ffmpeg);
+    configure_hidden(&mut cmd);
+    cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "bgra",
+        "-s",
+        "256x256",
+        "-r",
+        "10",
+        "-i",
+        "pipe:0",
+        "-frames:v",
+        "2",
+    ])
+    .args(h264_encoder_args(encoder))
+    .args(["-f", "null", "-"])
+    .stdin(Stdio::piped())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+    let Ok(mut child) = cmd.spawn() else {
+        return false;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let sample = vec![0u8; 256 * 256 * 4];
+        for _ in 0..2 {
+            if stdin.write_all(&sample).is_err() {
+                break;
+            }
+        }
+    }
+    matches!(child.wait(), Ok(status) if status.success())
+}
+
+static ENCODER_CACHE: OnceLock<Mutex<Option<(String, String)>>> = OnceLock::new();
+
+/// Probes hardware H.264 encoders once per ffmpeg binary and caches the first that works.
+pub fn detect_h264_encoder(ffmpeg: &Path) -> String {
+    let key = ffmpeg.to_string_lossy().into_owned();
+    let cache = ENCODER_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock()
+        && let Some((cached_path, enc)) = guard.as_ref()
+        && *cached_path == key
+    {
+        return enc.clone();
+    }
+    let mut picked = "libx264".to_owned();
+    for cand in ["h264_amf", "h264_qsv", "h264_nvenc"] {
+        if probe_h264_encoder(ffmpeg, cand) {
+            picked = cand.to_owned();
+            break;
+        }
+    }
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((key, picked.clone()));
+    }
+    picked
+}
+
 pub fn spawn_ffmpeg_raw_mp4(
     ffmpeg: &Path,
     width: i32,
     height: i32,
     fps: i32,
     out_path: &Path,
+) -> Result<Child, String> {
+    spawn_ffmpeg_raw_mp4_encoder(ffmpeg, width, height, fps, out_path, "libx264")
+}
+
+pub fn spawn_ffmpeg_raw_mp4_encoder(
+    ffmpeg: &Path,
+    width: i32,
+    height: i32,
+    fps: i32,
+    out_path: &Path,
+    encoder: &str,
 ) -> Result<Child, String> {
     let mut cmd = Command::new(ffmpeg);
     configure_hidden(&mut cmd);
@@ -515,15 +649,8 @@ pub fn spawn_ffmpeg_raw_mp4(
         &fps.to_string(),
         "-i",
         "pipe:0",
-        "-c:v",
-        "libx264",
-        "-preset",
-        "ultrafast",
-        "-crf",
-        "23",
-        "-pix_fmt",
-        "yuv420p",
     ])
+    .args(h264_encoder_args(encoder))
     .arg(out_path)
     .stdin(Stdio::piped())
     .stdout(Stdio::null())
@@ -532,119 +659,618 @@ pub fn spawn_ffmpeg_raw_mp4(
     cmd.spawn().map_err(|e| format!("启动 ffmpeg 录屏失败: {e}"))
 }
 
-pub fn start_recording(x: i32, y: i32, width: i32, height: i32, fps: i32) -> RecordStatusResult {
+/// Formats a human-readable key combination badge label, e.g. `Ctrl + Shift + C`.
+pub fn format_key_badge(key: &str, ctrl: bool, alt: bool, shift: bool, win: bool) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    if ctrl {
+        parts.push("Ctrl");
+    }
+    if alt {
+        parts.push("Alt");
+    }
+    if shift {
+        parts.push("Shift");
+    }
+    if win {
+        parts.push("Win");
+    }
+    let trimmed = key.trim();
+    if !trimmed.is_empty() {
+        parts.push(trimmed);
+    }
+    parts.join(" + ")
+}
+
+fn blend_pixel(buf: &mut [u8], idx: usize, color: [u8; 4], alpha: f32) {
+    if idx + 3 >= buf.len() || alpha <= 0.0 {
+        return;
+    }
+    let a = alpha.clamp(0.0, 1.0);
+    for c in 0..3 {
+        let dst = buf[idx + c] as f32;
+        let src = color[c] as f32;
+        buf[idx + c] = (dst + (src - dst) * a).round().clamp(0.0, 255.0) as u8;
+    }
+    buf[idx + 3] = 255;
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn draw_ring_top_left(
+    buf: &mut [u8],
+    w: i32,
+    h: i32,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    thickness: f32,
+    color: [u8; 4],
+    alpha: f32,
+) {
+    if w <= 0 || h <= 0 || buf.len() < (w as usize) * (h as usize) * 4 {
+        return;
+    }
+    let outer = radius + thickness * 0.5 + 1.0;
+    let x0 = (cx - outer).floor() as i32;
+    let x1 = (cx + outer).ceil() as i32;
+    let y0 = (cy - outer).floor() as i32;
+    let y1 = (cy + outer).ceil() as i32;
+    let half_t = thickness * 0.5;
+    for yy in y0.max(0)..=y1.min(h - 1) {
+        for xx in x0.max(0)..=x1.min(w - 1) {
+            let dx = xx as f32 + 0.5 - cx;
+            let dy = yy as f32 + 0.5 - cy;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let delta = (dist - radius).abs() - half_t;
+            let coverage = (1.0 - delta.max(0.0)).clamp(0.0, 1.0);
+            if coverage > 0.01 {
+                let idx = ((yy * w + xx) * 4) as usize;
+                blend_pixel(buf, idx, color, alpha * coverage);
+            }
+        }
+    }
+}
+
+fn blit_bottom_up_alpha(
+    dst: &mut [u8],
+    dw: i32,
+    dh: i32,
+    src: &[u8],
+    sw: i32,
+    sh: i32,
+    dx: i32,
+    dy: i32,
+    alpha: f32,
+) {
+    for v in 0..sh {
+        let dy_row = dy + v;
+        if dy_row < 0 || dy_row >= dh {
+            continue;
+        }
+        let sy = sh - 1 - v;
+        for sx in 0..sw {
+            let dx_col = dx + sx;
+            if dx_col < 0 || dx_col >= dw {
+                continue;
+            }
+            let si = ((sy * sw + sx) * 4) as usize;
+            let di = ((dy_row * dw + dx_col) * 4) as usize;
+            if si + 3 >= src.len() || di + 3 >= dst.len() {
+                continue;
+            }
+            for c in 0..3 {
+                let d = dst[di + c] as f32;
+                let s = src[si + c] as f32;
+                dst[di + c] = (d + (s - d) * alpha).round().clamp(0.0, 255.0) as u8;
+            }
+            dst[di + 3] = 255;
+        }
+    }
+}
+
+fn build_badge_image(label: &str) -> (i32, i32, Vec<u8>) {
+    let chars = label.chars().count() as i32;
+    let bw = (chars * 11 + 28).clamp(88, 460);
+    let bh = 30;
+    let mut buf = vec![0u8; (bw * bh * 4) as usize];
+    for px in buf.chunks_exact_mut(4) {
+        px[0] = 0x2A;
+        px[1] = 0x1C;
+        px[2] = 0x20;
+        px[3] = 255;
+    }
+    let _ = crate::win32::draw_text_on_bgra(&mut buf, bw, bh, 14, 7, label, [0xF5, 0xF4, 0xF4, 255], 16);
+    (bw, bh, buf)
+}
+
+#[derive(Clone, Debug)]
+enum FxKind {
+    Click {
+        screen_x: i32,
+        screen_y: i32,
+        button: u8,
+    },
+    Key {
+        label: String,
+    },
+}
+
+struct FxEvent {
+    kind: FxKind,
+    at: Instant,
+}
+
+struct ActiveRipple {
+    cx: f32,
+    cy: f32,
+    started: Instant,
+    button: u8,
+}
+
+struct ActiveBadge {
+    label: String,
+    started: Instant,
+}
+
+#[derive(Default)]
+struct FxRenderState {
+    ripples: Vec<ActiveRipple>,
+    badge: Option<ActiveBadge>,
+    badge_cache: Option<(String, i32, i32, Vec<u8>)>,
+}
+
+impl FxRenderState {
+    fn ingest(&mut self, events: &Arc<Mutex<VecDeque<FxEvent>>>, region_x: i32, region_y: i32) {
+        let drained: Vec<FxEvent> = match events.lock() {
+            Ok(mut q) => q.drain(..).collect(),
+            Err(_) => Vec::new(),
+        };
+        for ev in drained {
+            match ev.kind {
+                FxKind::Click {
+                    screen_x,
+                    screen_y,
+                    button,
+                } => {
+                    self.ripples.push(ActiveRipple {
+                        cx: (screen_x - region_x) as f32,
+                        cy: (screen_y - region_y) as f32,
+                        started: ev.at,
+                        button,
+                    });
+                }
+                FxKind::Key { label } => {
+                    self.badge = Some(ActiveBadge {
+                        label,
+                        started: ev.at,
+                    });
+                }
+            }
+        }
+        if self.ripples.len() > 16 {
+            let drop_n = self.ripples.len() - 16;
+            self.ripples.drain(..drop_n);
+        }
+    }
+
+    fn render(&mut self, buf: &mut [u8], w: i32, h: i32) {
+        let now = Instant::now();
+        let life = 0.45f32;
+        self.ripples
+            .retain(|r| now.saturating_duration_since(r.started).as_secs_f32() < life);
+        for r in &self.ripples {
+            let t = (now.saturating_duration_since(r.started).as_secs_f32() / life).clamp(0.0, 1.0);
+            let radius = 7.0 + 30.0 * t;
+            let thickness = 3.2 - 1.4 * t;
+            let alpha = (1.0 - t).clamp(0.0, 1.0) * 0.78;
+            let color = match r.button {
+                1 => [0xF6, 0x82, 0x3B, 255], // right click: blue #3B82F6
+                2 => [0x0B, 0x9E, 0xF5, 255], // middle click: amber #F59E0B
+                _ => [0x5E, 0x3F, 0xF4, 255], // left click: coral #F43F5E
+            };
+            draw_ring_top_left(buf, w, h, r.cx, r.cy, radius, thickness, color, alpha);
+        }
+        if let Some(b) = self.badge.as_ref() {
+            let age = now.saturating_duration_since(b.started).as_secs_f32();
+            if age >= 1.15 {
+                self.badge = None;
+            } else {
+                let fade = if age > 0.85 {
+                    ((1.15 - age) / 0.30).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                let label = b.label.clone();
+                let (bw, bh, img) = self.ensure_badge(&label);
+                let bx = ((w - bw) / 2).max(0);
+                let by = (h - bh - 14).max(0);
+                blit_bottom_up_alpha(buf, w, h, &img, bw, bh, bx, by, fade * 0.92);
+            }
+        }
+    }
+
+    fn ensure_badge(&mut self, label: &str) -> (i32, i32, Vec<u8>) {
+        if let Some((cached_label, bw, bh, img)) = self.badge_cache.as_ref()
+            && cached_label == label
+        {
+            return (*bw, *bh, img.clone());
+        }
+        let (bw, bh, img) = build_badge_image(label);
+        self.badge_cache = Some((label.to_owned(), bw, bh, img.clone()));
+        (bw, bh, img)
+    }
+}
+
+#[cfg(windows)]
+fn spawn_fx_sampler(
+    stop: Arc<AtomicBool>,
+) -> (Arc<Mutex<VecDeque<FxEvent>>>, Option<JoinHandle<()>>) {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+
+    let events: Arc<Mutex<VecDeque<FxEvent>>> = Arc::new(Mutex::new(VecDeque::new()));
+    let ev_out = Arc::clone(&events);
+    let handle = thread::Builder::new()
+        .name("pixwit-fx".to_owned())
+        .spawn(move || {
+            let is_down = |vk: i32| -> bool { unsafe { (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 } };
+            let mut tracked: Vec<(i32, String)> = Vec::new();
+            for vk in 0x41..=0x5A {
+                tracked.push((vk, ((vk as u8) as char).to_string()));
+            }
+            for vk in 0x30..=0x39 {
+                tracked.push((vk, ((vk as u8) as char).to_string()));
+            }
+            for (vk, label) in [
+                (0x20, "Space"),
+                (0x0D, "Enter"),
+                (0x1B, "Esc"),
+                (0x09, "Tab"),
+                (0x08, "Backspace"),
+                (0x2E, "Delete"),
+                (0x25, "←"),
+                (0x26, "↑"),
+                (0x27, "→"),
+                (0x28, "↓"),
+            ] {
+                tracked.push((vk, label.to_owned()));
+            }
+            let mut prev_keys = vec![false; tracked.len()];
+            let mut prev_mouse = [false; 3];
+            let mouse_vks = [0x01i32, 0x02, 0x04];
+            while !stop.load(Ordering::Relaxed) {
+                let mut pos = POINT::default();
+                unsafe {
+                    let _ = GetCursorPos(&mut pos);
+                }
+                let mut pressed_mouse = [false; 3];
+                for i in 0..3 {
+                    let down = is_down(mouse_vks[i]);
+                    pressed_mouse[i] = down && !prev_mouse[i];
+                    prev_mouse[i] = down;
+                }
+                for (i, pressed) in pressed_mouse.iter().enumerate() {
+                    if *pressed
+                        && let Ok(mut q) = ev_out.lock()
+                        && q.len() < 32
+                    {
+                        q.push_back(FxEvent {
+                            kind: FxKind::Click {
+                                screen_x: pos.x,
+                                screen_y: pos.y,
+                                button: i as u8,
+                            },
+                            at: Instant::now(),
+                        });
+                    }
+                }
+                let ctrl = is_down(0x11) || is_down(0xA2) || is_down(0xA3);
+                let alt = is_down(0x12) || is_down(0xA4) || is_down(0xA5);
+                let shift = is_down(0x10) || is_down(0xA0) || is_down(0xA1);
+                let win = is_down(0x5B) || is_down(0x5C);
+                for (i, (vk, label)) in tracked.iter().enumerate() {
+                    let down = is_down(*vk);
+                    if down && !prev_keys[i] {
+                        let full = format_key_badge(label, ctrl, alt, shift, win);
+                        if let Ok(mut q) = ev_out.lock()
+                            && q.len() < 32
+                        {
+                            q.push_back(FxEvent {
+                                kind: FxKind::Key { label: full },
+                                at: Instant::now(),
+                            });
+                        }
+                    }
+                    prev_keys[i] = down;
+                }
+                thread::sleep(Duration::from_millis(8));
+            }
+        })
+        .ok();
+    (events, handle)
+}
+
+#[cfg(not(windows))]
+fn spawn_fx_sampler(
+    _stop: Arc<AtomicBool>,
+) -> (Arc<Mutex<VecDeque<FxEvent>>>, Option<JoinHandle<()>>) {
+    (Arc::new(Mutex::new(VecDeque::new())), None)
+}
+
+#[cfg(windows)]
+enum CaptureSource {
+    Wgc(crate::wgc_capture::WgcFrameGrabber),
+    Gdi(gdi_pipe::GdiFrameGrabber),
+}
+
+pub fn start_recording(
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    fps: i32,
+    system_audio: bool,
+    mic_audio: bool,
+) -> RecordStatusResult {
+    let empty_status = |recording: bool, message: String| RecordStatusResult {
+        ok: false,
+        recording,
+        paused: false,
+        elapsed_sec: 0,
+        file_path: String::new(),
+        capture_mode: String::new(),
+        encoder: String::new(),
+        audio: String::new(),
+        message,
+    };
+
     let mut guard = match recorder_slot().lock() {
         Ok(g) => g,
-        Err(_) => {
-            return RecordStatusResult {
-                ok: false,
-                recording: false,
-                paused: false,
-                elapsed_sec: 0,
-                file_path: String::new(),
-                message: "录屏状态锁异常".to_owned(),
-            };
-        }
+        Err(_) => return empty_status(false, "录屏状态锁异常".to_owned()),
     };
 
     if guard.is_some() {
-        return RecordStatusResult {
-            ok: false,
-            recording: true,
-            paused: false,
-            elapsed_sec: 0,
-            file_path: String::new(),
-            message: "已有录屏正在进行".to_owned(),
-        };
+        return empty_status(true, "已有录屏正在进行".to_owned());
+    }
+    {
+        let (fmu, _) = finalize_slot();
+        if let Ok(mut state) = fmu.lock() {
+            if state.active {
+                return empty_status(false, "上一段录屏正在保存，请稍候".to_owned());
+            }
+            state.result = None;
+        }
     }
 
     let Some(ffmpeg) = discover_tool("ffmpeg.exe") else {
-        return RecordStatusResult {
-            ok: false,
-            recording: false,
-            paused: false,
-            elapsed_sec: 0,
-            file_path: String::new(),
-            message: "未找到 ffmpeg.exe（请置于程序目录或 %LOCALAPPDATA%\\PixWit）".to_owned(),
-        };
+        return empty_status(
+            false,
+            "未找到 ffmpeg.exe（请置于程序目录或 %LOCALAPPDATA%\\PixWit）".to_owned(),
+        );
     };
 
     let out_dir = videos_output_dir();
     if let Err(e) = fs::create_dir_all(&out_dir) {
-        return RecordStatusResult {
-            ok: false,
-            recording: false,
-            paused: false,
-            elapsed_sec: 0,
-            file_path: String::new(),
-            message: format!("创建视频目录失败: {e}"),
-        };
+        return empty_status(false, format!("创建视频目录失败: {e}"));
     }
 
     let w = round_even_dim(width, 16);
     let h = round_even_dim(height, 16);
     let safe_fps = fps.clamp(10, 60);
-    let out_path = out_dir.join(format!("rec_{}.mp4", Local::now().format("%Y%m%d_%H%M%S")));
+    let stamp = Local::now().format("%Y%m%d_%H%M%S");
+    let out_path = out_dir.join(format!("rec_{stamp}.mp4"));
     let out_str = out_path.to_string_lossy().into_owned();
 
-    let mut child = match spawn_ffmpeg_raw_mp4(&ffmpeg, w, h, safe_fps, &out_path) {
+    let encoder = detect_h264_encoder(&ffmpeg);
+    let mut child = match spawn_ffmpeg_raw_mp4_encoder(&ffmpeg, w, h, safe_fps, &out_path, &encoder)
+    {
         Ok(c) => c,
-        Err(err) => {
-            return RecordStatusResult {
-                ok: false,
-                recording: false,
-                paused: false,
-                elapsed_sec: 0,
-                file_path: String::new(),
-                message: err,
-            };
-        }
+        Err(err) => return empty_status(false, err),
     };
 
-    let paused = Arc::new(AtomicBool::new(false));
     let stop_flag = Arc::new(AtomicBool::new(false));
-    let p_clone = Arc::clone(&paused);
     let s_clone = Arc::clone(&stop_flag);
 
+    let audio_label = match (system_audio, mic_audio) {
+        (true, true) => "system+mic",
+        (true, false) => "system",
+        (false, true) => "mic",
+        _ => "off",
+    }
+    .to_owned();
+    let audio_enabled = audio_label != "off";
+    let gate = crate::recording_clock::StartGate::new(if audio_enabled { 2 } else { 1 });
+    let audio = if audio_enabled {
+        let wav_path = out_path.with_extension("audio.wav");
+        let session = crate::wasapi_audio::start_audio_capture(
+            system_audio,
+            mic_audio,
+            Arc::clone(&stop_flag),
+            Arc::clone(&gate),
+            &wav_path,
+        );
+        if session.is_none() {
+            // Audio worker failed to spawn; release the video worker instead of
+            // letting the rendezvous wait for a participant that never arrives.
+            gate.arrive();
+        }
+        session
+    } else {
+        None
+    };
+
+    let (mode_tx, mode_rx) = std::sync::mpsc::channel::<String>();
+    let gate_worker = Arc::clone(&gate);
     let worker = thread::spawn(move || {
         let mut stdin = child.stdin.take();
+        let mut frame_buf: Vec<u8> = Vec::with_capacity((w as usize) * (h as usize) * 4);
+        let mut capture_mode = "gdi".to_owned();
         #[cfg(windows)]
-        {
-            if let Ok(grabber) = gdi_pipe::GdiFrameGrabber::new(x, y, w, h) {
-                let frame_interval = Duration::from_millis((1000 / safe_fps as u64).max(16));
-                let mut frame_buf = Vec::with_capacity((w as usize) * (h as usize) * 4);
-                while !s_clone.load(Ordering::Relaxed) {
-                    let tick_t0 = Instant::now();
-                    if !p_clone.load(Ordering::Relaxed)
-                        && grabber.grab_frame_into(&mut frame_buf)
-                        && let Some(ref mut pipe) = stdin
-                        && pipe.write_all(&frame_buf).is_err()
-                    {
+        let mut source: Option<CaptureSource> = {
+            let mut picked: Option<CaptureSource> = None;
+            if let Ok(mut wgc) = crate::wgc_capture::WgcFrameGrabber::new(x, y, w, h)
+                && wgc.grab_frame_into(&mut frame_buf)
+            {
+                capture_mode = "wgc".to_owned();
+                picked = Some(CaptureSource::Wgc(wgc));
+            }
+            if picked.is_none()
+                && let Ok(gdi) = gdi_pipe::GdiFrameGrabber::new(x, y, w, h)
+            {
+                let _ = gdi.grab_frame_into(&mut frame_buf);
+                capture_mode = "gdi".to_owned();
+                picked = Some(CaptureSource::Gdi(gdi));
+            }
+            picked
+        };
+        let _ = mode_tx.send(capture_mode);
+        gate_worker.arrive();
+        let clock = gate_worker.wait_clock();
+        let freq = clock.freq();
+        // Discard the pre-start probe frame; frame 0 is captured at the shared
+        // recording epoch so video and audio timestamps begin together.
+        let mut have_frame = false;
+        let (fx_events, fx_thread) = spawn_fx_sampler(Arc::clone(&s_clone));
+        let mut fx_state = FxRenderState::default();
+        let mut frames_written: u64 = 0;
+        let mut pipe_ok = true;
+
+        loop {
+            if s_clone.load(Ordering::Relaxed) {
+                break;
+            }
+            let now_qpc = crate::recording_clock::qpc_now_ticks();
+            let snap = clock.snapshot(now_qpc);
+            if snap.stopped {
+                break;
+            }
+            if snap.paused {
+                thread::sleep(Duration::from_millis(4));
+                continue;
+            }
+            let due = crate::recording_clock::video_frames_due(
+                snap.active_ticks,
+                freq,
+                safe_fps as u32,
+            );
+            if frames_written < due {
+                let mut grabbed = false;
+                let mut source_dead = false;
+                #[cfg(windows)]
+                {
+                    match source.as_mut() {
+                        Some(CaptureSource::Wgc(g)) => {
+                            if g.grab_frame_into(&mut frame_buf) {
+                                grabbed = true;
+                            }
+                        }
+                        Some(CaptureSource::Gdi(g)) => {
+                            if g.grab_frame_into(&mut frame_buf) {
+                                grabbed = true;
+                            } else {
+                                source_dead = true;
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                if source_dead {
+                    break;
+                }
+                if grabbed {
+                    have_frame = true;
+                    fx_state.ingest(&fx_events, x, y);
+                    fx_state.render(&mut frame_buf, w, h);
+                }
+                if have_frame {
+                    let after =
+                        clock.snapshot(crate::recording_clock::qpc_now_ticks());
+                    let target_due = crate::recording_clock::video_frames_due(
+                        after.active_ticks,
+                        freq,
+                        safe_fps as u32,
+                    );
+                    if let Some(ref mut pipe) = stdin {
+                        while frames_written < target_due {
+                            if pipe.write_all(&frame_buf).is_err() {
+                                pipe_ok = false;
+                                break;
+                            }
+                            frames_written += 1;
+                        }
+                    } else {
+                        pipe_ok = false;
+                    }
+                    if !pipe_ok {
                         break;
                     }
-                    let spent = tick_t0.elapsed();
-                    if spent < frame_interval {
-                        thread::sleep(frame_interval - spent);
-                    }
+                } else {
+                    thread::sleep(Duration::from_millis(4));
+                }
+            } else {
+                let needed = crate::recording_clock::tick_threshold_for_video_frame(
+                    frames_written,
+                    freq,
+                    safe_fps as u32,
+                );
+                let remain = needed - snap.active_ticks;
+                if remain > 0 {
+                    let ns = ((remain as u128).saturating_mul(1_000_000_000u128)
+                        / freq.max(1) as u128)
+                        .max(1) as u64;
+                    thread::sleep(Duration::from_nanos(ns).min(Duration::from_millis(4)));
+                } else {
+                    thread::sleep(Duration::from_millis(1));
                 }
             }
         }
-        #[cfg(not(windows))]
-        {
-            while !s_clone.load(Ordering::Relaxed) {
-                thread::sleep(Duration::from_millis(50));
+
+        // Fill any frames still due at the shared stop boundary with the last
+        // captured frame so video duration matches the audio active timeline.
+        if pipe_ok {
+            let final_snap =
+                clock.snapshot(crate::recording_clock::qpc_now_ticks());
+            let final_due = crate::recording_clock::video_frames_due(
+                final_snap.active_ticks,
+                freq,
+                safe_fps as u32,
+            );
+            if have_frame
+                && frames_written < final_due
+                && let Some(ref mut pipe) = stdin
+            {
+                while frames_written < final_due {
+                    if pipe.write_all(&frame_buf).is_err() {
+                        pipe_ok = false;
+                        break;
+                    }
+                    frames_written += 1;
+                }
             }
+        }
+        let _ = pipe_ok;
+        if let Some(h) = fx_thread {
+            let _ = h.join();
         }
         drop(stdin);
         let _ = child.wait();
     });
 
+    let capture_mode = mode_rx
+        .recv_timeout(Duration::from_millis(1800))
+        .unwrap_or_else(|_| "gdi".to_owned());
+    let clock = gate.open_when_ready(Duration::from_millis(1200));
+    let message = format!("正在录屏 · {} · {}", capture_mode, encoder);
+
     *guard = Some(ActiveRecorder {
         file_path: out_str.clone(),
-        paused,
         stop_flag,
-        started_at: Instant::now(),
+        clock,
         worker: Some(worker),
+        audio,
+        capture_mode: capture_mode.clone(),
+        encoder: encoder.clone(),
+        audio_label: audio_label.clone(),
     });
 
     RecordStatusResult {
@@ -653,7 +1279,10 @@ pub fn start_recording(x: i32, y: i32, width: i32, height: i32, fps: i32) -> Rec
         paused: false,
         elapsed_sec: 0,
         file_path: out_str,
-        message: "正在录屏".to_owned(),
+        capture_mode,
+        encoder,
+        audio: audio_label,
+        message,
     }
 }
 
@@ -667,6 +1296,9 @@ pub fn toggle_pause_recording() -> RecordStatusResult {
                 paused: false,
                 elapsed_sec: 0,
                 file_path: String::new(),
+                capture_mode: String::new(),
+                encoder: String::new(),
+                audio: String::new(),
                 message: "录屏状态锁异常".to_owned(),
             };
         }
@@ -678,18 +1310,25 @@ pub fn toggle_pause_recording() -> RecordStatusResult {
             paused: false,
             elapsed_sec: 0,
             file_path: String::new(),
+            capture_mode: String::new(),
+            encoder: String::new(),
+            audio: String::new(),
             message: "当前未在录屏".to_owned(),
         };
     };
-    let prev = rec.paused.load(Ordering::Relaxed);
+    let now = crate::recording_clock::qpc_now_ticks();
+    let prev = rec.clock.snapshot(now).paused;
     let next = !prev;
-    rec.paused.store(next, Ordering::Relaxed);
+    let snap = rec.clock.set_paused(next, now);
     RecordStatusResult {
         ok: true,
         recording: true,
         paused: next,
-        elapsed_sec: rec.started_at.elapsed().as_secs(),
+        elapsed_sec: snap.active_seconds(rec.clock.freq()) as u64,
         file_path: rec.file_path.clone(),
+        capture_mode: rec.capture_mode.clone(),
+        encoder: rec.encoder.clone(),
+        audio: rec.audio_label.clone(),
         message: if next { "已暂停录屏" } else { "已恢复录屏" }.to_owned(),
     }
 }
@@ -702,6 +1341,9 @@ pub fn get_recording_status() -> RecordStatusResult {
             paused: false,
             elapsed_sec: 0,
             file_path: String::new(),
+            capture_mode: String::new(),
+            encoder: String::new(),
+            audio: String::new(),
             message: "状态异常".to_owned(),
         };
     };
@@ -712,19 +1354,88 @@ pub fn get_recording_status() -> RecordStatusResult {
             paused: false,
             elapsed_sec: 0,
             file_path: String::new(),
+            capture_mode: String::new(),
+            encoder: String::new(),
+            audio: String::new(),
             message: "空闲".to_owned(),
         };
     };
+    let snap = rec
+        .clock
+        .snapshot(crate::recording_clock::qpc_now_ticks());
     RecordStatusResult {
         ok: true,
         recording: true,
-        paused: rec.paused.load(Ordering::Relaxed),
-        elapsed_sec: rec.started_at.elapsed().as_secs(),
+        paused: snap.paused,
+        elapsed_sec: snap.active_seconds(rec.clock.freq()) as u64,
         file_path: rec.file_path.clone(),
+        capture_mode: rec.capture_mode.clone(),
+        encoder: rec.encoder.clone(),
+        audio: rec.audio_label.clone(),
         message: "正在录屏".to_owned(),
     }
 }
 
+pub fn poll_recording_finalize() -> RecordFinalizeStatus {
+    let (mu, _) = finalize_slot();
+    let Ok(state) = mu.lock() else {
+        return RecordFinalizeStatus {
+            active: false,
+            done: false,
+            result: None,
+        };
+    };
+    let result = if state.active {
+        None
+    } else {
+        state.result.clone()
+    };
+    RecordFinalizeStatus {
+        active: state.active,
+        done: !state.active && result.is_some(),
+        result,
+    }
+}
+
+fn finalize_active_recorder(mut rec: ActiveRecorder, elapsed_sec: u64) -> RecordStatusResult {
+    rec.stop_flag.store(true, Ordering::Relaxed);
+    if let Some(worker) = rec.worker.take() {
+        let _ = worker.join();
+    }
+    let audio_wav = rec.audio.take().and_then(|s| s.stop());
+
+    let mut message = "录屏已保存".to_owned();
+    if let Some(wav) = audio_wav {
+        let wav_has_data = wav.exists()
+            && fs::metadata(&wav).map(|m| m.len() > 44).unwrap_or(false);
+        if wav_has_data {
+            match mux_audio_into_recording(&rec.file_path, &wav) {
+                Ok(true) => message = "录屏已保存（已合并音频）".to_owned(),
+                Ok(false) => message = "录屏已保存（未捕获到有效音频）".to_owned(),
+                Err(_) => message = "录屏已保存（音频合并失败，保留纯视频）".to_owned(),
+            }
+        } else {
+            message = "录屏已保存（未捕获到音频）".to_owned();
+        }
+        let _ = fs::remove_file(&wav);
+    }
+
+    RecordStatusResult {
+        ok: true,
+        recording: false,
+        paused: false,
+        elapsed_sec,
+        file_path: rec.file_path,
+        capture_mode: rec.capture_mode,
+        encoder: rec.encoder,
+        audio: rec.audio_label,
+        message,
+    }
+}
+
+/// Requests recording stop without blocking on worker join, WAV flush, or mux.
+/// The slow finalization runs on a background thread and is observed through
+/// [`poll_recording_finalize`] (or awaited via [`stop_recording_blocking`]).
 pub fn stop_recording() -> RecordStatusResult {
     let active = {
         let mut guard = match recorder_slot().lock() {
@@ -736,38 +1447,186 @@ pub fn stop_recording() -> RecordStatusResult {
                     paused: false,
                     elapsed_sec: 0,
                     file_path: String::new(),
+                    capture_mode: String::new(),
+                    encoder: String::new(),
+                    audio: String::new(),
                     message: "录屏状态锁异常".to_owned(),
                 };
             }
         };
-        guard.take()
-    };
-
-    let Some(mut rec) = active else {
-        return RecordStatusResult {
-            ok: false,
-            recording: false,
-            paused: false,
-            elapsed_sec: 0,
-            file_path: String::new(),
-            message: "当前未在录屏".to_owned(),
+        let Some(rec) = guard.take() else {
+            return RecordStatusResult {
+                ok: false,
+                recording: false,
+                paused: false,
+                elapsed_sec: 0,
+                file_path: String::new(),
+                capture_mode: String::new(),
+                encoder: String::new(),
+                audio: String::new(),
+                message: "当前未在录屏".to_owned(),
+            };
         };
+        // Mark finalization active while still holding the recorder slot lock so
+        // a concurrent start cannot race ahead of this segment's pending save.
+        if let Ok(mut state) = finalize_slot().0.lock() {
+            state.active = true;
+            state.result = None;
+        }
+        rec
     };
 
-    rec.stop_flag.store(true, Ordering::Relaxed);
-    if let Some(worker) = rec.worker.take() {
-        let _ = worker.join();
-    }
+    let stop_qpc = crate::recording_clock::qpc_now_ticks();
+    let snap = active.clock.stop(stop_qpc);
+    active.stop_flag.store(true, Ordering::Relaxed);
+    let elapsed_sec = snap.active_seconds(active.clock.freq()) as u64;
+    let file_path = active.file_path.clone();
+    let capture_mode = active.capture_mode.clone();
+    let encoder = active.encoder.clone();
+    let audio = active.audio_label.clone();
+
+    thread::Builder::new()
+        .name("pixwit-record-finalize".to_owned())
+        .spawn(move || {
+            let result = finalize_active_recorder(active, elapsed_sec);
+            let (mu, cv) = finalize_slot();
+            if let Ok(mut state) = mu.lock() {
+                state.active = false;
+                state.result = Some(result);
+                cv.notify_all();
+            }
+        })
+        .expect("spawn record finalize thread");
 
     RecordStatusResult {
         ok: true,
         recording: false,
         paused: false,
-        elapsed_sec: rec.started_at.elapsed().as_secs(),
-        file_path: rec.file_path,
-        message: "录屏已保存".to_owned(),
+        elapsed_sec,
+        file_path,
+        capture_mode,
+        encoder,
+        audio,
+        message: "正在保存录屏…".to_owned(),
     }
 }
+
+/// Synchronous variant used on application exit: requests stop if needed and
+/// waits for the pending finalization (worker join + audio flush + mux).
+pub fn stop_recording_blocking() -> RecordStatusResult {
+    let has_active = recorder_slot()
+        .lock()
+        .map(|g| g.is_some())
+        .unwrap_or(false);
+    let stop_response = if has_active {
+        Some(stop_recording())
+    } else {
+        None
+    };
+    let (mu, cv) = finalize_slot();
+    let mut state = match mu.lock() {
+        Ok(s) => s,
+        Err(_) => {
+            return RecordStatusResult {
+                ok: false,
+                recording: false,
+                paused: false,
+                elapsed_sec: 0,
+                file_path: String::new(),
+                capture_mode: String::new(),
+                encoder: String::new(),
+                audio: String::new(),
+                message: "录屏保存状态锁异常".to_owned(),
+            };
+        }
+    };
+    while state.active {
+        state = match cv.wait(state) {
+            Ok(s) => s,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+    }
+    if let Some(result) = state.result.clone() {
+        if let Some(mut immediate) = stop_response
+            && immediate.ok
+            && result.ok
+        {
+            immediate.file_path = result.file_path;
+            immediate.capture_mode = result.capture_mode;
+            immediate.encoder = result.encoder;
+            immediate.audio = result.audio;
+            immediate.elapsed_sec = result.elapsed_sec;
+            immediate.message = result.message;
+            return immediate;
+        }
+        return result;
+    }
+    RecordStatusResult {
+        ok: false,
+        recording: false,
+        paused: false,
+        elapsed_sec: 0,
+        file_path: String::new(),
+        capture_mode: String::new(),
+        encoder: String::new(),
+        audio: String::new(),
+        message: "当前未在录屏".to_owned(),
+    }
+}
+
+/// Muxes a recorded WAV track into the finished MP4 via ffmpeg stream copy + AAC.
+/// Returns `Ok(true)` when the audio track was merged into the final MP4.
+fn mux_audio_into_recording(video_path: &str, wav_path: &Path) -> Result<bool, String> {
+    let Some(ffmpeg) = discover_tool("ffmpeg.exe") else {
+        return Err("ffmpeg missing".to_owned());
+    };
+    let final_path = PathBuf::from(video_path);
+    let stem = final_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("rec");
+    let tmp_path = final_path.with_file_name(format!("{stem}_mux_tmp.mp4"));
+    let backup_path = final_path.with_file_name(format!("{stem}_mux_bak.mp4"));
+    let _ = fs::remove_file(&tmp_path);
+    let _ = fs::remove_file(&backup_path);
+
+    let mut cmd = Command::new(&ffmpeg);
+    configure_hidden(&mut cmd);
+    for arg in crate::wasapi_audio::build_mux_args(
+        Path::new(video_path),
+        wav_path,
+        &tmp_path,
+    ) {
+        cmd.arg(arg);
+    }
+    let status = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|e| format!("mux spawn failed: {e}"))?;
+    if !status.success()
+        || !tmp_path.exists()
+        || fs::metadata(&tmp_path).map(|m| m.len() == 0).unwrap_or(true)
+    {
+        let _ = fs::remove_file(&tmp_path);
+        return Ok(false);
+    }
+
+    fs::rename(&final_path, &backup_path).map_err(|e| format!("backup rename failed: {e}"))?;
+    match fs::rename(&tmp_path, &final_path) {
+        Ok(()) => {
+            let _ = fs::remove_file(&backup_path);
+            Ok(true)
+        }
+        Err(e) => {
+            let _ = fs::rename(&backup_path, &final_path);
+            let _ = fs::remove_file(&tmp_path);
+            Err(format!("final rename failed: {e}"))
+        }
+    }
+}
+
 
 pub fn probe_video(path: &Path) -> VideoProbeResult {
     let path_str = path.to_string_lossy().into_owned();
@@ -1217,6 +2076,112 @@ pub fn poll_video_filmstrip() -> AsyncFilmstripResult {
             ok: false,
             frames: Vec::new(),
             error: None,
+        }
+    }
+}
+
+struct ProbeWorkerState {
+    latest_seq: u64,
+    busy: bool,
+    pending: Option<(u64, PathBuf)>,
+    latest_done: Option<AsyncVideoProbeResult>,
+}
+
+struct ProbeWorker {
+    pair: Arc<(Mutex<ProbeWorkerState>, Condvar)>,
+}
+
+static PROBE_WORKER: OnceLock<ProbeWorker> = OnceLock::new();
+
+fn probe_worker() -> &'static ProbeWorker {
+    PROBE_WORKER.get_or_init(|| {
+        let pair = Arc::new((
+            Mutex::new(ProbeWorkerState {
+                latest_seq: 0,
+                busy: false,
+                pending: None,
+                latest_done: None,
+            }),
+            Condvar::new(),
+        ));
+        let worker_pair = Arc::clone(&pair);
+        thread::spawn(move || {
+            let (lock, cvar) = &*worker_pair;
+            loop {
+                let task = {
+                    let Ok(mut st) = lock.lock() else {
+                        return;
+                    };
+                    while st.pending.is_none() {
+                        st = match cvar.wait(st) {
+                            Ok(guard) => guard,
+                            Err(_) => return,
+                        };
+                    }
+                    st.busy = true;
+                    st.pending.take()
+                };
+                if let Some((req_id, path)) = task {
+                    let res = probe_video(&path);
+                    if let Ok(mut st) = lock.lock() {
+                        st.busy = st.pending.is_some();
+                        let should_store = st
+                            .latest_done
+                            .as_ref()
+                            .is_none_or(|prev| req_id >= prev.request_id);
+                        if should_store {
+                            st.latest_done = Some(AsyncVideoProbeResult {
+                                ready: req_id >= st.latest_seq && !st.busy,
+                                in_flight: st.busy || req_id < st.latest_seq,
+                                request_id: req_id,
+                                result: Some(res),
+                            });
+                        }
+                    }
+                }
+            }
+        });
+        ProbeWorker { pair }
+    })
+}
+
+pub fn request_video_probe_async(input: &Path) -> AsyncRequestToken {
+    let worker = probe_worker();
+    let (lock, cvar) = &*worker.pair;
+    let Ok(mut st) = lock.lock() else {
+        return AsyncRequestToken { request_id: 0 };
+    };
+    st.latest_seq = st.latest_seq.saturating_add(1);
+    let seq = st.latest_seq;
+    st.busy = true;
+    st.pending = Some((seq, input.to_path_buf()));
+    cvar.notify_one();
+    AsyncRequestToken { request_id: seq }
+}
+
+pub fn poll_video_probe() -> AsyncVideoProbeResult {
+    let worker = probe_worker();
+    let (lock, _) = &*worker.pair;
+    let Ok(st) = lock.lock() else {
+        return AsyncVideoProbeResult {
+            ready: false,
+            in_flight: false,
+            request_id: 0,
+            result: None,
+        };
+    };
+    let in_flight = st.busy || st.pending.is_some();
+    if let Some(ref done) = st.latest_done {
+        let mut out = done.clone();
+        out.in_flight = in_flight || out.request_id < st.latest_seq;
+        out.ready = out.request_id >= st.latest_seq && !in_flight;
+        out
+    } else {
+        AsyncVideoProbeResult {
+            ready: false,
+            in_flight,
+            request_id: 0,
+            result: None,
         }
     }
 }
@@ -1800,6 +2765,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_h264_encoder_args_and_fx_overlay_rendering() {
+        assert_eq!(H264_ENCODER_CANDIDATES.last().copied(), Some("libx264"));
+        let amf = h264_encoder_args("h264_amf");
+        assert!(amf.windows(2).any(|w| w[0] == "-c:v" && w[1] == "h264_amf"));
+        assert!(amf.windows(2).any(|w| w[0] == "-pix_fmt" && w[1] == "yuv420p"));
+        let software = h264_encoder_args("libx264");
+        assert!(software.windows(2).any(|w| w[0] == "-c:v" && w[1] == "libx264"));
+        assert!(software.windows(2).any(|w| w[0] == "-preset" && w[1] == "ultrafast"));
+        let unknown = h264_encoder_args("unknown_codec");
+        assert_eq!(unknown[1], "libx264");
+
+        assert_eq!(format_key_badge("C", true, false, true, false), "Ctrl + Shift + C");
+        assert_eq!(format_key_badge("F5", false, true, false, false), "Alt + F5");
+        assert_eq!(format_key_badge(" A ", true, true, true, true), "Ctrl + Alt + Shift + Win + A");
+        assert_eq!(format_key_badge("", true, false, false, false), "Ctrl");
+
+        // Click ripple: only the ring band is blended, the center stays untouched.
+        let (w, h) = (100i32, 100i32);
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+        draw_ring_top_left(&mut buf, w, h, 50.0, 50.0, 20.0, 3.0, [0x5E, 0x3F, 0xF4, 255], 0.8);
+        let center_idx = ((50 * w + 50) * 4) as usize;
+        assert_eq!(&buf[center_idx..center_idx + 4], &[0, 0, 0, 0]);
+        let ring_idx = ((30 * w + 50) * 4) as usize;
+        assert!(buf[ring_idx] > 60 && buf[ring_idx + 1] > 40 && buf[ring_idx + 2] > 150);
+        assert_eq!(buf[ring_idx + 3], 255);
+        // Out-of-bounds centers and tiny buffers are handled defensively.
+        draw_ring_top_left(&mut buf, w, h, -50.0, 500.0, 10.0, 2.0, [255, 255, 255, 255], 1.0);
+        draw_ring_top_left(&mut [], w, h, 10.0, 10.0, 5.0, 1.0, [255, 255, 255, 255], 1.0);
+    }
+
+    #[test]
     fn test_even_dim_and_filter_builders() {
         assert_eq!(round_even_dim(101, 16), 100);
         assert_eq!(round_even_dim(5, 16), 16);
@@ -1860,6 +2856,31 @@ mod tests {
         assert!(overwritten.ends_with("clip_out.mp4"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_async_probe_result_serializes_nested_probe() {
+        let res = AsyncVideoProbeResult {
+            ready: true,
+            in_flight: false,
+            request_id: 7,
+            result: Some(VideoProbeResult {
+                ok: true,
+                path: "C:\\videos\\demo.mp4".to_owned(),
+                duration_sec: 4.5,
+                width: 1280,
+                height: 720,
+                file_size: 1024,
+                has_audio: true,
+                error: None,
+            }),
+        };
+        let value = serde_json::to_value(&res).expect("serialize async probe");
+        assert_eq!(value["requestId"], 7);
+        assert_eq!(value["ready"], true);
+        assert_eq!(value["inFlight"], false);
+        assert_eq!(value["result"]["durationSec"], 4.5);
+        assert_eq!(value["result"]["hasAudio"], true);
     }
 
     #[test]

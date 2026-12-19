@@ -115,7 +115,7 @@ export function createEditWindowOptions(
 export function createViewerWindowOptions(): WindowOptions {
   return {
     id: "gallery-viewer",
-    title: "PixWit · 超高速图片查看器与历史画廊",
+    title: "PixWit · 媒体查看器与历史画廊",
     kind: "normal",
     frame: "none",
     level: "normal",
@@ -131,7 +131,7 @@ export function createViewerWindowOptions(): WindowOptions {
     activate: true,
     closeOnEscape: false,
     defaultSize: { width: 1080, height: 720 },
-    minSize: { width: 720, height: 480 },
+    minSize: { width: 820, height: 600 },
     defaultPosition: "center",
   };
 }
@@ -150,8 +150,72 @@ export function createRecordingBarWindowOptions(): WindowOptions {
     movable: true,
     focusable: true,
     activate: false,
-    defaultSize: { width: 280, height: 42 },
+    defaultSize: { width: 430, height: 44 },
     defaultPosition: { x: 520, y: 18 },
+  };
+}
+
+/** Blinking recording frame placed `pad` points outside the captured rect so
+ * the border never appears inside recorded frames (WGC/GDI capture the region). */
+export function createRecordingFrameWindowOptions(
+  x: number,
+  y: number,
+  width: number,
+  height: number,
+): WindowOptions {
+  const pad = 5;
+  return {
+    id: "recording-frame",
+    title: "PixWit · 录制范围框",
+    kind: "overlay",
+    frame: "none",
+    level: "screenSaver",
+    transparent: true,
+    backdrop: "none",
+    shadow: false,
+    resizable: false,
+    movable: false,
+    focusable: false,
+    activate: false,
+    pointerEvents: "none",
+    closeOnEscape: false,
+    defaultPosition: { x: Math.round(x - pad), y: Math.round(y - pad) },
+    defaultSize: {
+      width: Math.max(48, Math.round(width + pad * 2)),
+      height: Math.max(48, Math.round(height + pad * 2)),
+    },
+  };
+}
+
+/** Transparent annotation overlay exactly over the recorded region. Starts
+ * click-through (`pointerEvents: "none"`) and is switched to `"auto"` while
+ * realtime annotation mode is active. */
+export function createRecordingAnnotationWindowOptions(
+  x: number,
+  y: number,
+  width: number,
+  height: number,
+): WindowOptions {
+  return {
+    id: "recording-annot",
+    title: "PixWit · 录制实时标注",
+    kind: "overlay",
+    frame: "none",
+    level: "floating",
+    transparent: true,
+    backdrop: "none",
+    shadow: false,
+    resizable: false,
+    movable: false,
+    focusable: false,
+    activate: false,
+    pointerEvents: "none",
+    closeOnEscape: false,
+    defaultPosition: { x: Math.round(x), y: Math.round(y) },
+    defaultSize: {
+      width: Math.max(32, Math.round(width)),
+      height: Math.max(32, Math.round(height)),
+    },
   };
 }
 
@@ -199,30 +263,6 @@ export function createScrollFrameOverlayWindowOptions(
     closeOnEscape: false,
     defaultPosition: { x: Math.round(x - pad), y: Math.round(y - pad) },
     defaultSize: { width: Math.max(48, Math.round(width + pad * 2)), height: Math.max(48, Math.round(height + pad * 2)) },
-  };
-}
-
-export function createMediaStudioWindowOptions(): WindowOptions {
-  return {
-    id: "media-studio",
-    title: "PixWit · 视频剪辑与 GIF",
-    kind: "normal",
-    frame: "none",
-    level: "normal",
-    transparent: true,
-    backdrop: "none",
-    shadow: false,
-    resizable: true,
-    movable: true,
-    minimizable: true,
-    maximizable: true,
-    closable: true,
-    focusable: true,
-    activate: true,
-    closeOnEscape: false,
-    defaultSize: { width: 920, height: 700 },
-    minSize: { width: 760, height: 600 },
-    defaultPosition: "center",
   };
 }
 

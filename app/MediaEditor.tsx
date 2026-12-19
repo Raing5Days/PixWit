@@ -1,9 +1,7 @@
-import { Image, PanResponder, Scroll, signal, Text, View } from "nsh";
+import { Image, PanResponder, Scroll, signal, Text, Video, View } from "nsh";
 import { Button, Input } from "nsh/base";
-import { isAvailable, Window } from "nsh/desktop";
 import { PixWitCore } from "pixwit-native";
 
-import closeIcon from "./assets/icons/close.svg";
 import { openFolderPicker } from "./FolderPickerWindow";
 import {
   buildDefaultOutputName,
@@ -57,6 +55,13 @@ interface AsyncFilmstripResult {
   error?: string | null;
 }
 
+interface AsyncVideoProbeResult {
+  ready: boolean;
+  inFlight: boolean;
+  requestId: number;
+  result?: VideoProbeResult | null;
+}
+
 interface ExportJobStatus {
   ok: boolean;
   active: boolean;
@@ -82,6 +87,7 @@ interface RangeSnapshot {
 
 const videoPath = signal<string>("");
 const probeInfo = signal<VideoProbeResult | null>(null);
+const probeLoading = signal<boolean>(false);
 
 const clipMode = signal<ClipMode>("keep");
 const startSecText = signal<string>("0.0");
@@ -106,24 +112,32 @@ const filmstripFrames = signal<FilmstripFrame[]>([]);
 const playheadSec = signal<number>(0);
 const isPlaying = signal<boolean>(false);
 const timelineWidth = signal<number>(680);
+const videoLoaded = signal<boolean>(false);
+const videoBuffering = signal<boolean>(false);
+const nativeVideoFailed = signal<boolean>(false);
 
-const studioStatus = signal<string>("选择或拖入视频文件（支持 MP4 / MKV / MOV / AVI / WebM）");
+const studioStatus = signal<string>("正在解析视频...");
 const studioError = signal<boolean>(false);
 const exportJob = signal<ExportJobStatus | null>(null);
-const isVideoDragOver = signal<boolean>(false);
 
 const undoHistory = signal<RangeSnapshot[]>([]);
 const redoHistory = signal<RangeSnapshot[]>([]);
 
 let frameSeekTimer: number | undefined;
+let nativeSeekTimer: number | undefined;
+let probePollTimer: number | undefined;
 let previewPollTimer: number | undefined;
 let filmstripPollTimer: number | undefined;
-let playbackTimer: number | undefined;
 let exportPollTimer: number | undefined;
 let activeDragTarget: "playhead" | "in" | "out" = "playhead";
+let activeProbeReqId = 0;
 let activePreviewReqId = 0;
 let activeFilmstripReqId = 0;
 let previewBusy = false;
+let lastLoopSeekTs = 0;
+let pendingNativeSeekSec: number | null = null;
+let editorVideoRef: { seek(seconds: number): void } | null = null;
+let editorExitHandler: ((path: string, timeSec: number) => void) | null = null;
 
 function parseJson<T>(raw: string, fallback: T): T {
   try {
@@ -131,23 +145,6 @@ function parseJson<T>(raw: string, fallback: T): T {
   } catch {
     return fallback;
   }
-}
-
-function extractVideoPath(uris: ReadonlyArray<string>): string | null {
-  for (const raw of uris) {
-    let candidate = raw.trim().replace(/^["']|["']$/g, "");
-    if (/^file:\/\//i.test(candidate)) {
-      try {
-        candidate = decodeURIComponent(candidate.replace(/^file:\/+/i, "")).replace(/\//g, "\\");
-      } catch {
-        continue;
-      }
-    }
-    if (/\.(mp4|mkv|mov|avi|webm)$/i.test(candidate)) {
-      return candidate;
-    }
-  }
-  return null;
 }
 
 function currentSnapshot(): RangeSnapshot {
@@ -203,6 +200,13 @@ function syncAutoOutputName() {
   outputName.set(buildDefaultOutputName(videoPath(), clipMode(), s, e, cs, ce));
 }
 
+function stopProbePollTimer() {
+  if (probePollTimer !== undefined) {
+    clearInterval(probePollTimer);
+    probePollTimer = undefined;
+  }
+}
+
 function stopPreviewPollTimer() {
   if (previewPollTimer !== undefined) {
     clearInterval(previewPollTimer);
@@ -217,11 +221,23 @@ function stopFilmstripPollTimer() {
   }
 }
 
+function stopExportPolling() {
+  if (exportPollTimer !== undefined) {
+    clearInterval(exportPollTimer);
+    exportPollTimer = undefined;
+  }
+}
+
 function stopMediaBackgroundPollers() {
   if (frameSeekTimer !== undefined) {
     clearTimeout(frameSeekTimer);
     frameSeekTimer = undefined;
   }
+  if (nativeSeekTimer !== undefined) {
+    clearTimeout(nativeSeekTimer);
+    nativeSeekTimer = undefined;
+  }
+  stopProbePollTimer();
   stopPreviewPollTimer();
   stopFilmstripPollTimer();
   previewBusy = false;
@@ -229,11 +245,6 @@ function stopMediaBackgroundPollers() {
 
 function stopPlayback() {
   isPlaying.set(false);
-  if (playbackTimer !== undefined) {
-    clearInterval(playbackTimer);
-    playbackTimer = undefined;
-  }
-  previewBusy = false;
 }
 
 function requestPreviewFrameNow(tSec: number) {
@@ -306,37 +317,108 @@ function requestFilmstripAsync(path: string, durationSec: number) {
   }, 100);
 }
 
+function performEditorSeek(sec: number) {
+  if (nativeVideoFailed()) {
+    requestPreviewFrameNow(sec);
+    return;
+  }
+  editorVideoRef?.seek(sec);
+}
+
+function flushEditorSeek(sec: number) {
+  if (nativeSeekTimer !== undefined) {
+    clearTimeout(nativeSeekTimer);
+    nativeSeekTimer = undefined;
+  }
+  performEditorSeek(sec);
+}
+
 function seekPlayhead(nextSec: number, immediate = false) {
   const dur = probeInfo()?.durationSec ?? 0;
   if (dur <= 0) return;
   const clamped = Math.max(0, Math.min(dur, Number(nextSec.toFixed(2))));
   playheadSec.set(clamped);
 
-  if (frameSeekTimer !== undefined) {
-    clearTimeout(frameSeekTimer);
-    frameSeekTimer = undefined;
+  if (nativeSeekTimer !== undefined) {
+    clearTimeout(nativeSeekTimer);
+    nativeSeekTimer = undefined;
   }
   if (immediate) {
-    requestPreviewFrameNow(clamped);
+    flushEditorSeek(clamped);
   } else {
-    frameSeekTimer = setTimeout(() => {
-      requestPreviewFrameNow(clamped);
+    nativeSeekTimer = setTimeout(() => {
+      nativeSeekTimer = undefined;
+      performEditorSeek(clamped);
     }, 55);
   }
 }
 
+function nativePlaybackReady(): boolean {
+  return Boolean(videoPath() && probeInfo()?.ok && !nativeVideoFailed());
+}
+
 function togglePlayback() {
   const dur = probeInfo()?.durationSec ?? 0;
-  if (dur <= 0.05) return;
+  if (dur <= 0.05 || !nativePlaybackReady()) return;
   if (isPlaying()) {
     stopPlayback();
     return;
   }
-  isPlaying.set(true);
-  playbackTimer = setInterval(() => {
-    if (previewBusy) {
-      return;
+  let next = playheadSec();
+  if (next >= dur - 0.05) {
+    next = 0;
+  }
+  const val = validateClipRange({
+    mode: clipMode(),
+    durationSec: dur,
+    startText: startSecText(),
+    endText: endSecText(),
+    cutStartText: cutStartText(),
+    cutEndText: cutEndText(),
+  });
+  if (val.ok) {
+    if (clipMode() === "keep") {
+      if (next < val.startSec || next >= val.endSec) next = val.startSec;
+    } else if (next >= val.cutStart && next < val.cutEnd) {
+      next = val.cutEnd;
     }
+  }
+  seekPlayhead(next, true);
+  isPlaying.set(true);
+}
+
+function handleNativeLoad(e: { duration: number; size: { width: number; height: number } }) {
+  videoLoaded.set(true);
+  videoBuffering.set(false);
+  nativeVideoFailed.set(false);
+  const duration = Number.isFinite(e.duration) && e.duration > 0 ? e.duration : probeInfo()?.durationSec ?? 0;
+  if (duration > 0) {
+    const current = probeInfo();
+    if (!current || Math.abs(current.durationSec - duration) > 0.05) {
+      probeInfo.set(
+        current
+          ? {
+              ...current,
+              durationSec: duration,
+              width: e.size?.width || current.width,
+              height: e.size?.height || current.height,
+            }
+          : current,
+      );
+    }
+  }
+  const desired = pendingNativeSeekSec ?? playheadSec();
+  pendingNativeSeekSec = null;
+  const clamped = duration > 0 ? Math.max(0, Math.min(duration, desired)) : Math.max(0, desired);
+  playheadSec.set(clamped);
+  editorVideoRef?.seek(clamped);
+}
+
+function handleNativeProgress(e: { currentTime: number; duration: number }) {
+  const dur = Number.isFinite(e.duration) && e.duration > 0 ? e.duration : probeInfo()?.durationSec ?? 0;
+  if (dur <= 0) return;
+  const nowT = Math.max(0, Math.min(dur, Number.isFinite(e.currentTime) ? e.currentTime : 0));
+  if (isPlaying()) {
     const val = validateClipRange({
       mode: clipMode(),
       durationSec: dur,
@@ -345,17 +427,46 @@ function togglePlayback() {
       cutStartText: cutStartText(),
       cutEndText: cutEndText(),
     });
-    let next = playheadSec() + 0.25;
-    if (clipMode() === "keep" && val.ok) {
-      if (next < val.startSec || next > val.endSec) next = val.startSec;
-    } else if (clipMode() === "cut_middle" && val.ok) {
-      if (next >= val.cutStart && next < val.cutEnd) next = val.cutEnd;
-      if (next > dur) next = 0;
-    } else if (next > dur) {
-      next = 0;
+    const now = Date.now();
+    if (val.ok && now - lastLoopSeekTs >= 280) {
+      if (clipMode() === "keep") {
+        if (nowT < val.startSec - 0.05) {
+          lastLoopSeekTs = now;
+          seekPlayhead(val.startSec, true);
+          return;
+        }
+        if (nowT >= val.endSec - 0.02) {
+          lastLoopSeekTs = now;
+          seekPlayhead(val.startSec, true);
+          return;
+        }
+      } else if (nowT >= val.cutStart && nowT < val.cutEnd - 0.01) {
+        lastLoopSeekTs = now;
+        seekPlayhead(val.cutEnd, true);
+        return;
+      }
     }
-    seekPlayhead(next, true);
-  }, 240);
+  }
+  playheadSec.set(Number(nowT.toFixed(2)));
+}
+
+function handleNativeEnd() {
+  stopPlayback();
+  const dur = probeInfo()?.durationSec ?? 0;
+  if (dur > 0) {
+    playheadSec.set(dur);
+  }
+}
+
+function handleNativeError(e: { message: string; code?: string }) {
+  stopPlayback();
+  videoLoaded.set(false);
+  videoBuffering.set(false);
+  nativeVideoFailed.set(true);
+  previewFrameUrl.set("");
+  studioError.set(false);
+  studioStatus.set(`原生播放器不可用（${e.code || e.message || "解码失败"}），已切换为静态帧预览`);
+  requestPreviewFrameNow(playheadSec());
 }
 
 function setInPointFromPlayhead() {
@@ -374,79 +485,139 @@ function setOutPointFromPlayhead() {
   syncAutoOutputName();
 }
 
-export function loadMediaFile(path: string) {
+function stopAllEditorWorkers() {
+  stopExportPolling();
+  stopMediaBackgroundPollers();
+  stopPlayback();
+  editorVideoRef = null;
+  pendingNativeSeekSec = null;
+  videoLoaded.set(false);
+  videoBuffering.set(false);
+}
+
+/**
+ * Loads a video into the embedded editor. Probing runs on the native probe worker
+ * and is polled asynchronously; ordinary playback stays on the native <Video>.
+ */
+export function prepareEditorSession(
+  path: string,
+  startTimeSec = 0,
+  onExit: ((path: string, timeSec: number) => void) | null = editorExitHandler,
+) {
   const trimmed = path.trim();
   if (!trimmed) return;
-  stopPlayback();
-  stopMediaBackgroundPollers();
+
+  stopAllEditorWorkers();
+  if (exportJob()?.active) {
+    const cancelled = parseJson<ExportJobStatus>(PixWitCore.cancelMediaExport(), {
+      ok: false,
+      active: false,
+      jobId: 0,
+      stage: "cancelled",
+      progress: 0,
+      etaSec: 0,
+      elapsedMs: 0,
+      outputPath: "",
+      outputSize: 0,
+      outputDurationSec: 0,
+      format: exportFormat(),
+      message: "正在取消导出...",
+    });
+    exportJob.set(cancelled);
+  }
+  editorExitHandler = onExit;
+
+  const split = splitFilePath(trimmed);
   videoPath.set(trimmed);
+  outputDir.set(split.dir);
   exportJob.set(null);
   studioError.set(false);
+  studioStatus.set("正在解析视频...");
+  probeInfo.set(null);
+  probeLoading.set(true);
+  nativeVideoFailed.set(false);
   previewFrameUrl.set("");
   previewError.set(null);
   filmstripFrames.set([]);
   undoHistory.set([]);
   redoHistory.set([]);
   outputNameEdited.set(false);
+  activePreviewReqId = 0;
+  activeFilmstripReqId = 0;
+  lastLoopSeekTs = 0;
+  const initialTime = Number.isFinite(startTimeSec) ? Math.max(0, startTimeSec) : 0;
+  pendingNativeSeekSec = initialTime;
+  playheadSec.set(initialTime);
 
-  const split = splitFilePath(trimmed);
-  if (!outputDir()) {
-    outputDir.set(split.dir);
-  } else {
-    // Default output dir stays aligned with newly picked source folder unless user explicitly moved it
-    outputDir.set(split.dir);
-  }
-
-  const probe = parseJson<VideoProbeResult>(PixWitCore.probeVideo(trimmed), {
-    ok: false,
-    path: trimmed,
-    durationSec: 0,
-    width: 0,
-    height: 0,
-    fileSize: 0,
-    hasAudio: false,
-    error: "视频解析失败",
-  });
-  probeInfo.set(probe);
-
-  if (probe.ok) {
-    startSecText.set("0.0");
-    endSecText.set(probe.durationSec.toFixed(1));
-    const midStart = Math.max(0.2, Number((probe.durationSec * 0.3).toFixed(1)));
-    const midEnd = Math.min(
-      Math.max(midStart + 0.2, Number((probe.durationSec * 0.6).toFixed(1))),
-      Math.max(0.3, Number((probe.durationSec - 0.15).toFixed(1))),
-    );
-    cutStartText.set(`${midStart.toFixed(1)}`);
-    cutEndText.set(`${midEnd.toFixed(1)}`);
-    playheadSec.set(0);
-    syncAutoOutputName();
-
-    studioError.set(false);
-    studioStatus.set("已就绪：可拖动时间轴或播放预览，确认区间后导出");
-
-    setTimeout(() => {
-      requestPreviewFrameNow(0);
-      requestFilmstripAsync(trimmed, probe.durationSec);
-    }, 10);
-  } else {
+  const tok = parseJson<AsyncRequestToken>(PixWitCore.requestVideoProbeAsync(trimmed), { requestId: 0 });
+  if (tok.requestId <= 0) {
+    probeLoading.set(false);
     studioError.set(true);
-    studioStatus.set(probe.error ?? "解析视频失败");
+    studioStatus.set("无法启动异步视频探测");
+    return;
   }
+  activeProbeReqId = tok.requestId;
+  stopProbePollTimer();
+  probePollTimer = setInterval(() => {
+    const res = parseJson<AsyncVideoProbeResult>(PixWitCore.pollVideoProbe(), {
+      ready: false,
+      inFlight: false,
+      requestId: 0,
+      result: null,
+    });
+    if (res.requestId < activeProbeReqId) {
+      return;
+    }
+    if (!res.ready || res.inFlight) {
+      return;
+    }
+    stopProbePollTimer();
+    probeLoading.set(false);
+
+    const probe = res.result ?? {
+      ok: false,
+      path: trimmed,
+      durationSec: 0,
+      width: 0,
+      height: 0,
+      fileSize: 0,
+      hasAudio: false,
+      error: "视频解析失败",
+    };
+    probeInfo.set(probe);
+    if (probe.ok) {
+      startSecText.set("0.0");
+      endSecText.set(probe.durationSec.toFixed(1));
+      const midStart = Math.max(0.2, Number((probe.durationSec * 0.3).toFixed(1)));
+      const midEnd = Math.min(
+        Math.max(midStart + 0.2, Number((probe.durationSec * 0.6).toFixed(1))),
+        Math.max(0.3, Number((probe.durationSec - 0.15).toFixed(1))),
+      );
+      cutStartText.set(`${midStart.toFixed(1)}`);
+      cutEndText.set(`${midEnd.toFixed(1)}`);
+      const resumed = Math.max(0, Math.min(probe.durationSec, initialTime));
+      pendingNativeSeekSec = resumed;
+      playheadSec.set(resumed);
+      syncAutoOutputName();
+      studioError.set(false);
+      studioStatus.set("已就绪：可拖动时间轴或播放预览，确认区间后导出");
+
+      setTimeout(() => {
+        if (videoPath() !== trimmed) return;
+        requestFilmstripAsync(trimmed, probe.durationSec);
+      }, 10);
+    } else {
+      studioError.set(true);
+      studioStatus.set(probe.error ?? "解析视频失败");
+    }
+  }, 50);
 }
 
 function handlePickVideo() {
   openVideoPicker({
     initialPath: splitFilePath(videoPath()).dir,
-    onSelect: (chosen) => loadMediaFile(chosen),
+    onSelect: (chosen) => prepareEditorSession(chosen, 0, editorExitHandler),
   });
-}
-
-function stopExportPolling() {
-  if (exportPollTimer !== undefined) {
-    clearInterval(exportPollTimer);
-    exportPollTimer = undefined;
-  }
 }
 
 function handleStartExport() {
@@ -544,7 +715,84 @@ function formatFileSize(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
-export function MediaStudioWindow() {
+/**
+ * Clears every editor timer/poller and detaches the mounted player.
+ * Leaving the editor cancels any active export so playback mode never keeps
+ * background work running.
+ */
+export function cleanupEditorSession(cancelExportIfBusy = true) {
+  if (cancelExportIfBusy && exportJob()?.active) {
+    try {
+      PixWitCore.cancelMediaExport();
+    } catch {
+      // Best effort: the native side owns job teardown.
+    }
+  }
+  stopAllEditorWorkers();
+  editorExitHandler = null;
+  activeProbeReqId = 0;
+  activePreviewReqId = 0;
+  activeFilmstripReqId = 0;
+  previewBusy = false;
+  probeLoading.set(false);
+  isPlaying.set(false);
+}
+
+function exitMediaEditor() {
+  const path = videoPath();
+  const time = playheadSec();
+  const handler = editorExitHandler;
+  cleanupEditorSession(true);
+  handler?.(path, time);
+}
+
+/** Handles editor shortcuts from the viewer root while edit mode is active. */
+export function handleEditorKeyDown(e: {
+  key: string;
+  modifiers: { control?: boolean; platform?: boolean; alt?: boolean; shift?: boolean };
+}): boolean {
+  const mod = Boolean(e.modifiers?.control || e.modifiers?.platform);
+  const k = e.key;
+  if (k === "Escape") {
+    exitMediaEditor();
+    return true;
+  }
+  if (k === " " || k === "Space") {
+    togglePlayback();
+    return true;
+  }
+  if (k === "ArrowLeft") {
+    seekPlayhead(playheadSec() - 1, true);
+    return true;
+  }
+  if (k === "ArrowRight") {
+    seekPlayhead(playheadSec() + 1, true);
+    return true;
+  }
+  if (k === "i" || k === "I") {
+    setInPointFromPlayhead();
+    return true;
+  }
+  if (k === "o" || k === "O") {
+    setOutPointFromPlayhead();
+    return true;
+  }
+  if (k === "Enter" && !exportJob()?.active && probeInfo()?.ok) {
+    handleStartExport();
+    return true;
+  }
+  if (mod && (k === "z" || k === "Z")) {
+    handleUndoRange();
+    return true;
+  }
+  if (mod && (k === "y" || k === "Y")) {
+    handleRedoRange();
+    return true;
+  }
+  return false;
+}
+
+export function MediaEditorPanel() {
   const p = () => probeInfo();
   const dur = () => (p()?.ok ? p()!.durationSec : 0);
   const split = () => splitFilePath(videoPath());
@@ -644,7 +892,7 @@ export function MediaStudioWindow() {
       updateBoundaryFromX(e.locationX);
     },
     onPanResponderRelease: () => {
-      requestPreviewFrameNow(playheadSec());
+      flushEditorSeek(playheadSec());
     },
   });
 
@@ -655,137 +903,77 @@ export function MediaStudioWindow() {
     return Math.round(Math.max(0, Math.min(w, (sec / total) * w)));
   };
 
-  const closeStudio = () => {
-    stopPlayback();
-    stopMediaBackgroundPollers();
-    if (isBusy()) {
-      handleCancelExport();
-      return;
-    }
-    if (isAvailable) Window.get("media-studio")?.close();
-  };
-
   return (
     <View style={{ flex: 1 }}>
       {(() => {
         const M = getTheme();
         return (
           <View
-            focusable
-      onFileDragEnter={() => isVideoDragOver.set(true)}
-      onFileDragLeave={() => isVideoDragOver.set(false)}
-      onFileDrop={(e) => {
-        isVideoDragOver.set(false);
-        const v = extractVideoPath(e.uris);
-        if (v) loadMediaFile(v);
-      }}
-      onKeyDown={(e) => {
-        const mod = e.modifiers.control || e.modifiers.platform;
-        if (e.key === "Escape") {
-          if (isBusy()) {
-            handleCancelExport();
-          } else {
-            stopPlayback();
-            stopMediaBackgroundPollers();
-            if (isAvailable) Window.get("media-studio")?.close();
-          }
-          return;
-        }
-        if (e.key === " " || e.key === "Space") {
-          togglePlayback();
-          return;
-        }
-        if (e.key === "ArrowLeft") {
-          seekPlayhead(playheadSec() - 0.2, true);
-          return;
-        }
-        if (e.key === "ArrowRight") {
-          seekPlayhead(playheadSec() + 0.2, true);
-          return;
-        }
-        if (e.key === "i" || e.key === "I") {
-          setInPointFromPlayhead();
-          return;
-        }
-        if (e.key === "o" || e.key === "O") {
-          setOutPointFromPlayhead();
-          return;
-        }
-        if (e.key === "Enter" && !isBusy() && p()?.ok) {
-          handleStartExport();
-          return;
-        }
-        if (mod && (e.key === "z" || e.key === "Z")) {
-          handleUndoRange();
-          return;
-        }
-        if (mod && (e.key === "y" || e.key === "Y")) {
-          handleRedoRange();
-        }
-      }}
-      style={{
-        flex: 1,
-        backgroundColor: M.bgCanvas,
-        borderRadius: 12,
-        borderCurve: "continuous",
-        borderWidth: isVideoDragOver() ? 2 : 1,
-        borderColor: isVideoDragOver() ? M.accentHover : M.borderHairline,
-        overflow: "hidden",
-      }}
-    >
-      {/* 1. 无边框暗色标题栏 */}
-      <View
-        desktop={{ windowDrag: true }}
-        style={{
-          height: 40,
-          backgroundColor: M.bgBar,
-          borderBottomWidth: 1,
-          borderBottomColor: "rgba(255, 255, 255, 0.06)",
-          paddingLeft: 16,
-          paddingRight: 10,
-          flexDirection: "row",
-          alignItems: "center",
-          justifyContent: "space-between",
-        }}
-      >
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-          <Image src={M.brandIcon} style={{ width: 16, height: 16 }} />
-          <Text style={{ color: M.textPrimary, fontSize: 13, fontWeight: "600" }}>视频剪辑与 GIF</Text>
-          <Text style={{ color: M.textMuted, fontSize: 11 }}>Space 播放 · I/O 设点 · Enter 导出</Text>
-        </View>
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-          <Button
-            onPress={() => {
-              if (isAvailable) Window.get("media-studio")?.minimize();
+            style={{
+              flex: 1,
+              backgroundColor: M.bgCanvas,
+              overflow: "hidden",
             }}
-            accessibilityLabel="最小化"
-            hoverStyle={{ backgroundColor: M.ghostHover }}
-            style={{ width: 26, height: 26, borderRadius: 6, alignItems: "center", justifyContent: "center" }}
           >
-            <Text style={{ color: M.textSecondary, fontSize: 12 }}>─</Text>
-          </Button>
-          <Button
-            onPress={closeStudio}
-            accessibilityLabel="关闭视频剪辑"
-            hoverStyle={{ backgroundColor: M.dangerHover }}
-            style={{ width: 26, height: 26, borderRadius: 6, alignItems: "center", justifyContent: "center" }}
-          >
-            <Image src={closeIcon} style={{ width: 10, height: 10, tintColor: M.textSecondary }} />
-          </Button>
-        </View>
-      </View>
+            {/* 1. 内嵌编辑器顶栏（窗口 chrome 由查看器统一提供） */}
+            <View
+              style={{
+                height: 38,
+                backgroundColor: M.bgBar,
+                borderBottomWidth: 1,
+                borderBottomColor: "rgba(255, 255, 255, 0.06)",
+                paddingLeft: 12,
+                paddingRight: 14,
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 10,
+              }}
+            >
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexShrink: 1 }}>
+                <Button
+                  onPress={exitMediaEditor}
+                  accessibilityLabel="返回查看"
+                  hoverStyle={{ backgroundColor: M.ghostHover }}
+                  style={{
+                    height: 26,
+                    paddingLeft: 8,
+                    paddingRight: 8,
+                    borderRadius: 6,
+                    backgroundColor: M.bgCard,
+                    borderWidth: 1,
+                    borderColor: M.borderHairline,
+                    justifyContent: "center",
+                  }}
+                >
+                  <Text style={{ color: M.textPrimary, fontSize: 11.5 }}>← 返回查看</Text>
+                </Button>
+                <Text style={{ color: M.textPrimary, fontSize: 12.5, fontWeight: "600" }}>视频编辑器</Text>
+                <Text
+                  style={{
+                    color: M.textMuted,
+                    fontSize: 11,
+                    numberOfLines: 1,
+                    textOverflow: "ellipsis",
+                  }}
+                >
+                  {split().fileName}
+                </Text>
+              </View>
+              <Text style={{ color: M.textMuted, fontSize: 11 }}>Space 播放 · I/O 设点 · Enter 导出 · Esc 返回</Text>
+            </View>
 
-      <Scroll
-        style={{ flex: 1 }}
-        contentStyle={{ padding: 16, gap: 12 }}
-      >
+            <Scroll
+              style={{ flex: 1 }}
+              contentStyle={{ padding: 16, gap: 12 }}
+            >
         {/* 2. 输入文件信息条（文件名主标题 + 紧凑规格标签） */}
         <View
           style={{
             backgroundColor: M.bgSurface,
             borderRadius: 10,
             borderWidth: 1,
-            borderColor: isVideoDragOver() ? M.accentHover : M.borderHairline,
+            borderColor: M.borderHairline,
             paddingLeft: 14,
             paddingRight: 12,
             paddingTop: 10,
@@ -831,7 +1019,7 @@ export function MediaStudioWindow() {
                 textOverflow: "ellipsis-middle",
               }}
             >
-              {split().dir || "支持 MP4 / MKV / MOV / AVI / WebM"}
+              {split().dir || "支持 MP4 / M4V / MKV / MOV / AVI / WebM"}
             </Text>
           </View>
 
@@ -895,15 +1083,76 @@ export function MediaStudioWindow() {
               alignItems: "center",
               justifyContent: "center",
               padding: 6,
+              position: "relative",
             }}
           >
-            {previewFrameUrl() ? (
+            {probeLoading() ? (
+              <Text style={{ color: M.textMuted, fontSize: 12 }}>正在解析视频...</Text>
+            ) : videoPath() && p()?.ok && !nativeVideoFailed() ? (
+              <Video
+                ref={(node) => {
+                  editorVideoRef = node;
+                }}
+                src={videoPath()}
+                paused={!isPlaying()}
+                progressUpdateInterval={100}
+                style={{ width: "100%", height: "100%", objectFit: "contain" }}
+                onLoadStart={() => videoLoaded.set(false)}
+                onLoad={handleNativeLoad}
+                onProgress={handleNativeProgress}
+                onError={handleNativeError}
+                onEnd={handleNativeEnd}
+                onBuffer={(e) => videoBuffering.set(Boolean(e?.isBuffering))}
+              />
+            ) : previewFrameUrl() ? (
               <Image src={previewFrameUrl()} style={{ width: "100%", height: "100%", objectFit: "contain" }} />
             ) : (
-              <Text style={{ color: previewError() ? M.dangerText : M.textMuted, fontSize: 12 }}>
-                {previewError() ?? (videoPath() ? "正在提取视频预览帧..." : "拖入或选择视频后可在此实时预览画面")}
-              </Text>
+              <View style={{ alignItems: "center", justifyContent: "center", gap: 8 }}>
+                <Text style={{ color: previewError() ? M.dangerText : M.textMuted, fontSize: 12 }}>
+                  {previewError() ??
+                    (nativeVideoFailed()
+                      ? "原生播放器无法解码该视频，已切换为静态帧预览"
+                      : videoPath() && p()?.ok
+                        ? "正在准备视频画面..."
+                        : "拖入或选择视频后可在此实时预览画面")}
+                </Text>
+                {nativeVideoFailed() && videoPath() ? (
+                  <Button
+                    onPress={() => PixWitCore.openFileInOs(videoPath())}
+                    hoverStyle={{ backgroundColor: M.ghostHover }}
+                    style={{
+                      height: 26,
+                      paddingLeft: 10,
+                      paddingRight: 10,
+                      borderRadius: 6,
+                      backgroundColor: M.bgCard,
+                      borderWidth: 1,
+                      borderColor: M.borderHairline,
+                      justifyContent: "center",
+                    }}
+                  >
+                    <Text style={{ color: M.textPrimary, fontSize: 11.5 }}>用系统播放器打开</Text>
+                  </Button>
+                ) : null}
+              </View>
             )}
+            {isPlaying() && videoBuffering() && !nativeVideoFailed() ? (
+              <View
+                style={{
+                  position: "absolute",
+                  left: 12,
+                  bottom: 10,
+                  paddingLeft: 8,
+                  paddingRight: 8,
+                  paddingTop: 3,
+                  paddingBottom: 3,
+                  borderRadius: 6,
+                  backgroundColor: "rgba(0, 0, 0, 0.62)",
+                }}
+              >
+                <Text style={{ color: M.textPrimary, fontSize: 11 }}>缓冲中...</Text>
+              </View>
+            ) : null}
           </View>
 
           {/* 播放与快速定标控制条 */}
@@ -923,7 +1172,7 @@ export function MediaStudioWindow() {
             <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
               <Button
                 onPress={togglePlayback}
-                disabled={!p()?.ok}
+                disabled={!nativePlaybackReady()}
                 hoverStyle={{ backgroundColor: M.ghostHover }}
                 style={{
                   height: 26,
@@ -934,10 +1183,11 @@ export function MediaStudioWindow() {
                   borderWidth: 1,
                   borderColor: isPlaying() ? M.borderViolet : M.borderHairline,
                   justifyContent: "center",
+                  opacity: nativePlaybackReady() ? 1 : 0.45,
                 }}
               >
                 <Text style={{ color: M.textPrimary, fontSize: 11.5, fontWeight: "600" }}>
-                  {isPlaying() ? "暂停" : "播放预览"}
+                  {nativeVideoFailed() ? "播放不可用" : !nativePlaybackReady() ? "等待解析" : isPlaying() ? "暂停" : "播放预览"}
                 </Text>
               </Button>
               <Button
@@ -1622,7 +1872,7 @@ export function MediaStudioWindow() {
               </Button>
               {job()!.format === "mp4" ? (
                 <Button
-                  onPress={() => loadMediaFile(job()!.outputPath)}
+                  onPress={() => prepareEditorSession(job()!.outputPath, 0, editorExitHandler)}
                   hoverStyle={{ backgroundColor: M.ghostHover }}
                   style={{ height: 28, paddingLeft: 10, paddingRight: 10, borderRadius: 6, backgroundColor: M.accentSoft, borderWidth: 1, borderColor: M.borderViolet, justifyContent: "center" }}
                 >

@@ -76,6 +76,7 @@
 - **窗口探测与剪贴板去重**：
   - 窗口自动探测需通过 `DwmGetWindowAttribute(DWMWA_EXTENDED_FRAME_BOUNDS)` 获取真实可见边框，避免 Win10/11 阴影外框偏移。
   - 复制菜单响应慢与重复写入问题，在 Rust 侧通过 `CF_DIB` + `GetClipboardSequenceNumber()` 指纹比对直接去重，并用后台 `std::thread` 异步写入 PNG 历史。
+- **控件探测（UIA/MSAA）性能**：截图 overlay 的鼠标事件回调严禁同步调用 UIA/MSAA 等跨进程 COM 遍历；统一走 Rust 后台线程 + latest-wins 请求 + 前端轻量轮询（`request_ui_probe` / `poll_ui_probe`）。`PixWitCore::probe_ui_controls` 同步 FFI 导出已移除，防止 UI 线程误用（内部 `ui_probe::probe_ui_controls` 仅供后台工作线程与单测使用）；异步化只解决 UI 线程阻塞，若悬停高亮仍迟滞，属于 UIA 单次探测耗时本身，需单独排查遍历成本、sibling 数量、MSAA 回退与缓存策略。
 - **预览图竞态规避**：`<Image>` 预览使用纯 Rust（`flate2` + `crc32fast` + RFC 4648 Base64）在内存中直接生成 `data:image/png;base64,...`，规避临时文件尚未落盘或路径缓存导致的白屏/旧图闪烁。
 
 ---
@@ -98,3 +99,28 @@
   2. **图标规范**：从旧工程迁出的 SVG 必须将非 `none` 的描边/填充归一化为 `#FFFFFF`，交由 NSH `tintColor` 动态染色，否则图标会保持黑色在暗底隐身。
   3. **手势不互咬**：全屏选区遮罩的确认/取消浮条必须与 `PanResponder` 抓手**分离为兄弟节点**，防止点击按钮被拖拽手势拦截。
   4. **就地浮窗与贴图克制**：编辑窗宽度锁定 `minWidth >= 440px`，采用单行 SVG 工具栏 + 渐进式展开二级样式条（粗细/颜色/文字输入框）；贴图窗默认零边框，仅鼠标悬停时显示顶部缩放/透明度/复制/保存/关闭控制条。
+
+---
+
+## 7. NSH Windows 原生 `<Video>` 避坑
+
+- **现象**：视频查看器一直停在「正在加载视频...」，但 `onLoad` 实际已成功带回 duration/size。根因是 `<Video>` 的 `src` 与渲染分支依赖了频繁变化的画廊信号（`galleryItems()` / `selectedIndex()` / `currentIsVideo()`）：加载成功回调里回写画廊元数据会重新求值 `src`/分支，触发 Windows Media Foundation 重新打开媒体，紧接着 `onLoadStart` 把 `viewerVideoLoaded` 置回 `false`，形成约 150ms 一次的重载死循环。
+- **解法**：
+  1. 用独立稳定信号（`viewerVideoSrc` / `viewerShowsVideo`）驱动 `<Video src>` 与视频/图片分支，不依赖画廊数组或选中索引；仅在切换媒体时显式更新，画廊元数据更新不再触碰视频源。
+  2. `onLoad` 回调保持幂等：宽高/时长确有变化才回写 `galleryItems`，且仅当恢复位置 > 0 时才 `seek`，避免 `seek(0)` 触发额外加载。
+  3. `onLoadStart` 仍重置 `viewerVideoLoaded(false)` 以支持重试/切项，但前提是源与分支稳定；本地绝对路径（含中文/空格）配合 `fs.read: ["/"]` 可直接播放，无需手动转 `file://`。
+
+---
+
+## 8. 开发宿主与正式运行时的文件关联差异（Windows）
+
+- **现象**：在 `nsh run` 开发实例中把图片/视频后缀关联到当前程序后，从资源管理器「打开方式 → PixWit」实际打开文件，会弹出 Windows Terminal/控制台窗口并打印 `WARN nsh_windows_host unknown argument <path>`，同时还额外启动一个独立开发宿主窗口。
+- **根因**：
+  1. `nsh-windows-host` 开发宿主是控制台子系统（没有 `#![windows_subsystem = "windows"]`），所以 Explorer/第三方文件管理器直接拉起它必然创建控制台。
+  2. 开发宿主的 `main()` 只解析 `--dev-server`/`--bundle` 等宿主参数，不读取打包 `nsh/app.json` 里的 `singleInstance` 与 `fileTypes`，会把 `%1` 文件路径当作未知参数忽略，然后连接到默认 dev server 再启动一个实例。
+  3. 正式包 `PixWit.exe`（`nsh-windows-app`，`windows_subsystem = "windows"`）才会读取 `singleInstance`，通过 `Local\nsh-app-<id>` 互斥量与 `WM_COPYDATA` 将第二次启动参数转给首个实例；无控制台窗口。
+- **解法（当前实现）**：
+  1. `assoc.rs` 在 `is_dev_host_exe(exe_path)` 时不再把调试宿主路径写入关联命令；改为生成 `%LOCALAPPDATA%\PixWit\dev-open-bridge.vbs`，注册 `"<SystemRoot>\System32\wscript.exe" //nologo "<script>" "%1"`。
+  2. VBS 先通过 WMI 检查当前开发宿主进程是否在跑；不在则提示先执行 `nsh run`，否则原子写入 `%LOCALAPPDATA%\PixWit\open_queue\<stamp>_<rand>.txt`（UTF-16LE），由运行中实例的 180ms `takePendingOpenFile()` 轮询消费并调用 `openImageFileInViewer`。
+  3. `take_pending_open_file` 兼容 UTF-8 与带 BOM 的 UTF-16LE/BE，桥接脚本无需引入额外依赖；正式包模式仍注册 `"<PixWit.exe>" "%1"` 并保持单实例转发。
+- **实测**：开发模式用 `wscript` 命令打开测试 MP4，无新宿主进程、无控制台窗口/警告，现有实例日志出现 `ipcPendingOpen`/`openImageFileInViewer` 且视频查看器正常显示；`nsh check` 与 `nsh test`（含新增桥接命令/UTF-16 解码单测）通过。

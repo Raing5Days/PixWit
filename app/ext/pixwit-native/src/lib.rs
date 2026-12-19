@@ -26,9 +26,14 @@ mod assoc;
 mod gallery;
 mod gdiplus_jpeg;
 mod media;
+mod media_kinds;
 mod ocr;
+mod recording_clock;
 mod scroll_capture;
 mod theme_icon;
+mod ui_probe;
+mod wasapi_audio;
+mod wgc_capture;
 
 /// Exports `PixWitCore` to `App.tsx` via `import { PixWitCore } from "pixwit-native"`.
 #[native_module("pixwit-native")]
@@ -150,6 +155,10 @@ pub struct AppSettings {
     pub record_fps: i32,
     #[serde(default = "default_show_capsule")]
     pub show_floating_capsule: bool,
+    #[serde(default = "default_record_system_audio")]
+    pub record_system_audio: bool,
+    #[serde(default = "default_record_mic_audio")]
+    pub record_mic_audio: bool,
     #[serde(default = "default_theme_id")]
     pub theme_id: String,
 }
@@ -166,6 +175,14 @@ fn default_show_capsule() -> bool {
     true
 }
 
+fn default_record_system_audio() -> bool {
+    true
+}
+
+fn default_record_mic_audio() -> bool {
+    true
+}
+
 fn default_theme_id() -> String {
     "violet".to_owned()
 }
@@ -177,6 +194,8 @@ impl Default for AppSettings {
             auto_copy_on_capture: true,
             record_fps: 30,
             show_floating_capsule: true,
+            record_system_audio: true,
+            record_mic_audio: true,
             theme_id: default_theme_id(),
         }
     }
@@ -219,6 +238,8 @@ pub fn save_app_settings_to_path(path: &Path, settings: &AppSettings) -> Result<
         auto_copy_on_capture: settings.auto_copy_on_capture,
         record_fps: settings.record_fps.clamp(10, 60),
         show_floating_capsule: settings.show_floating_capsule,
+        record_system_audio: settings.record_system_audio,
+        record_mic_audio: settings.record_mic_audio,
         theme_id: theme_icon::normalize_theme_id(&settings.theme_id).to_owned(),
     };
     let json = serde_json::to_string_pretty(&normalized).map_err(|e| format!("序列化设置失败: {e}"))?;
@@ -2120,6 +2141,7 @@ struct VideoFileEntry {
     name: String,
     path: String,
     file_size: u64,
+    modified_ts: i64,
 }
 
 #[derive(Serialize)]
@@ -2134,12 +2156,7 @@ struct ListVideoEntriesResult {
 }
 
 fn is_supported_video_file(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    lower.ends_with(".mp4")
-        || lower.ends_with(".mkv")
-        || lower.ends_with(".mov")
-        || lower.ends_with(".avi")
-        || lower.ends_with(".webm")
+    crate::media_kinds::is_video_name(name)
 }
 
 fn list_video_entries_for_path(raw_path: &str) -> ListVideoEntriesResult {
@@ -2182,11 +2199,19 @@ fn list_video_entries_for_path(raw_path: &str) -> ListVideoEntriesResult {
             if !is_supported_video_file(&name) {
                 continue;
             }
-            let file_size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            let metadata = entry.metadata().ok();
+            let file_size = metadata.as_ref().map(|m| m.len()).unwrap_or(0);
+            let modified_ts = metadata
+                .as_ref()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
             videos.push(VideoFileEntry {
                 name,
                 path: entry.path().to_string_lossy().into_owned(),
                 file_size,
+                modified_ts,
             });
         }
         videos.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
@@ -3014,6 +3039,110 @@ impl PixWitCore {
         .unwrap_or_default()
     }
 
+    /// Crops the current sticky capture in physical pixel coordinates (top-left origin),
+    /// pushing the pre-crop buffer onto the undo stack so the crop is reversible.
+    pub fn crop_current_pin(x: i32, y: i32, width: i32, height: i32) -> String {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct PinCropResult {
+            ok: bool,
+            preview_url: String,
+            width: i32,
+            height: i32,
+            undo_depth: usize,
+            elapsed_ms: f64,
+            message: String,
+        }
+        let t0 = Instant::now();
+        let mut guard = match capture_state().lock() {
+            Ok(g) => g,
+            Err(_) => {
+                return serde_json::to_string(&PinCropResult {
+                    ok: false,
+                    preview_url: String::new(),
+                    width: 0,
+                    height: 0,
+                    undo_depth: 0,
+                    elapsed_ms: 0.0,
+                    message: "内部状态锁异常".to_owned(),
+                })
+                .unwrap_or_default();
+            }
+        };
+        let Some(state) = guard.as_mut() else {
+            return serde_json::to_string(&PinCropResult {
+                ok: false,
+                preview_url: String::new(),
+                width: 0,
+                height: 0,
+                undo_depth: 0,
+                elapsed_ms: 0.0,
+                message: "尚无贴图内容".to_owned(),
+            })
+            .unwrap_or_default();
+        };
+        let snapshot = state.bgra_bottom_up.clone();
+        match crop_bgra_bottom_up(
+            state.width,
+            state.height,
+            &state.bgra_bottom_up,
+            x,
+            y,
+            width,
+            height,
+        ) {
+            Ok((crop_w, crop_h, cropped)) => {
+                let undo_depth = if let Ok(mut stack) = undo_stack().lock() {
+                    if stack.len() >= MAX_UNDO_DEPTH {
+                        stack.remove(0);
+                    }
+                    stack.push(snapshot);
+                    stack.len()
+                } else {
+                    0
+                };
+                state.width = crop_w;
+                state.height = crop_h;
+                state.bgra_bottom_up = cropped;
+                state.modified = true;
+                let preview_url =
+                    encode_preview_data_url(crop_w, crop_h, &state.bgra_bottom_up).unwrap_or_default();
+                serde_json::to_string(&PinCropResult {
+                    ok: true,
+                    preview_url,
+                    width: crop_w,
+                    height: crop_h,
+                    undo_depth,
+                    elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                    message: format!("已裁剪为 {crop_w}×{crop_h}"),
+                })
+                .unwrap_or_default()
+            }
+            Err(err) => serde_json::to_string(&PinCropResult {
+                ok: false,
+                preview_url: String::new(),
+                width: state.width,
+                height: state.height,
+                undo_depth: 0,
+                elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                message: err,
+            })
+            .unwrap_or_default(),
+        }
+    }
+
+    /// Queues a background UIA/MSAA control probe; the UI thread never blocks on COM traversal.
+    pub fn request_ui_probe(hwnd: f64, screen_x: i32, screen_y: i32) -> String {
+        let hwnd_usize = if hwnd.is_finite() && hwnd > 0.0 { hwnd as usize } else { 0 };
+        serde_json::to_string(&ui_probe::request_ui_probe(hwnd_usize, screen_x, screen_y))
+            .unwrap_or_default()
+    }
+
+    /// Polls the latest completed background control probe.
+    pub fn poll_ui_probe() -> String {
+        serde_json::to_string(&ui_probe::poll_ui_probe()).unwrap_or_default()
+    }
+
     /// Undoes the last annotation step from the undo stack.
     pub fn undo_annotation() -> String {
         let t0 = Instant::now();
@@ -3558,9 +3687,18 @@ impl PixWitCore {
         win32::write_text_to_clipboard(&text).is_ok()
     }
 
-    /// Starts Win32 GDI -> FFmpeg rawvideo MP4 recording for `(x, y, width, height)` at `fps`.
-    pub fn start_recording(x: i32, y: i32, width: i32, height: i32, fps: i32) -> String {
-        let res = media::start_recording(x, y, width, height, fps);
+    /// Starts WGC/GDI -> FFmpeg rawvideo MP4 recording for `(x, y, width, height)` at `fps`,
+    /// optionally muxing WASAPI loopback (`system_audio`) and microphone (`mic_audio`).
+    pub fn start_recording(
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        fps: i32,
+        system_audio: bool,
+        mic_audio: bool,
+    ) -> String {
+        let res = media::start_recording(x, y, width, height, fps, system_audio, mic_audio);
         serde_json::to_string(&res).unwrap_or_default()
     }
 
@@ -3570,9 +3708,24 @@ impl PixWitCore {
         serde_json::to_string(&res).unwrap_or_default()
     }
 
-    /// Stops recording and finalizes the output MP4 file.
+    /// Stops recording and starts background finalization (join capture threads,
+    /// flush audio and mux the MP4). Returns immediately; poll
+    /// `pollRecordingFinalize` for the saved file result.
     pub fn stop_recording() -> String {
         let res = media::stop_recording();
+        serde_json::to_string(&res).unwrap_or_default()
+    }
+
+    /// Blocking stop used on application quit so the recording is finalized
+    /// before the process exits.
+    pub fn stop_recording_blocking() -> String {
+        let res = media::stop_recording_blocking();
+        serde_json::to_string(&res).unwrap_or_default()
+    }
+
+    /// Polls background recording finalization status.
+    pub fn poll_recording_finalize() -> String {
+        let res = media::poll_recording_finalize();
         serde_json::to_string(&res).unwrap_or_default()
     }
 
@@ -3586,6 +3739,17 @@ impl PixWitCore {
     pub fn probe_video(path: String) -> String {
         let res = media::probe_video(std::path::Path::new(path.trim()));
         serde_json::to_string(&res).unwrap_or_default()
+    }
+
+    /// Queues a non-blocking background ffprobe metadata parse (latest request wins).
+    pub fn request_video_probe_async(path: String) -> String {
+        let res = media::request_video_probe_async(std::path::Path::new(path.trim()));
+        serde_json::to_string(&res).unwrap_or_default()
+    }
+
+    /// Polls background video probe status and its latest completed result.
+    pub fn poll_video_probe() -> String {
+        serde_json::to_string(&media::poll_video_probe()).unwrap_or_default()
     }
 
     /// Trims head/tail or removes a middle segment from a video file using `ffmpeg.exe`.
@@ -3900,6 +4064,8 @@ impl PixWitCore {
             auto_copy_on_capture: bool,
             record_fps: i32,
             show_floating_capsule: bool,
+            record_system_audio: bool,
+            record_mic_audio: bool,
             theme_id: String,
         }
         let s = load_app_settings_from_path(&settings_file_path());
@@ -3909,6 +4075,8 @@ impl PixWitCore {
             auto_copy_on_capture: s.auto_copy_on_capture,
             record_fps: s.record_fps,
             show_floating_capsule: s.show_floating_capsule,
+            record_system_audio: s.record_system_audio,
+            record_mic_audio: s.record_mic_audio,
             theme_id: s.theme_id,
         })
         .unwrap_or_default()
@@ -3924,6 +4092,8 @@ impl PixWitCore {
             record_fps: i32,
             auto_copy_on_capture: bool,
             show_floating_capsule: bool,
+            record_system_audio: bool,
+            record_mic_audio: bool,
             theme_id: String,
             message: String,
         }
@@ -3936,6 +4106,8 @@ impl PixWitCore {
                     record_fps: 30,
                     auto_copy_on_capture: true,
                     show_floating_capsule: true,
+                    record_system_audio: true,
+                    record_mic_audio: true,
                     theme_id: default_theme_id(),
                     message: format!("设置格式错误: {err}"),
                 })
@@ -3952,6 +4124,8 @@ impl PixWitCore {
                     record_fps: parsed.record_fps.clamp(10, 60),
                     auto_copy_on_capture: parsed.auto_copy_on_capture,
                     show_floating_capsule: parsed.show_floating_capsule,
+                    record_system_audio: parsed.record_system_audio,
+                    record_mic_audio: parsed.record_mic_audio,
                     theme_id: normalized_theme,
                     message: "偏好设置已保存".to_owned(),
                 })
@@ -3963,6 +4137,8 @@ impl PixWitCore {
                 record_fps: parsed.record_fps.clamp(10, 60),
                 auto_copy_on_capture: parsed.auto_copy_on_capture,
                 show_floating_capsule: parsed.show_floating_capsule,
+                record_system_audio: parsed.record_system_audio,
+                record_mic_audio: parsed.record_mic_audio,
                 theme_id: normalized_theme,
                 message: err,
             })
@@ -4129,6 +4305,8 @@ mod tests {
             auto_copy_on_capture: false,
             record_fps: 120,
             show_floating_capsule: false,
+            record_system_audio: false,
+            record_mic_audio: false,
             theme_id: "Cobalt".to_owned(),
         };
         save_app_settings_to_path(&cfg, &custom).expect("save settings ok");
@@ -4137,6 +4315,8 @@ mod tests {
         assert_eq!(reloaded.history_dir, "D:/CustomShots");
         assert!(!reloaded.auto_copy_on_capture);
         assert!(!reloaded.show_floating_capsule);
+        assert!(!reloaded.record_system_audio);
+        assert!(!reloaded.record_mic_audio);
         assert_eq!(reloaded.record_fps, 60);
         assert_eq!(reloaded.theme_id, "cobalt");
 

@@ -3,21 +3,31 @@ import nshConfig from "./nsh.json";
 import {
   applySelectionDrag,
   computeArrowWings,
+  computeCroppedStickySize,
   computeFloatingBarLayout,
   computeStickyDragOrigin,
   extractImagePathFromArgs,
+  findDetectedWindowAtPoint,
   findWindowRectAtPoint,
+  formatControlLabel,
   hitTestSelection,
+  mapStickyCropToPixels,
+  pickControlHoverRect,
+  sameControlHover,
+  shouldRefreshControlProbe,
+  shouldSkipControlProbe,
   type DetectedWindow,
   type Rect,
+  type UiControlProbe,
 } from "./selectionGeometry";
 import {
   CAPTURE_SHORTCUTS,
   createEditWindowOptions,
   createFolderPickerWindowOptions,
   createMainCapsuleWindowOptions,
-  createMediaStudioWindowOptions,
+  createRecordingAnnotationWindowOptions,
   createRecordingBarWindowOptions,
+  createRecordingFrameWindowOptions,
   createRegionOverlayWindowOptions,
   createSettingsWindowOptions,
   createStickyWindowOptions,
@@ -25,7 +35,25 @@ import {
   createViewerWindowOptions,
   REGION_OVERLAY_WINDOW_OPTIONS,
 } from "./windowOptions";
-import { computeGridColumns, groupItemsIntoRows, type GalleryItem } from "./ViewerWindow";
+import { formatRecordingMeta, physicalRectToLogicalRect } from "./recordingLogic";
+import {
+  computeGridColumns,
+  groupItemsIntoRows,
+  mergeFolderMediaItems,
+  type GalleryItem,
+} from "./ViewerWindow";
+import { classifyMediaPath, extractMediaPathFromArgs, fileExtension, isImagePath, isVideoPath } from "./mediaKinds";
+import {
+  clampPlaybackTime,
+  formatPlaybackTime,
+  isPlaybackAtEnd,
+  nextPlaybackRate,
+  playheadFraction,
+  seekTimeFromRatio,
+  stepPlaybackTime,
+  stepVolume,
+  VIDEO_PLAYBACK_RATES,
+} from "./videoPlayerLogic";
 import { activeThemeId, applyAppTheme, getTheme, normalizeThemeId, THEME_LIST } from "./theme";
 import {
   buildDefaultOutputName,
@@ -76,20 +104,29 @@ test("region overlay, sticky note, and edit window options allow input, focus, a
   expect(viewer.backdrop).toBe("none");
   expect(viewer.shadow).toBe(false);
   expect(viewer.defaultSize).toEqual({ width: 1080, height: 720 });
+  expect(viewer.minSize?.width).toBeGreaterThanOrEqual(820);
+  expect(viewer.minSize?.height).toBeGreaterThanOrEqual(600);
   expect(viewer.closeOnEscape).toBe(false);
 
   const recBar = createRecordingBarWindowOptions();
   expect(recBar.id).toBe("recording-bar");
   expect(recBar.level).toBe("floating");
-  expect(recBar.defaultSize).toEqual({ width: 280, height: 42 });
+  expect(recBar.defaultSize).toEqual({ width: 430, height: 44 });
 
-  const studio = createMediaStudioWindowOptions();
-  expect(studio.id).toBe("media-studio");
-  expect(studio.kind).toBe("normal");
-  expect(studio.frame).toBe("none");
-  expect(studio.backdrop).toBe("none");
-  expect(studio.shadow).toBe(false);
-  expect(studio.closeOnEscape).toBe(false);
+  const recFrame = createRecordingFrameWindowOptions(300, 200, 640, 360);
+  expect(recFrame.id).toBe("recording-frame");
+  expect(recFrame.level).toBe("screenSaver");
+  expect(recFrame.pointerEvents).toBe("none");
+  expect(recFrame.focusable).toBe(false);
+  expect(recFrame.defaultPosition).toEqual({ x: 295, y: 195 });
+  expect(recFrame.defaultSize).toEqual({ width: 650, height: 370 });
+
+  const recAnnot = createRecordingAnnotationWindowOptions(300, 200, 640, 360);
+  expect(recAnnot.id).toBe("recording-annot");
+  expect(recAnnot.pointerEvents).toBe("none");
+  expect(recAnnot.focusable).toBe(false);
+  expect(recAnnot.defaultPosition).toEqual({ x: 300, y: 200 });
+  expect(recAnnot.defaultSize).toEqual({ width: 640, height: 360 });
 
   const settings = createSettingsWindowOptions();
   expect(settings.id).toBe("settings-window");
@@ -143,6 +180,7 @@ test("nsh.json grants overlay, screenSaver, singleInstance, and desktop capabili
   expect(nshConfig.singleInstance).toBe(true);
   expect(caps.application).toBe(true);
   expect(caps.clipboard).toBe(true);
+  expect(caps.fs.read).toContain("/");
   expect(caps.windows.overlay).toBe(true);
   expect(caps.windows.kinds).toContain("overlay");
   expect(caps.windows.kinds).toContain("panel");
@@ -394,4 +432,214 @@ test("computeStickyDragOrigin computes drift-free coordinates across DPI scales"
   expect(computeStickyDragOrigin(startWin, startCursor, { x: 625, y: 525 }, 1.25)).toEqual({ x: 340, y: 280 });
   expect(computeStickyDragOrigin(startWin, startCursor, { x: 650, y: 550 }, 1.5)).toEqual({ x: 340, y: 280 });
   expect(computeStickyDragOrigin(startWin, startCursor, { x: 700, y: 600 }, 2.0)).toEqual({ x: 340, y: 280 });
+});
+
+test("control-level snapping picks deepest UIA/MSAA child control inside hovered window", () => {
+  const windows: DetectedWindow[] = [
+    { title: "PixWit", x: 0, y: 0, width: 2000, height: 2000, hwnd: 1 },
+    { title: "Settings", x: 100, y: 100, width: 800, height: 600, hwnd: 42 },
+  ];
+  const foundWin = findDetectedWindowAtPoint(windows, 250, 250, 0, 0, 2000, 2000, 2000, 2000);
+  expect(foundWin?.hwnd).toBe(42);
+  expect(findDetectedWindowAtPoint(windows, 250, 250, 0, 0, 0, 0, 2000, 2000)).toBeNull();
+
+  const winRect: Rect = { x: 100, y: 100, w: 800, h: 600 };
+  // Physical coordinates double the logical overlay (frozen 2000x2000 -> overlay 1000x1000).
+  const controls: UiControlProbe[] = [
+    { controlType: "面板", name: "整窗", x: 200, y: 200, width: 1600, height: 1200, source: "uia" },
+    { controlType: "输入框", name: "搜索", x: 600, y: 800, width: 600, height: 72, source: "uia" },
+    { controlType: "按钮", name: "确定", x: 600, y: 1000, width: 200, height: 80, source: "uia" },
+    { controlType: "控件", name: "窗口", x: 200, y: 200, width: 1600, height: 1200, source: "hwnd" },
+    { controlType: "按钮", name: "过小", x: 620, y: 1020, width: 20, height: 20, source: "uia" },
+  ];
+  const picked = pickControlHoverRect(controls, winRect, 0, 0, 1000, 1000, 2000, 2000);
+  expect(picked).not.toBeNull();
+  expect(picked?.controlType).toBe("按钮");
+  expect(picked?.name).toBe("确定");
+  expect(picked?.rect).toEqual({ x: 300, y: 500, w: 100, h: 40 });
+  // Whole-window controls are rejected and fall back to window snap (null control hover).
+  const onlyWindow = pickControlHoverRect(
+    [
+      { controlType: "面板", name: "整窗", x: 200, y: 200, width: 1600, height: 1200, source: "uia" },
+      { controlType: "控件", name: "窗口", x: 200, y: 200, width: 1600, height: 1200, source: "hwnd" },
+    ],
+    winRect,
+    0,
+    0,
+    1000,
+    1000,
+    2000,
+    2000,
+  );
+  expect(onlyWindow).toBeNull();
+
+  expect(formatControlLabel("按钮", "确定")).toBe("按钮 · 确定");
+  expect(formatControlLabel("按钮", "   ")).toBe("按钮");
+  const longLabel = formatControlLabel("输入框", "一个非常非常非常非常长的搜索框名称用于测试截断", 16);
+  expect(longLabel.endsWith("…")).toBe(true);
+  expect(longLabel.length).toBeLessThanOrEqual(16);
+
+  expect(shouldRefreshControlProbe("", 0, 0, 0, "42", 10, 10, 1000)).toBe(true);
+  expect(shouldRefreshControlProbe("42", 10, 10, 1000, "42", 12, 12, 1050)).toBe(false);
+  expect(shouldRefreshControlProbe("42", 10, 10, 1000, "42", 20, 20, 1050)).toBe(false);
+  expect(shouldRefreshControlProbe("42", 10, 10, 1000, "42", 20, 20, 1120)).toBe(true);
+  expect(shouldRefreshControlProbe("42", 10, 10, 1000, "", 20, 20, 1200)).toBe(false);
+  // Empty probes back off further (160ms / 12px) to avoid hammering UIA on apps without child controls.
+  expect(shouldRefreshControlProbe("42", 10, 10, 1000, "42", 20, 20, 1120, true)).toBe(false);
+  expect(shouldRefreshControlProbe("42", 10, 10, 1000, "42", 20, 20, 1150, true)).toBe(false);
+  expect(shouldRefreshControlProbe("42", 10, 10, 1000, "42", 25, 25, 1170, true)).toBe(true);
+
+  // Staying inside an already highlighted child control of the same window skips re-probing.
+  expect(shouldSkipControlProbe("42", picked, "42", 350, 520)).toBe(true);
+  expect(shouldSkipControlProbe("42", picked, "43", 350, 520)).toBe(false);
+  expect(shouldSkipControlProbe("42", picked, "42", 420, 520)).toBe(false);
+  expect(shouldSkipControlProbe("42", null, "42", 350, 520)).toBe(false);
+  expect(sameControlHover(picked, picked ? { ...picked, rect: { ...picked.rect } } : null)).toBe(true);
+  expect(sameControlHover(picked, picked ? { ...picked, name: "取消" } : null)).toBe(false);
+  expect(sameControlHover(null, picked)).toBe(false);
+  expect(sameControlHover(null, null)).toBe(true);
+});
+
+test("sticky crop helpers clamp to image bounds and keep window aspect under min sizes", () => {
+  const mapped = mapStickyCropToPixels({ x: 100, y: 75, w: 200, h: 150 }, 400, 300, 800, 600);
+  expect(mapped).toEqual({ x: 200, y: 150, width: 400, height: 300 });
+
+  expect(mapStickyCropToPixels({ x: 10, y: 10, w: 4, h: 40 }, 400, 300, 800, 600)).toBeNull();
+  expect(mapStickyCropToPixels({ x: 10, y: 10, w: 20, h: 20 }, 0, 300, 800, 600)).toBeNull();
+
+  const clamped = mapStickyCropToPixels({ x: 380, y: 280, w: 80, h: 80 }, 400, 300, 800, 600);
+  expect(clamped).toEqual({ x: 760, y: 560, width: 40, height: 40 });
+
+  const half = computeCroppedStickySize(400, 300, 800, 600, 400, 300);
+  expect(half).toEqual({ width: 200, height: 150 });
+
+  const tiny = computeCroppedStickySize(400, 300, 800, 600, 40, 30);
+  expect(tiny.width).toBeGreaterThanOrEqual(80);
+  expect(tiny.height).toBeGreaterThanOrEqual(60);
+  expect(Math.abs(tiny.width / tiny.height - 40 / 30)).toBeLessThan(0.1);
+
+  const wide = computeCroppedStickySize(400, 400, 1000, 1000, 500, 50);
+  expect(wide.width).toBeGreaterThanOrEqual(80);
+  expect(wide.height).toBeGreaterThanOrEqual(60);
+  expect(Math.abs(wide.width / wide.height - 10)).toBeLessThan(0.3);
+
+  const fallback = computeCroppedStickySize(120, 90, 0, 0, 40, 40);
+  expect(fallback).toEqual({ width: 120, height: 90 });
+});
+
+test("recording helpers convert physical regions across DPI and format tech metadata", () => {
+  const displays = [
+    {
+      bounds: { origin: { x: 0, y: 0 }, size: { width: 1920, height: 1200 } },
+      scaleFactor: 1.5,
+      primary: true,
+    },
+    {
+      bounds: { origin: { x: 1920, y: 0 }, size: { width: 1920, height: 1080 } },
+      scaleFactor: 1,
+      primary: false,
+    },
+  ];
+  const primaryRect = physicalRectToLogicalRect({ x: 300, y: 150, width: 960, height: 600 }, displays);
+  expect(primaryRect).toEqual({ x: 200, y: 100, width: 640, height: 400 });
+
+  const secondaryRect = physicalRectToLogicalRect({ x: 3000, y: 100, width: 300, height: 200 }, displays);
+  expect(secondaryRect).toEqual({ x: 3000, y: 100, width: 300, height: 200 });
+
+  expect(physicalRectToLogicalRect({ x: 10, y: 20, width: 300, height: 200 }, [])).toEqual({
+    x: 10,
+    y: 20,
+    width: 300,
+    height: 200,
+  });
+
+  expect(formatRecordingMeta("wgc", "h264_amf", "system+mic")).toBe("WGC · AMF · 系统+麦");
+  expect(formatRecordingMeta("gdi", "libx264", "off")).toBe("GDI · x264 · 无声");
+  expect(formatRecordingMeta("wgc", "h264_nvenc", "mic")).toBe("WGC · NVENC · 麦克风");
+  expect(formatRecordingMeta("wgc", "h264_qsv", "system")).toBe("WGC · QSV · 系统声");
+});
+
+test("mediaKinds classifies images/videos, extracts launch/drop args, and rejects lookalikes", () => {
+  expect(isImagePath("C:\\shots\\screen.PNG")).toBe(true);
+  expect(isImagePath("C:\\shots\\anim.gif")).toBe(true);
+  expect(isVideoPath("D:\\videos\\clip.MP4")).toBe(true);
+  expect(isVideoPath("D:\\videos\\phone.m4v")).toBe(true);
+  expect(isVideoPath("D:\\videos\\demo.MKV")).toBe(true);
+  expect(isVideoPath("D:\\videos\\demo.mov")).toBe(true);
+  expect(isVideoPath("D:\\videos\\demo.AVI")).toBe(true);
+  expect(isVideoPath("D:\\videos\\demo.webm")).toBe(true);
+  expect(isVideoPath("D:\\videos\\notes.mp4.txt")).toBe(false);
+  expect(classifyMediaPath("C:\\bin\\tool.exe")).toBeNull();
+  expect(fileExtension("D:\\videos\\clip.MP4")).toBe("mp4");
+  expect(fileExtension("D:\\videos\\clip")).toBe("");
+
+  expect(extractMediaPathFromArgs(["D:\\videos\\演示 视频.MP4"])).toBe("D:\\videos\\演示 视频.MP4");
+  expect(extractMediaPathFromArgs(["file:///D:/my%20videos/%E6%BC%94%E7%A4%BA.webm"])).toBe(
+    "D:\\my videos\\演示.webm",
+  );
+  expect(extractMediaPathFromArgs(["--icon", "D:\\app\\icon.ico", "--minimized", "C:\\notes\\a.txt"])).toBeNull();
+  expect(extractMediaPathFromArgs(["-q", "\"D:\\videos\\clip.MOV\""])).toBe("D:\\videos\\clip.MOV");
+});
+
+test("videoPlayerLogic clamps, formats, seeks, steps rates/volume, and detects end", () => {
+  expect([...VIDEO_PLAYBACK_RATES]).toEqual([1, 1.5, 2]);
+  expect(clampPlaybackTime(-2, 10)).toBe(0);
+  expect(clampPlaybackTime(12, 10)).toBe(10);
+  expect(clampPlaybackTime(NaN, 10)).toBe(0);
+  expect(formatPlaybackTime(65.9)).toBe("01:05");
+  expect(formatPlaybackTime(-1)).toBe("00:00");
+  expect(seekTimeFromRatio(50, 100, 20)).toBe(10);
+  expect(seekTimeFromRatio(500, 100, 20)).toBe(20);
+  expect(seekTimeFromRatio(10, 0, 20)).toBe(0);
+  expect(stepPlaybackTime(9.5, 1, 10)).toBe(10);
+  expect(stepPlaybackTime(0.5, -1, 10)).toBe(0);
+  expect(nextPlaybackRate(1)).toBe(1.5);
+  expect(nextPlaybackRate(1.5)).toBe(2);
+  expect(nextPlaybackRate(2)).toBe(1);
+  expect(nextPlaybackRate(7)).toBe(1);
+  expect(stepVolume(0.95, 0.1)).toBe(1);
+  expect(stepVolume(0.05, -0.1)).toBe(0);
+  expect(Math.abs(stepVolume(0.5, 0.1) - 0.6) < 0.0001).toBe(true);
+  expect(isPlaybackAtEnd(9.96, 10)).toBe(true);
+  expect(isPlaybackAtEnd(9.8, 10)).toBe(false);
+  expect(playheadFraction(5, 20)).toBe(0.25);
+  expect(playheadFraction(5, 0)).toBe(0);
+});
+
+test("mergeFolderMediaItems keeps SQLite images, filters/sorts videos, and dedupes", () => {
+  const image = (path: string, modifiedTs: number, favorite = false): GalleryItem => ({
+    path,
+    folder: "C:/media",
+    filename: path.slice(path.lastIndexOf("/") + 1),
+    width: 1920,
+    height: 1080,
+    fileSize: 1000,
+    modifiedTs,
+    ocrText: "ocr-keep",
+    favorite,
+  });
+  const images = [
+    image("C:/media/a.png", 100, true),
+    image("C:/media/b.jpg", 300),
+  ];
+  const videos = [
+    { path: "C:/media/demo.MP4", fileSize: 5000, modifiedTs: 200 },
+    { path: "C:\\media\\clip.MOV", fileSize: 4000, modifiedTs: 400 },
+    { path: "C:/media/notes.txt", fileSize: 1, modifiedTs: 500 },
+    { path: "C:/media/demo.mp4", fileSize: 5000, modifiedTs: 200 },
+  ];
+  const all = mergeFolderMediaItems(images, videos);
+  expect(all.map((it) => it.filename)).toEqual(["clip.MOV", "b.jpg", "demo.MP4", "a.png"]);
+  expect(all.find((it) => it.filename === "a.png")?.ocrText).toBe("ocr-keep");
+  expect(all.find((it) => it.filename === "a.png")?.favorite).toBe(true);
+  const demo = all.find((it) => it.filename === "demo.MP4");
+  expect(demo?.mediaKind).toBe("video");
+  expect(demo?.ocrText).toBe("");
+  expect(demo?.width).toBe(0);
+
+  const onlyClip = mergeFolderMediaItems([], videos, "clip");
+  expect(onlyClip.map((it) => it.filename)).toEqual(["clip.MOV"]);
+  // Image rows keep SQLite/OCR query semantics (the SQLite query already filtered them).
+  const withImageQuery = mergeFolderMediaItems([images[0]], videos, "a.png");
+  expect(withImageQuery.map((it) => it.filename)).toEqual(["a.png"]);
 });
