@@ -14,7 +14,7 @@ PixWit is a Windows screenshot, screen recording, and high-performance media vie
 
 ## Features
 
-- **Fast screenshot**: the sole global capture shortcut is `Alt+W`; 1:1 frozen frame, DWM window snapping plus asynchronous UIA/MSAA child-control snapping, eight resize handles, and an 8x idle color picker (`C` copies HEX, `Shift+C` copies RGB).
+- **Fast screenshot**: one global capture shortcut (default `Alt+W`, user-recordable in Preferences with automatic fallback to `Alt+W` if registration fails); 1:1 frozen frame, DWM window snapping plus asynchronous UIA/MSAA child-control snapping, eight resize handles, and an 8x idle color picker (`C` copies HEX, `Shift+C` copies RGB).
 - **In-place annotations**: rectangle, ellipse, arrow, line, brush, polyline, numbered step markers, mosaic, blur, smart redaction, custom tiled watermark, and text.
 - **Scrolling capture**: manually driven vertical/horizontal two-stage stitching with `Esc` to stop.
 - **Pinned notes**: 1:1 borderless always-on-top pins; wheel zoom, opacity toggle, background removal/restore, `Ctrl+X` local crop, `Esc` to close.
@@ -29,7 +29,7 @@ PixWit is a Windows screenshot, screen recording, and high-performance media vie
 
 1. Download the Windows x64 ZIP from [Releases](https://github.com/Raing5Days/PixWit/releases) and extract it anywhere.
 2. Run `PixWit.exe`. The app stays in the system tray by default (the floating capsule can be toggled in Preferences).
-3. Press `Alt+W` to capture, or use the tray menu for capture, recording, gallery, and settings.
+3. Press the configured capture shortcut (default `Alt+W`) to capture, or use the tray menu for capture, recording, gallery, and settings.
 
 ## Requirements and local dependencies
 
@@ -59,9 +59,9 @@ Release finalization lives in `app/scripts/finalize-release.ps1`; see [app/READM
 
 ## Current scope
 
-- P2 items not yet implemented: perspective correction, system printing, multi-segment deletion, audio waveforms/keyframe snapping, speed adjustment, frame-by-frame GIF editing, table extraction/export, formula recognition, translation, AI image analysis, i18n, and light theme switching. See [KANBAN.md](KANBAN.md).
+- Implemented on this development branch (some items still pending live verification; see [KANBAN.md](KANBAN.md)): recording staging under `.pixwit-tmp` with validation and atomic promotion, configurable single global capture shortcut, OCR Markdown/basic LaTeX with `.md` export, four-corner perspective correction and system printing, multi-segment cut removal/waveform + keyframe snapping/speed control, dark/light/system theme modes, partial zh-CN/en-US Preferences strings, and fully offline local image insight (dimensions/average color plus local OCR Markdown). Not yet covered: frame-by-frame GIF editing, embedded image-region OCR extraction/Feishu-level layout analysis, online translation/cloud AI analysis, and full-window i18n.
 - No QR/barcode scanning, no Baidu OCR, and no cloud AI services.
-- `Alt+W` is the fixed global capture shortcut.
+- Exactly one global capture shortcut is kept (default `Alt+W`, user-recordable in Preferences); failed registration falls back to `Alt+W`.
 - Documentation site source lives in `docs/.vitepress`; see [README_WEB.md](README_WEB.md).
 
 ## Feedback and upstream attribution

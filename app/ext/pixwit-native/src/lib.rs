@@ -28,6 +28,8 @@ mod gdiplus_jpeg;
 mod media;
 mod media_kinds;
 mod ocr;
+mod ocr_markdown;
+mod perspective;
 mod recording_clock;
 mod scroll_capture;
 mod theme_icon;
@@ -161,6 +163,101 @@ pub struct AppSettings {
     pub record_mic_audio: bool,
     #[serde(default = "default_theme_id")]
     pub theme_id: String,
+    #[serde(default = "default_capture_shortcut")]
+    pub capture_shortcut: String,
+    #[serde(default = "default_theme_mode")]
+    pub theme_mode: String,
+    #[serde(default = "default_locale")]
+    pub locale: String,
+}
+
+pub fn normalize_capture_shortcut(raw: &str) -> String {
+    let parts: Vec<String> = raw
+        .trim()
+        .to_ascii_lowercase()
+        .split('+')
+        .map(|p| p.trim().to_owned())
+        .filter(|p| !p.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return default_capture_shortcut();
+    }
+    let mut ctrl = false;
+    let mut alt = false;
+    let mut shift = false;
+    let mut win = false;
+    let mut key: Option<String> = None;
+    for p in parts {
+        match p.as_str() {
+            "ctrl" | "control" => ctrl = true,
+            "alt" | "option" | "opt" => alt = true,
+            "shift" => shift = true,
+            "win" | "super" | "meta" | "cmd" | "command" => win = true,
+            _ => {
+                if key.is_some() {
+                    return default_capture_shortcut();
+                }
+                let valid_single = p.len() == 1 && p.chars().all(|c| c.is_ascii_alphanumeric());
+                let valid_fn = p.starts_with('f')
+                    && p.len() <= 3
+                    && p[1..].parse::<u32>().map(|n| (1..=24).contains(&n)).unwrap_or(false);
+                if !valid_single && !valid_fn {
+                    return default_capture_shortcut();
+                }
+                key = Some(p);
+            }
+        }
+    }
+    let Some(key) = key else {
+        return default_capture_shortcut();
+    };
+    if !(ctrl || alt || shift || win) {
+        return default_capture_shortcut();
+    }
+    let mut out: Vec<&str> = Vec::new();
+    if ctrl {
+        out.push("ctrl");
+    }
+    if alt {
+        out.push("alt");
+    }
+    if shift {
+        out.push("shift");
+    }
+    if win {
+        out.push("win");
+    }
+    out.push(&key);
+    out.join("+")
+}
+
+pub fn normalize_theme_mode(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "light" => "light".to_owned(),
+        "system" => "system".to_owned(),
+        _ => "dark".to_owned(),
+    }
+}
+
+pub fn normalize_locale(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.starts_with("en") {
+        "en-US".to_owned()
+    } else {
+        "zh-CN".to_owned()
+    }
+}
+
+fn default_capture_shortcut() -> String {
+    "alt+w".to_owned()
+}
+
+fn default_theme_mode() -> String {
+    "dark".to_owned()
+}
+
+fn default_locale() -> String {
+    "zh-CN".to_owned()
 }
 
 fn default_auto_copy() -> bool {
@@ -197,6 +294,9 @@ impl Default for AppSettings {
             record_system_audio: true,
             record_mic_audio: true,
             theme_id: default_theme_id(),
+            capture_shortcut: default_capture_shortcut(),
+            theme_mode: default_theme_mode(),
+            locale: default_locale(),
         }
     }
 }
@@ -226,6 +326,9 @@ pub fn load_app_settings_from_path(path: &Path) -> AppSettings {
     s.history_dir = s.history_dir.trim().to_owned();
     s.record_fps = s.record_fps.clamp(10, 60);
     s.theme_id = theme_icon::normalize_theme_id(&s.theme_id).to_owned();
+    s.capture_shortcut = normalize_capture_shortcut(&s.capture_shortcut);
+    s.theme_mode = normalize_theme_mode(&s.theme_mode);
+    s.locale = normalize_locale(&s.locale);
     s
 }
 
@@ -241,6 +344,9 @@ pub fn save_app_settings_to_path(path: &Path, settings: &AppSettings) -> Result<
         record_system_audio: settings.record_system_audio,
         record_mic_audio: settings.record_mic_audio,
         theme_id: theme_icon::normalize_theme_id(&settings.theme_id).to_owned(),
+        capture_shortcut: normalize_capture_shortcut(&settings.capture_shortcut),
+        theme_mode: normalize_theme_mode(&settings.theme_mode),
+        locale: normalize_locale(&settings.locale),
     };
     let json = serde_json::to_string_pretty(&normalized).map_err(|e| format!("序列化设置失败: {e}"))?;
     fs::write(path, json).map_err(|e| format!("写入设置失败: {e}"))
@@ -3652,6 +3758,7 @@ impl PixWitCore {
                     ok: false,
                     text: String::new(),
                     blocks: Vec::new(),
+                    markdown: String::new(),
                     elapsed_ms: 0.0,
                     error: Some("内部状态锁异常".to_owned()),
                 })
@@ -3662,6 +3769,7 @@ impl PixWitCore {
                     ok: false,
                     text: String::new(),
                     blocks: Vec::new(),
+                    markdown: String::new(),
                     elapsed_ms: 0.0,
                     error: Some("尚无截图".to_owned()),
                 })
@@ -3679,6 +3787,79 @@ impl PixWitCore {
             &gallery::default_history_db_path(),
             std::path::Path::new(path.trim()),
         );
+        serde_json::to_string(&res).unwrap_or_default()
+    }
+
+    /// Writes UTF-8 Markdown (no BOM) next to the source file using a unique
+    /// `<stem>_ocr*.md` sibling name.
+    pub fn export_ocr_markdown(path: String, markdown: String) -> String {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct ExportMdResult {
+            ok: bool,
+            output_path: String,
+            message: String,
+        }
+        let src = Path::new(path.trim());
+        if !src.is_file() {
+            return serde_json::to_string(&ExportMdResult {
+                ok: false,
+                output_path: String::new(),
+                message: format!("源文件不存在: {}", path.trim()),
+            })
+            .unwrap_or_default();
+        }
+        let out_path = gallery::unique_sibling_path(src, "ocr", "md");
+        let result = match fs::write(&out_path, markdown.as_bytes()) {
+            Ok(()) => ExportMdResult {
+                ok: true,
+                output_path: out_path.to_string_lossy().into_owned(),
+                message: "已导出 OCR Markdown".to_owned(),
+            },
+            Err(e) => ExportMdResult {
+                ok: false,
+                output_path: String::new(),
+                message: format!("写入 Markdown 失败: {e}"),
+            },
+        };
+        serde_json::to_string(&result).unwrap_or_default()
+    }
+
+    /// Rectifies a convex quadrilateral (TL, TR, BR, BL) to a rectangular image
+    /// saved as a `_warp` sibling next to the source.
+    pub fn perspective_image_file(path: String, corners_json: String) -> String {
+        let res = match serde_json::from_str::<Vec<perspective::Point>>(&corners_json) {
+            Ok(points) if points.len() == 4 => {
+                let corners = [points[0], points[1], points[2], points[3]];
+                perspective::perspective_image_file(Path::new(path.trim()), &corners)
+            }
+            Ok(_) => perspective::PerspectiveResult {
+                ok: false,
+                output_path: String::new(),
+                width: 0,
+                height: 0,
+                message: "透视校正需要恰好 4 个角点".to_owned(),
+            },
+            Err(e) => perspective::PerspectiveResult {
+                ok: false,
+                output_path: String::new(),
+                width: 0,
+                height: 0,
+                message: format!("角点 JSON 无效: {e}"),
+            },
+        };
+        serde_json::to_string(&res).unwrap_or_default()
+    }
+
+    /// Sends an image to the Windows default print handler.
+    pub fn print_image_file(path: String) -> String {
+        let res = perspective::print_image_file(Path::new(path.trim()));
+        serde_json::to_string(&res).unwrap_or_default()
+    }
+
+    /// Offline image insight (dimensions/format/palette + OCR Markdown).
+    pub fn analyze_image_locally(path: String) -> String {
+        let res = gallery::analyze_image_locally(Path::new(path.trim()));
         serde_json::to_string(&res).unwrap_or_default()
     }
 
@@ -3813,6 +3994,15 @@ impl PixWitCore {
     /// Polls the latest decoded video preview frame without blocking the UI thread.
     pub fn poll_video_preview() -> String {
         serde_json::to_string(&media::poll_video_preview()).unwrap_or_default()
+    }
+
+    /// Extracts video keyframe timestamps and a compact audio peak waveform.
+    pub fn extract_video_timeline(path: String, duration_sec: f64) -> String {
+        let res = media::extract_video_timeline(
+            std::path::Path::new(path.trim()),
+            duration_sec,
+        );
+        serde_json::to_string(&res).unwrap_or_default()
     }
 
     /// Extracts evenly spaced JPEG thumbnails across the video for the timeline filmstrip.
@@ -4067,6 +4257,9 @@ impl PixWitCore {
             record_system_audio: bool,
             record_mic_audio: bool,
             theme_id: String,
+            capture_shortcut: String,
+            theme_mode: String,
+            locale: String,
         }
         let s = load_app_settings_from_path(&settings_file_path());
         serde_json::to_string(&SettingsPayload {
@@ -4078,6 +4271,9 @@ impl PixWitCore {
             record_system_audio: s.record_system_audio,
             record_mic_audio: s.record_mic_audio,
             theme_id: s.theme_id,
+            capture_shortcut: s.capture_shortcut,
+            theme_mode: s.theme_mode,
+            locale: s.locale,
         })
         .unwrap_or_default()
     }
@@ -4095,6 +4291,9 @@ impl PixWitCore {
             record_system_audio: bool,
             record_mic_audio: bool,
             theme_id: String,
+            capture_shortcut: String,
+            theme_mode: String,
+            locale: String,
             message: String,
         }
         let parsed = match serde_json::from_str::<AppSettings>(&settings_json) {
@@ -4109,13 +4308,25 @@ impl PixWitCore {
                     record_system_audio: true,
                     record_mic_audio: true,
                     theme_id: default_theme_id(),
+                    capture_shortcut: default_capture_shortcut(),
+                    theme_mode: default_theme_mode(),
+                    locale: default_locale(),
                     message: format!("设置格式错误: {err}"),
                 })
                 .unwrap_or_default();
             }
         };
         let normalized_theme = theme_icon::normalize_theme_id(&parsed.theme_id).to_owned();
-        match save_app_settings_to_path(&settings_file_path(), &parsed) {
+        let normalized_shortcut = normalize_capture_shortcut(&parsed.capture_shortcut);
+        let normalized_mode = normalize_theme_mode(&parsed.theme_mode);
+        let normalized_locale = normalize_locale(&parsed.locale);
+        let normalized_settings = AppSettings {
+            capture_shortcut: normalized_shortcut.clone(),
+            theme_mode: normalized_mode.clone(),
+            locale: normalized_locale.clone(),
+            ..parsed.clone()
+        };
+        match save_app_settings_to_path(&settings_file_path(), &normalized_settings) {
             Ok(()) => {
                 let effective = history_dir().to_string_lossy().into_owned();
                 serde_json::to_string(&SaveSettingsResult {
@@ -4127,6 +4338,9 @@ impl PixWitCore {
                     record_system_audio: parsed.record_system_audio,
                     record_mic_audio: parsed.record_mic_audio,
                     theme_id: normalized_theme,
+                    capture_shortcut: normalized_shortcut,
+                    theme_mode: normalized_mode,
+                    locale: normalized_locale,
                     message: "偏好设置已保存".to_owned(),
                 })
                 .unwrap_or_default()
@@ -4140,10 +4354,61 @@ impl PixWitCore {
                 record_system_audio: parsed.record_system_audio,
                 record_mic_audio: parsed.record_mic_audio,
                 theme_id: normalized_theme,
+                capture_shortcut: normalized_shortcut,
+                theme_mode: normalized_mode,
+                locale: normalized_locale,
                 message: err,
             })
             .unwrap_or_default(),
         }
+    }
+
+    /// Reads Windows' `AppsUseLightTheme` preference (1 = light UI, 0 = dark).
+    /// Returns `true` when the OS is in light mode; defaults to `false`.
+    pub fn get_system_light_theme() -> bool {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+            use windows_sys::Win32::System::Registry::{
+                HKEY_CURRENT_USER, KEY_QUERY_VALUE, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
+                REG_DWORD,
+            };
+            let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"
+                .encode_utf16()
+                .chain(Some(0))
+                .collect();
+            let value: Vec<u16> = "AppsUseLightTheme".encode_utf16().chain(Some(0)).collect();
+            unsafe {
+                let mut key = std::ptr::null_mut();
+                if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_QUERY_VALUE, &mut key)
+                    == ERROR_SUCCESS
+                {
+                    let mut dtype: u32 = 0;
+                    let mut data: u32 = 0;
+                    let mut len = std::mem::size_of::<u32>() as u32;
+                    let ok = RegQueryValueExW(
+                        key,
+                        value.as_ptr(),
+                        std::ptr::null_mut(),
+                        &mut dtype,
+                        (&mut data as *mut u32).cast(),
+                        &mut len,
+                    ) == ERROR_SUCCESS
+                        && dtype == REG_DWORD;
+                    RegCloseKey(key);
+                    if ok {
+                        return data != 0;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Cleans stale `.pixwit-tmp` staging directories from an interrupted
+    /// previous recording session without touching user-visible videos.
+    pub fn cleanup_stale_recording_temps() -> usize {
+        media::cleanup_stale_recording_temps()
     }
 
     /// Generates the theme `.ico`, updates active Win32 top-level window icons
@@ -4308,6 +4573,9 @@ mod tests {
             record_system_audio: false,
             record_mic_audio: false,
             theme_id: "Cobalt".to_owned(),
+            capture_shortcut: "Ctrl + Shift + P".to_owned(),
+            theme_mode: "light".to_owned(),
+            locale: "en-US".to_owned(),
         };
         save_app_settings_to_path(&cfg, &custom).expect("save settings ok");
 
@@ -4319,6 +4587,13 @@ mod tests {
         assert!(!reloaded.record_mic_audio);
         assert_eq!(reloaded.record_fps, 60);
         assert_eq!(reloaded.theme_id, "cobalt");
+        assert_eq!(reloaded.capture_shortcut, "ctrl+shift+p");
+        assert_eq!(reloaded.theme_mode, "light");
+        assert_eq!(reloaded.locale, "en-US");
+        assert_eq!(normalize_capture_shortcut("w"), "alt+w");
+        assert_eq!(normalize_capture_shortcut("alt+ctrl+2"), "ctrl+alt+2");
+        assert_eq!(normalize_theme_mode("system"), "system");
+        assert_eq!(normalize_theme_mode("bogus"), "dark");
 
         let invalid = AppSettings {
             theme_id: "neon-invalid".to_owned(),

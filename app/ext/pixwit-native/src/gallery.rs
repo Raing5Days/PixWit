@@ -511,7 +511,7 @@ pub struct ExportImageResult {
     pub message: String,
 }
 
-fn unique_sibling_path(src_path: &Path, suffix: &str, ext: &str) -> PathBuf {
+pub(crate) fn unique_sibling_path(src_path: &Path, suffix: &str, ext: &str) -> PathBuf {
     let parent = src_path.parent().unwrap_or_else(|| Path::new("."));
     let stem = src_path.file_stem().and_then(|s| s.to_str()).unwrap_or("image");
     let mut out_path = parent.join(format!("{stem}_{suffix}.{ext}"));
@@ -691,7 +691,7 @@ pub fn export_image_as_format(src_path: &Path, format: &str, quality: u8) -> Exp
     }
 }
 
-fn encode_preserving_ext(img: &image::DynamicImage, src_ext: &str, quality: u8) -> Result<(&'static str, Vec<u8>), String> {
+pub(crate) fn encode_preserving_ext(img: &image::DynamicImage, src_ext: &str, quality: u8) -> Result<(&'static str, Vec<u8>), String> {
     let norm = src_ext.trim().to_ascii_lowercase();
     let mut bytes = Vec::new();
     match norm.as_str() {
@@ -1181,6 +1181,112 @@ pub fn delete_image_file(db_path: &Path, path: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalImageInsight {
+    pub ok: bool,
+    pub path: String,
+    pub width: u32,
+    pub height: u32,
+    pub format: String,
+    pub avg_color: String,
+    pub summary: String,
+    pub markdown: String,
+    pub ocr_markdown: String,
+    pub error: Option<String>,
+}
+
+/// Fully offline image insight: dimensions, format, average color and (when
+/// the local OCR models are installed) structured Markdown OCR. No network or
+/// upload is involved; text is derived only from pixel statistics and local OCR.
+pub fn analyze_image_locally(path: &Path) -> LocalImageInsight {
+    let trimmed = path.to_string_lossy().into_owned();
+    let img = match image::open(path) {
+        Ok(i) => i,
+        Err(e) => {
+            return LocalImageInsight {
+                ok: false,
+                path: trimmed,
+                width: 0,
+                height: 0,
+                format: String::new(),
+                avg_color: String::new(),
+                summary: String::new(),
+                markdown: String::new(),
+                ocr_markdown: String::new(),
+                error: Some(format!("读取图片失败: {e}")),
+            };
+        }
+    };
+    let width = img.width();
+    let height = img.height();
+    let format = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_uppercase();
+    let small = img.thumbnail(64, 64).to_rgba8();
+    let mut sum = [0u64; 3];
+    let mut count = 0u64;
+    for p in small.pixels() {
+        sum[0] += p[0] as u64;
+        sum[1] += p[1] as u64;
+        sum[2] += p[2] as u64;
+        count += 1;
+    }
+    let avg = if count > 0 {
+        [
+            (sum[0] / count) as u8,
+            (sum[1] / count) as u8,
+            (sum[2] / count) as u8,
+        ]
+    } else {
+        [0, 0, 0]
+    };
+    let avg_color = format!("#{:02X}{:02X}{:02X}", avg[0], avg[1], avg[2]);
+
+    let (ort_ready, models_ready) = super::ocr::check_ocr_assets();
+    let mut ocr_markdown = String::new();
+    let mut ocr_note = "本机未安装离线 OCR 模型，已跳过文字提取".to_owned();
+    if ort_ready && models_ready {
+        let res = super::ocr::ocr_image_file(&super::gallery::default_history_db_path(), path);
+        if res.ok {
+            ocr_markdown = res.markdown.clone();
+            ocr_note = if res.text.trim().is_empty() {
+                "图像中未识别到文字".to_owned()
+            } else {
+                format!("离线 OCR 识别到 {} 个文字块", res.blocks.len())
+            };
+        } else {
+            ocr_note = format!("离线 OCR 失败：{}", res.error.unwrap_or_default());
+        }
+    }
+    let summary = format!(
+        "{format} 图像 {width}×{height}，平均色 {avg_color}；{ocr_note}。本解读完全离线生成，未联网也不使用外部大模型。"
+    );
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("image");
+    let mut markdown = format!(
+        "# 本地图像解读：{stem}\n\n- 尺寸：{width} × {height}\n- 格式：{format}\n- 平均色：`{avg_color}`\n- 说明：{summary}\n"
+    );
+    if !ocr_markdown.trim().is_empty() {
+        markdown.push_str("\n## OCR 结构化文本\n\n");
+        markdown.push_str(ocr_markdown.trim());
+        markdown.push('\n');
+    }
+    LocalImageInsight {
+        ok: true,
+        path: trimmed,
+        width,
+        height,
+        format,
+        avg_color,
+        summary,
+        markdown,
+        ocr_markdown,
+        error: None,
+    }
 }
 
 #[cfg(test)]

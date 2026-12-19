@@ -58,14 +58,45 @@ import {
   VIDEO_SEEK_MATCH_TOLERANCE_SEC,
   VIDEO_SEEK_SETTLE_MS,
 } from "./videoPlayerLogic";
-import { activeThemeId, applyAppTheme, getTheme, normalizeThemeId, THEME_LIST } from "./theme";
+import {
+  activeThemeId,
+  activeThemeMode,
+  applyAppTheme,
+  getTheme,
+  LIGHT_THEMES,
+  normalizeThemeId,
+  normalizeThemeMode,
+  resolveThemeMode,
+  setSystemLightTheme,
+  THEME_LIST,
+  THEMES,
+} from "./theme";
 import {
   buildDefaultOutputName,
+  buildMultiCutOutputName,
+  durationAtSpeed,
   estimateExportMetrics,
   formatMediaTime,
+  normalizeEditorSpeed,
+  snapToKeyframe,
   splitFilePath,
   validateClipRange,
+  validateMultiCutRanges,
 } from "./mediaStudioLogic";
+import {
+  captureShortcutKeycaps,
+  formatShortcutLabel,
+  normalizeCaptureShortcut,
+  shortcutFromKeyEvent,
+} from "./captureShortcut";
+import { activeLocale, interpolate, normalizeLocale, t, translateWithLocale } from "./i18n";
+import {
+  cornersToImagePixels,
+  createDefaultPerspectiveCorners,
+  findNearestCornerIndex,
+  fitImageContainRect,
+  movePerspectiveCorner,
+} from "./perspectiveLogic";
 
 test("renders obsidian-glass floating capsule with accessible icon buttons", async () => {
   const app = await open("./App.tsx");
@@ -192,7 +223,7 @@ test("nsh.json grants overlay, screenSaver, singleInstance, and desktop capabili
   expect(caps.windows.levels).toContain("floating");
 });
 
-test("capture global shortcut is strictly restricted to alt+w", () => {
+test("built-in capture shortcut remains the single default alt+w", () => {
   expect([...CAPTURE_SHORTCUTS]).toEqual(["alt+w"]);
 });
 
@@ -742,4 +773,136 @@ test("mergeFolderMediaItems keeps SQLite images, filters/sorts videos, and dedup
   // Image rows keep SQLite/OCR query semantics (the SQLite query already filtered them).
   const withImageQuery = mergeFolderMediaItems([images[0]], videos, "a.png");
   expect(withImageQuery.map((it) => it.filename)).toEqual(["a.png"]);
+});
+
+test("capture shortcut normalization accepts configurable chords while defaulting invalid input to alt+w", () => {
+  expect(normalizeCaptureShortcut("Shift+Ctrl+P")).toBe("ctrl+shift+p");
+  expect(normalizeCaptureShortcut("win+alt+9")).toBe("alt+win+9");
+  expect(normalizeCaptureShortcut("w")).toBe("alt+w");
+  expect(normalizeCaptureShortcut("ctrl+alt+shift+win+f12")).toBe("ctrl+alt+shift+win+f12");
+  expect(normalizeCaptureShortcut("alt+p+ctrl")).toBe("ctrl+alt+p");
+  expect(normalizeCaptureShortcut("ctrl+alt+ctrl")).toBe("alt+w");
+  expect(normalizeCaptureShortcut("")).toBe("alt+w");
+
+  expect(shortcutFromKeyEvent({ key: "P", code: "KeyP", modifiers: { control: true, shift: true } })).toBe(
+    "ctrl+shift+p",
+  );
+  expect(shortcutFromKeyEvent({ key: "w", code: "KeyW", modifiers: { platform: true, alt: true } })).toBe(
+    "alt+win+w",
+  );
+  expect(shortcutFromKeyEvent({ key: "w", code: "KeyW", modifiers: {} })).toBeNull();
+  expect(shortcutFromKeyEvent({ key: "Control", modifiers: { control: true } })).toBeNull();
+  expect(captureShortcutKeycaps("alt+w")).toEqual(["Alt", "W"]);
+  expect(formatShortcutLabel("shift+ctrl+9")).toBe("Ctrl+Shift+9");
+});
+
+test("theme modes support dark, light, system-follow and a light palette for every preset", () => {
+  expect(normalizeThemeMode("LIGHT")).toBe("light");
+  expect(normalizeThemeMode(" system ")).toBe("system");
+  expect(normalizeThemeMode("neon")).toBe("dark");
+  for (const item of THEME_LIST) {
+    expect(LIGHT_THEMES[item.id].bgCanvas).not.toBe(THEMES[item.id].bgCanvas);
+    expect(LIGHT_THEMES[item.id].accentSolid.length > 0).toBe(true);
+  }
+
+  applyAppTheme("amber", { syncNative: false });
+  activeThemeMode.set("light");
+  expect(resolveThemeMode()).toBe("light");
+  expect(getTheme().bgCanvas).toBe(LIGHT_THEMES.amber.bgCanvas);
+  expect(applyAppTheme("amber", { syncNative: false }).bgCanvas).toBe(LIGHT_THEMES.amber.bgCanvas);
+
+  activeThemeMode.set("system");
+  setSystemLightTheme(true);
+  expect(resolveThemeMode()).toBe("light");
+  expect(getTheme().bgCanvas).toBe(LIGHT_THEMES.amber.bgCanvas);
+  setSystemLightTheme(false);
+  expect(resolveThemeMode()).toBe("dark");
+  expect(getTheme().bgCanvas).toBe(THEMES.amber.bgCanvas);
+
+  activeThemeMode.set("dark");
+  applyAppTheme("violet", { syncNative: false });
+});
+
+test("localized catalog switches between zh-CN and en-US and normalizes locale input", () => {
+  expect(normalizeLocale("en")).toBe("en-US");
+  expect(normalizeLocale("English")).toBe("en-US");
+  expect(normalizeLocale("zh")).toBe("zh-CN");
+  expect(normalizeLocale("fr-FR")).toBe("zh-CN");
+
+  expect(translateWithLocale("zh-CN", "settings.capsule")).toBe("显示桌面右侧悬浮胶囊");
+  expect(translateWithLocale("en-US", "settings.capsule")).toBe("Show floating capsule on desktop");
+  expect(translateWithLocale("en-US", "missing.key")).toBe("missing.key");
+  expect(interpolate("当前主题：%{name}", { name: "琥珀" })).toBe("当前主题：琥珀");
+
+  activeLocale.set("en-US");
+  expect(t("settings.title")).toBe("Preferences");
+  activeLocale.set("zh-CN");
+  expect(t("settings.title")).toBe("偏好设置");
+});
+
+test("multi-cut validation derives kept segments, rejects overlap/out-of-bounds, and speed scales duration", () => {
+  const valid = validateMultiCutRanges(10, [
+    { startText: "2", endText: "4" },
+    { startText: "6", endText: "7" },
+  ]);
+  expect(valid.ok).toBe(true);
+  expect(valid.keptSegments).toEqual([
+    { startSec: 0, endSec: 2 },
+    { startSec: 4, endSec: 6 },
+    { startSec: 7, endSec: 10 },
+  ]);
+  expect(Math.abs(valid.totalKeptSec - 7) < 1e-6).toBe(true);
+
+  expect(validateMultiCutRanges(10, []).ok).toBe(false);
+  expect(validateMultiCutRanges(10, [{ startText: "2", endText: "5" }, { startText: "4", endText: "6" }]).ok).toBe(false);
+  expect(validateMultiCutRanges(10, [{ startText: "-1", endText: "2" }]).ok).toBe(false);
+  expect(validateMultiCutRanges(10, [{ startText: "8", endText: "12" }]).ok).toBe(false);
+  expect(validateMultiCutRanges(10, [{ startText: "0", endText: "10" }]).ok).toBe(false);
+  expect(validateMultiCutRanges(10, [{ startText: "0", endText: "3" }, { startText: "3", endText: "10" }]).ok).toBe(false);
+
+  expect(snapToKeyframe(5.5, [0, 5.2, 9], 0.35, 10)).toBe(5.2);
+  expect(snapToKeyframe(5.9, [0, 5.2, 9], 0.35, 10)).toBe(5.9);
+  expect(snapToKeyframe(12, [0, 5.2, 9], 0.5, 10)).toBe(10);
+
+  expect(normalizeEditorSpeed(0.1)).toBe(0.25);
+  expect(normalizeEditorSpeed(9)).toBe(4);
+  expect(normalizeEditorSpeed(NaN)).toBe(1);
+  expect(durationAtSpeed(10, 2)).toBe(5);
+  expect(durationAtSpeed(10, 0.5)).toBe(20);
+  expect(buildMultiCutOutputName("C:\\Videos\\clip.mp4", 2)).toBe("clip_multi_2cuts");
+});
+
+test("perspective helpers clamp corner dragging, map normalized corners to pixels, and fit images", () => {
+  const initial = createDefaultPerspectiveCorners();
+  expect(initial.length).toBe(4);
+  expect(findNearestCornerIndex(initial, 0.1, 0.1)).toBe(0);
+  expect(findNearestCornerIndex(initial, 0.9, 0.1)).toBe(1);
+  expect(findNearestCornerIndex(initial, 0.9, 0.9)).toBe(2);
+  expect(findNearestCornerIndex(initial, 0.1, 0.9)).toBe(3);
+
+  const moved = movePerspectiveCorner(initial, 0, -0.5, 1.8);
+  expect(moved[0]).toEqual({ x: 0, y: 1 });
+  expect(initial[0]).toEqual({ x: 0.08, y: 0.1 });
+
+  const pixels = cornersToImagePixels(
+    [
+      { x: 0, y: 0 },
+      { x: 1, y: 0 },
+      { x: 1, y: 1 },
+      { x: 0, y: 1 },
+    ],
+    1920,
+    1080,
+  );
+  expect(pixels[0]).toEqual({ x: 0, y: 0 });
+  expect(pixels[1].x).toBe(1919);
+  expect(pixels[2]).toEqual({ x: 1919, y: 1079 });
+
+  expect(fitImageContainRect(1000, 800, 1920, 1080)).toEqual({
+    left: 0,
+    top: 119,
+    width: 1000,
+    height: 563,
+  });
+  expect(fitImageContainRect(500, 500, 0, 0).width).toBeGreaterThan(0);
 });
