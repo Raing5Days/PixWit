@@ -1751,10 +1751,11 @@ export function ViewerWindow() {
 
   const canScrubViewerVideo = () => viewerVideoDuration() > 0 && !viewerVideoError();
   const videoProgressPolicy = createVideoProgressInteractionPolicy();
+  const shouldCaptureVideoProgress = () => videoProgressPolicy.captureResponder && canScrubViewerVideo();
   const videoProgressPan = PanResponder.create({
     // Capture at the track surface so a drag cannot be re-targeted to the knob/fill visual.
-    onStartShouldSetPanResponderCapture: canScrubViewerVideo,
-    onMoveShouldSetPanResponderCapture: canScrubViewerVideo,
+    onStartShouldSetPanResponderCapture: shouldCaptureVideoProgress,
+    onMoveShouldSetPanResponderCapture: shouldCaptureVideoProgress,
     onStartShouldSetPanResponder: canScrubViewerVideo,
     onMoveShouldSetPanResponder: canScrubViewerVideo,
     onPanResponderGrant: (e) => {
