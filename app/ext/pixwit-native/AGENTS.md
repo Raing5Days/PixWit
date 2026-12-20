@@ -7,6 +7,7 @@
   - Detect end-of-scroll by comparing the full central interior (`10%–90%`), never a single bottom strip.
   - Use the 2-stage matcher (64-bin texture-weighted row/column signatures + Top-K 2D full-pixel RGB verification), splice at overlap midpoint, and clamp `keep_base_rows` / `keep_base_cols` to `MAX_STITCH_DIM`.
 - **Non-Blocking Media Workers (`media.rs`)**: Video preview frame extraction and timeline filmstrip extraction must run on dedicated background worker threads with latest-request-wins coalescing (`request_*_async` / `poll_*`), never synchronously on the UI thread.
+- **Async Boundary & Lifecycle Gate**: UIA/MSAA, gallery indexing/decoding, OCR, perspective, printing, media probing/finalization must stay off the UI thread; expose non-blocking `request_*_async` + `poll_*` FFI only, coalesce latest-wins, validate generation/requestId before applying results, and clear/cancel stale state on item switch, close, failure, or cancel. Recording must preserve the shared QPC clock plus `.pixwit-tmp` validation and atomic rename. See `docs/KNOWLEDGE_BASE.md` KB-03/04/08 and `docs/CONSTRAINTS.md` C-14/15/16/19.
 - **File Associations & Gallery Safety (`assoc.rs`, `gallery.rs`)**:
   - In NSH dev-host mode (`\.nsh\` / `nsh-host.exe`), treat existing registry commands as valid only when the target filename is `pixwit.exe` and the file exists on disk.
   - Ensure `crop_image_file` always clamps `cx <= iw - 1`, `cy <= ih - 1`, and `cw/ch >= 1` so tiny images never produce zero-dimension crops.

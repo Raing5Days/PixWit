@@ -7,6 +7,7 @@ PixWit is a Windows screenshot, screen recording, and high-performance media vie
 - **Download (Windows x64 portable ZIP)**: [PixWit-v2.1.7-nsh.1-windows-x64.zip](https://github.com/Raing5Days/PixWit/releases/download/v2.1.7-nsh.1/PixWit-v2.1.7-nsh.1-windows-x64.zip)
 - **Release notes**: [GitHub Releases](https://github.com/Raing5Days/PixWit/releases/tag/v2.1.7-nsh.1)
 - **Project board**: [KANBAN.md](KANBAN.md)
+- **Engineering knowledge base & constraints**: [docs/KNOWLEDGE_BASE.md](docs/KNOWLEDGE_BASE.md) (recurring defect patterns and regression guards), [docs/CONSTRAINTS.md](docs/CONSTRAINTS.md) (hard constraints and PR checklist; Chinese)
 - **User guide (Chinese)**: [docs/USER_GUIDE.md](docs/USER_GUIDE.md)
 - **License**: [GPL-3.0](LICENSE), retaining upstream attribution to `yun-cun-li/PixWit`
 
