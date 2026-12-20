@@ -69,16 +69,19 @@ import {
   activeThemeId,
   activeThemeMode,
   applyAppTheme,
+  applyThemeMode,
   getTheme,
   LIGHT_THEMES,
   normalizeThemeId,
   normalizeThemeMode,
+  registerThemeChangedHandler,
   resolveThemeMode,
   setSystemLightTheme,
   THEME_LIST,
   THEMES,
 } from "./theme";
 import {
+  audioWaveformBars,
   buildDefaultOutputName,
   buildMultiCutOutputName,
   durationAtSpeed,
@@ -96,7 +99,25 @@ import {
   normalizeCaptureShortcut,
   shortcutFromKeyEvent,
 } from "./captureShortcut";
-import { activeLocale, interpolate, normalizeLocale, t, translateWithLocale } from "./i18n";
+import {
+  activeLocale,
+  interpolate,
+  isCatalogComplete,
+  normalizeLocale,
+  t,
+  tr,
+  translateWithLocale,
+} from "./i18n";
+import {
+  buildGifEditRequest,
+  clampGifDelay,
+  createGifEditFrames,
+  duplicateGifFrame,
+  gifTimelineDurationMs,
+  moveGifFrame,
+  removeGifFrame,
+  updateGifFrameDelay,
+} from "./gifEditorLogic";
 import {
   cornersToImagePixels,
   createDefaultPerspectiveCorners,
@@ -944,4 +965,107 @@ test("perspective helpers clamp corner dragging, map normalized corners to pixel
     height: 563,
   });
   expect(fitImageContainRect(500, 500, 0, 0).width).toBeGreaterThan(0);
+});
+
+test("theme change notifications only fire for effective theme or appearance changes", () => {
+  let calls = 0;
+  registerThemeChangedHandler(() => {
+    calls += 1;
+  });
+  activeThemeMode.set("dark");
+  applyAppTheme("violet", { syncNative: false });
+  const baseline = calls;
+  applyAppTheme("amber", { syncNative: false });
+  expect(calls).toBe(baseline + 1);
+  applyAppTheme("amber", { syncNative: false });
+  expect(calls).toBe(baseline + 1);
+  applyThemeMode("light", { syncNative: false });
+  expect(calls).toBe(baseline + 2);
+  applyThemeMode("light", { syncNative: false });
+  expect(calls).toBe(baseline + 2);
+  activeThemeMode.set("dark");
+  applyAppTheme("violet", { syncNative: false });
+});
+
+test("translation catalogs are complete across locales and dynamic helper follows active locale", () => {
+  expect(isCatalogComplete()).toBe(true);
+  expect(translateWithLocale("en-US", "window.settings")).toBe("PixWit · Preferences");
+  expect(translateWithLocale("zh-CN", "window.settings")).toBe("PixWit · 偏好设置");
+  expect(translateWithLocale("en-US", "viewer.titleVideo").includes("Video")).toBe(true);
+  expect(translateWithLocale("zh-CN", "editor.export")).toBe("导出 MP4");
+  expect(translateWithLocale("en-US", "editor.export")).toBe("Export MP4");
+  expect(translateWithLocale("en-US", "picker.folderTitle")).toBe("Choose Folder");
+
+  activeLocale.set("en-US");
+  expect(tr("撤销", "Undo")).toBe("Undo");
+  expect(tr("空白", "Blank")).not.toBe("空白");
+  activeLocale.set("zh-CN");
+  expect(tr("撤销", "Undo")).toBe("撤销");
+});
+
+test("audio waveform bars stay time-aligned, bounded, and safe for empty or narrow tracks", () => {
+  expect(audioWaveformBars([], 20, 10, 300)).toEqual([]);
+  expect(audioWaveformBars([0.2, 0.8], 20, 0, 0).length >= 1).toBe(true);
+  const peaks = [0, 1, 0.5, 0];
+  const bars = audioWaveformBars(peaks, 2, 2, 100);
+  expect(bars.length).toBe(4);
+  expect(bars[0].peak).toBe(0);
+  expect(bars[1].peak).toBe(1);
+  expect(bars[2].peak).toBe(0.5);
+  expect(Math.abs(bars[0].leftRatio - 0) < 1e-6).toBe(true);
+  expect(Math.abs(bars[1].leftRatio - 0.25) < 1e-6).toBe(true);
+  expect(Math.abs(bars[0].widthRatio - 0.25) < 1e-6).toBe(true);
+  expect(bars.every((bar) => bar.peak >= 0 && bar.peak <= 1)).toBe(true);
+
+  // Clamp invalid peaks, cap by maxBars, and keep a 1-bar result for a 1px track.
+  const dirty = audioWaveformBars([-5, 9, NaN, 0.4], 4, 1, 1000, 3);
+  expect(dirty.length).toBe(3);
+  expect(dirty.every((bar) => bar.peak >= 0 && bar.peak <= 1)).toBe(true);
+  const narrow = audioWaveformBars([0, 1, 0.3], 3, 1, 1);
+  expect(narrow.length).toBe(1);
+  expect(narrow[0].leftRatio).toBe(0);
+  expect(narrow[0].widthRatio).toBe(1);
+  expect(narrow[0].peak).toBe(1);
+});
+
+test("GIF frame timeline clamps delays, preserves at least one frame, and serializes requests", () => {
+  expect(clampGifDelay(1)).toBe(10);
+  expect(clampGifDelay(999999)).toBe(60000);
+  expect(clampGifDelay(NaN)).toBe(100);
+
+  const frames = createGifEditFrames([
+    { index: 0, delayMs: 5, width: 10, height: 10, dataUrl: "" },
+    { index: 2, delayMs: 120, width: 10, height: 10, dataUrl: "" },
+    { index: 5, delayMs: 250, width: 10, height: 10, dataUrl: "" },
+  ]);
+  expect(frames.map((f) => f.sourceIndex)).toEqual([0, 2, 5]);
+  expect(frames.map((f) => f.delayMs)).toEqual([10, 120, 250]);
+  expect(gifTimelineDurationMs(frames)).toBe(380);
+
+  const moved = moveGifFrame(frames, 2, -2);
+  expect(moved.map((f) => f.sourceIndex)).toEqual([5, 0, 2]);
+  expect(moveGifFrame(frames, 0, -3).map((f) => f.sourceIndex)).toEqual([0, 2, 5]);
+  expect(moveGifFrame(frames, 9, 1).map((f) => f.sourceIndex)).toEqual([0, 2, 5]);
+
+  const dup = duplicateGifFrame(moved, 0);
+  expect(dup.length).toBe(4);
+  expect(dup[1].sourceIndex).toBe(5);
+  expect(dup[1].delayMs).toBe(250);
+  expect(dup[1].key).not.toBe(dup[0].key);
+  expect(duplicateGifFrame(frames, 0, 3).length).toBe(3);
+  expect(removeGifFrame(frames, 1).map((f) => f.sourceIndex)).toEqual([0, 5]);
+  expect(removeGifFrame([frames[0]], 0).length).toBe(1);
+  expect(removeGifFrame(frames, 7).length).toBe(3);
+
+  const delayed = updateGifFrameDelay(frames, 1, 70000);
+  expect(delayed[1].delayMs).toBe(60000);
+  expect(updateGifFrameDelay(frames, 0, 3)[0].delayMs).toBe(10);
+  expect(updateGifFrameDelay(frames, 0, NaN)[0].delayMs).toBe(100);
+  expect(frames[1].delayMs).toBe(120);
+
+  const payload = buildGifEditRequest("C:\\g\\a.gif", dup, "C:\\out", "result.gif", "weird");
+  expect(payload.conflictPolicy).toBe("rename");
+  expect(payload.frames.map((f) => f.sourceIndex)).toEqual([5, 5, 0, 2]);
+  expect(payload.frames[0].delayMs).toBe(250);
+  expect(buildGifEditRequest("a.gif", frames, "", "", "overwrite").conflictPolicy).toBe("overwrite");
 });

@@ -248,6 +248,8 @@ pub fn open_db(db_path: &Path) -> Result<Connection, String> {
             file_size INTEGER NOT NULL,
             modified_ts INTEGER NOT NULL,
             ocr_text TEXT NOT NULL DEFAULT '',
+            ocr_markdown TEXT NOT NULL DEFAULT '',
+            ocr_layout TEXT NOT NULL DEFAULT '',
             favorite INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS idx_images_folder_mtime ON images(folder, modified_ts DESC);
@@ -256,6 +258,14 @@ pub fn open_db(db_path: &Path) -> Result<Connection, String> {
     .map_err(|e| format!("sqlite schema init failed: {e}"))?;
     let _ = conn.execute(
         "ALTER TABLE images ADD COLUMN favorite INTEGER NOT NULL DEFAULT 0",
+        [],
+    );
+    let _ = conn.execute(
+        "ALTER TABLE images ADD COLUMN ocr_markdown TEXT NOT NULL DEFAULT ''",
+        [],
+    );
+    let _ = conn.execute(
+        "ALTER TABLE images ADD COLUMN ocr_layout TEXT NOT NULL DEFAULT ''",
         [],
     );
     Ok(conn)
@@ -1456,49 +1466,80 @@ pub struct LocalImageInsight {
     pub height: u32,
     pub format: String,
     pub avg_color: String,
+    pub palette: Vec<String>,
+    pub brightness: u8,
+    pub contrast: u8,
+    pub edge_density: f32,
+    pub orientation: String,
+    pub category: String,
+    pub layout: Vec<super::ocr_markdown::LayoutBlock>,
+    pub figures: Vec<super::ocr::OcrFigure>,
+    pub layout_summary: String,
     pub summary: String,
     pub markdown: String,
     pub ocr_markdown: String,
     pub error: Option<String>,
 }
 
-/// Fully offline image insight: dimensions, format, average color and (when
-/// the local OCR models are installed) structured Markdown OCR. No network or
-/// upload is involved; text is derived only from pixel statistics and local OCR.
-pub fn analyze_image_locally(path: &Path) -> LocalImageInsight {
-    let trimmed = path.to_string_lossy().into_owned();
-    let img = match image::open(path) {
-        Ok(i) => i,
-        Err(e) => {
-            return LocalImageInsight {
-                ok: false,
-                path: trimmed,
-                width: 0,
-                height: 0,
-                format: String::new(),
-                avg_color: String::new(),
-                summary: String::new(),
-                markdown: String::new(),
-                ocr_markdown: String::new(),
-                error: Some(format!("读取图片失败: {e}")),
-            };
-        }
-    };
-    let width = img.width();
-    let height = img.height();
-    let format = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_ascii_uppercase();
-    let small = img.thumbnail(64, 64).to_rgba8();
+fn insight_failure(path: &str, message: String) -> LocalImageInsight {
+    LocalImageInsight {
+        ok: false,
+        path: path.to_owned(),
+        width: 0,
+        height: 0,
+        format: String::new(),
+        avg_color: String::new(),
+        palette: Vec::new(),
+        brightness: 0,
+        contrast: 0,
+        edge_density: 0.0,
+        orientation: String::new(),
+        category: String::new(),
+        layout: Vec::new(),
+        figures: Vec::new(),
+        layout_summary: String::new(),
+        summary: String::new(),
+        markdown: String::new(),
+        ocr_markdown: String::new(),
+        error: Some(message),
+    }
+}
+
+struct PixelStats {
+    avg: [u8; 3],
+    palette: Vec<String>,
+    brightness: u8,
+    contrast: u8,
+    edge_density: f32,
+    orientation: &'static str,
+    saturation: u8,
+}
+
+fn compute_pixel_stats(img: &image::RgbaImage) -> PixelStats {
+    let w = img.width() as usize;
+    let h = img.height() as usize;
     let mut sum = [0u64; 3];
+    let mut luma_sum = 0u64;
+    let mut luma_sq = 0u64;
+    let mut sat_sum = 0u64;
     let mut count = 0u64;
-    for p in small.pixels() {
-        sum[0] += p[0] as u64;
-        sum[1] += p[1] as u64;
-        sum[2] += p[2] as u64;
+    let mut buckets: HashMap<(u8, u8, u8), (u64, u64, u64, u64)> = HashMap::new();
+    for p in img.pixels() {
+        let (r, g, b) = (p[0], p[1], p[2]);
+        sum[0] += r as u64;
+        sum[1] += g as u64;
+        sum[2] += b as u64;
+        let l = (0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32) as u64;
+        luma_sum += l;
+        luma_sq += l * l;
+        sat_sum += (r.max(g).max(b) - r.min(g).min(b)) as u64;
         count += 1;
+        let key = (r / 32, g / 32, b / 32);
+        let e = buckets.entry(key).or_insert((0, 0, 0, 0));
+        e.0 += 1;
+        e.1 += r as u64;
+        e.2 += g as u64;
+        e.3 += b as u64;
     }
     let avg = if count > 0 {
         [
@@ -1509,15 +1550,120 @@ pub fn analyze_image_locally(path: &Path) -> LocalImageInsight {
     } else {
         [0, 0, 0]
     };
-    let avg_color = format!("#{:02X}{:02X}{:02X}", avg[0], avg[1], avg[2]);
+    let mean_luma = if count > 0 { luma_sum as f64 / count as f64 } else { 0.0 };
+    let variance = if count > 0 {
+        (luma_sq as f64 / count as f64 - mean_luma * mean_luma).max(0.0)
+    } else {
+        0.0
+    };
+    let mut sorted_buckets: Vec<((u8, u8, u8), (u64, u64, u64, u64))> =
+        buckets.into_iter().collect();
+    sorted_buckets.sort_by(|a, b| b.1 .0.cmp(&a.1 .0));
+    let palette = sorted_buckets
+        .into_iter()
+        .take(5)
+        .filter(|(_, (n, _, _, _))| *n > 0)
+        .map(|(_, (n, r, g, b))| {
+            format!(
+                "#{:02X}{:02X}{:02X}",
+                (r / n) as u8,
+                (g / n) as u8,
+                (b / n) as u8
+            )
+        })
+        .collect();
+
+    // Edge density/orientation from the small grayscale thumbnail.
+    let mut gray = vec![0f32; w * h];
+    for (i, p) in img.pixels().enumerate() {
+        gray[i] = 0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32;
+    }
+    let mut edge_hits = 0u64;
+    let mut edge_total = 0u64;
+    let mut horiz_energy = 0f64;
+    let mut vert_energy = 0f64;
+    for y in 0..h {
+        for x in 0..w {
+            let c = gray[y * w + x];
+            if x + 1 < w {
+                let d = (c - gray[y * w + x + 1]).abs();
+                horiz_energy += d as f64;
+                edge_total += 1;
+                if d > 24.0 {
+                    edge_hits += 1;
+                }
+            }
+            if y + 1 < h {
+                let d = (c - gray[(y + 1) * w + x]).abs();
+                vert_energy += d as f64;
+                edge_total += 1;
+                if d > 24.0 {
+                    edge_hits += 1;
+                }
+            }
+        }
+    }
+    let edge_density = if edge_total > 0 {
+        edge_hits as f32 / edge_total as f32
+    } else {
+        0.0
+    };
+    // `vert_energy` sums neighbor differences along y (horizontal edges),
+    // while `horiz_energy` sums differences along x (vertical edges).
+    let horizontal_edge = vert_energy;
+    let vertical_edge = horiz_energy;
+    let orientation = if horizontal_edge + vertical_edge < 1.0 {
+        "无明显方向"
+    } else if horizontal_edge > vertical_edge * 1.25 {
+        "横向结构为主"
+    } else if vertical_edge > horizontal_edge * 1.25 {
+        "纵向结构为主"
+    } else {
+        "均匀结构"
+    };
+    let saturation = if count > 0 { (sat_sum / count) as u8 } else { 0 };
+    PixelStats {
+        avg,
+        palette,
+        brightness: mean_luma.round().clamp(0.0, 255.0) as u8,
+        contrast: variance.sqrt().round().clamp(0.0, 255.0) as u8,
+        edge_density,
+        orientation,
+        saturation,
+    }
+}
+
+/// Fully offline image insight: dimensions, format, palette/brightness/contrast
+/// and local OCR layout/figure heuristics. No network, upload, external model
+/// or history-database write is involved.
+pub fn analyze_image_locally(path: &Path) -> LocalImageInsight {
+    let trimmed = path.to_string_lossy().into_owned();
+    let img = match image::open(path) {
+        Ok(i) => i,
+        Err(e) => return insight_failure(&trimmed, format!("读取图片失败: {e}")),
+    };
+    let width = img.width();
+    let height = img.height();
+    let format = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_uppercase();
+    let small = img.thumbnail(96, 96).to_rgba8();
+    let stats = compute_pixel_stats(&small);
+    let avg_color = format!("#{:02X}{:02X}{:02X}", stats.avg[0], stats.avg[1], stats.avg[2]);
 
     let (ort_ready, models_ready) = super::ocr::check_ocr_assets();
     let mut ocr_markdown = String::new();
+    let mut layout = Vec::new();
+    let mut figures = Vec::new();
     let mut ocr_note = "本机未安装离线 OCR 模型，已跳过文字提取".to_owned();
     if ort_ready && models_ready {
-        let res = super::ocr::ocr_image_file(&super::gallery::default_history_db_path(), path);
+        let res = super::ocr::ocr_image_file_internal(None, path);
         if res.ok {
             ocr_markdown = res.markdown.clone();
+            layout = res.layout.clone();
+            figures = res.figures.clone();
             ocr_note = if res.text.trim().is_empty() {
                 "图像中未识别到文字".to_owned()
             } else {
@@ -1527,13 +1673,91 @@ pub fn analyze_image_locally(path: &Path) -> LocalImageInsight {
             ocr_note = format!("离线 OCR 失败：{}", res.error.unwrap_or_default());
         }
     }
+
+    let category = if !ocr_markdown.trim().is_empty() {
+        "文档/文字图像"
+    } else if stats.brightness < 64 {
+        "暗色截图/图像"
+    } else if stats.saturation > 52 && stats.edge_density < 0.14 {
+        "照片/插画"
+    } else if stats.edge_density >= 0.03 || stats.contrast >= 42 {
+        "截图/界面图像"
+    } else {
+        "低细节图像"
+    };
+    let layout_summary = if layout.is_empty() && figures.is_empty() {
+        if ocr_markdown.trim().is_empty() {
+            "布局：未检测到文档块或图区块".to_owned()
+        } else {
+            "布局：已生成 Markdown 文本流（未检测到独立图表区）".to_owned()
+        }
+    } else {
+        let mut counts: HashMap<&str, usize> = HashMap::new();
+        for b in &layout {
+            *counts.entry(b.kind.as_str()).or_insert(0) += 1;
+        }
+        let kinds = counts
+            .iter()
+            .map(|(k, v)| format!("{k}×{v}"))
+            .collect::<Vec<_>>()
+            .join("、");
+        format!(
+            "布局：{} 个语义块{}\n图区块：{} 个（实验性启发式检测）",
+            layout.len(),
+            if kinds.is_empty() { String::new() } else { format!("（{kinds}）") },
+            figures.len()
+        )
+    };
+    let palette_text = if stats.palette.is_empty() {
+        "无".to_owned()
+    } else {
+        stats.palette.join(" / ")
+    };
     let summary = format!(
-        "{format} 图像 {width}×{height}，平均色 {avg_color}；{ocr_note}。本解读完全离线生成，未联网也不使用外部大模型。"
+        "{format} 图像 {width}×{height}，平均色 {avg_color}，主色 {palette_text}，亮度 {}，对比度 {}，边缘密度 {:.1}%，{}；类型倾向：{category}；{ocr_note}。本解读完全离线生成，未联网也不使用外部大模型。",
+        stats.brightness,
+        stats.contrast,
+        stats.edge_density * 100.0,
+        stats.orientation
     );
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("image");
     let mut markdown = format!(
-        "# 本地图像解读：{stem}\n\n- 尺寸：{width} × {height}\n- 格式：{format}\n- 平均色：`{avg_color}`\n- 说明：{summary}\n"
+        "# 本地图像解读：{stem}\n\n- 尺寸：{width} × {height}\n- 格式：{format}\n- 平均色：`{avg_color}`\n- 主色调色板：{palette_text}\n- 亮度：{} / 255\n- 对比度（亮度标准差）：{} / 255\n- 边缘密度：{:.2}%\n- 结构方向：{}\n- 类型倾向：{category}\n- {layout_summary}\n- 说明：{summary}\n",
+        stats.brightness,
+        stats.contrast,
+        stats.edge_density * 100.0,
+        stats.orientation
     );
+    if !layout.is_empty() {
+        markdown.push_str("\n## 布局块摘要\n\n");
+        for (i, b) in layout.iter().enumerate().take(30) {
+            let preview: String = b.text.chars().take(80).collect();
+            markdown.push_str(&format!(
+                "{}. `{}` @({}, {}) {}×{}：{}\n",
+                i + 1,
+                b.kind,
+                b.x,
+                b.y,
+                b.width,
+                b.height,
+                preview.replace('\n', " ")
+            ));
+        }
+    }
+    if !figures.is_empty() {
+        markdown.push_str("\n## 图区块\n\n");
+        for f in &figures {
+            markdown.push_str(&format!(
+                "- 图 {}：位置 ({}, {})，尺寸 {}×{}，约占画面 {:.1}%\n",
+                f.index,
+                f.x,
+                f.y,
+                f.width,
+                f.height,
+                f.area_ratio * 100.0
+            ));
+        }
+    }
     if !ocr_markdown.trim().is_empty() {
         markdown.push_str("\n## OCR 结构化文本\n\n");
         markdown.push_str(ocr_markdown.trim());
@@ -1546,10 +1770,141 @@ pub fn analyze_image_locally(path: &Path) -> LocalImageInsight {
         height,
         format,
         avg_color,
+        palette: stats.palette,
+        brightness: stats.brightness,
+        contrast: stats.contrast,
+        edge_density: stats.edge_density,
+        orientation: stats.orientation.to_owned(),
+        category: category.to_owned(),
+        layout,
+        figures,
+        layout_summary,
         summary,
         markdown,
         ocr_markdown,
         error: None,
+    }
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InsightToken {
+    pub request_id: u64,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AsyncInsightResult {
+    pub ready: bool,
+    pub in_flight: bool,
+    pub request_id: u64,
+    pub result: Option<LocalImageInsight>,
+}
+
+struct InsightWorkerState {
+    latest_seq: u64,
+    busy: bool,
+    pending: Option<(u64, PathBuf)>,
+    latest_done: Option<AsyncInsightResult>,
+}
+
+struct InsightWorker {
+    pair: Arc<(Mutex<InsightWorkerState>, Condvar)>,
+}
+
+static INSIGHT_WORKER: OnceLock<InsightWorker> = OnceLock::new();
+
+fn insight_worker() -> &'static InsightWorker {
+    INSIGHT_WORKER.get_or_init(|| {
+        let pair = Arc::new((
+            Mutex::new(InsightWorkerState {
+                latest_seq: 0,
+                busy: false,
+                pending: None,
+                latest_done: None,
+            }),
+            Condvar::new(),
+        ));
+        let worker_pair = Arc::clone(&pair);
+        let _ = std::thread::Builder::new()
+            .name("pixwit-insight".to_owned())
+            .spawn(move || {
+                let (lock, cvar) = &*worker_pair;
+                loop {
+                    let task = {
+                        let Ok(mut st) = lock.lock() else {
+                            return;
+                        };
+                        while st.pending.is_none() {
+                            st = match cvar.wait(st) {
+                                Ok(g) => g,
+                                Err(_) => return,
+                            };
+                        }
+                        st.busy = true;
+                        st.pending.take()
+                    };
+                    if let Some((req_id, path)) = task {
+                        let res = analyze_image_locally(&path);
+                        if let Ok(mut st) = lock.lock() {
+                            st.busy = st.pending.is_some();
+                            let should_store = st
+                                .latest_done
+                                .as_ref()
+                                .is_none_or(|prev| req_id >= prev.request_id);
+                            if should_store {
+                                st.latest_done = Some(AsyncInsightResult {
+                                    ready: req_id >= st.latest_seq && !st.busy,
+                                    in_flight: st.busy || req_id < st.latest_seq,
+                                    request_id: req_id,
+                                    result: Some(res),
+                                });
+                            }
+                        }
+                    }
+                }
+            });
+        InsightWorker { pair }
+    })
+}
+
+pub fn request_image_insight_async(path: &Path) -> InsightToken {
+    let worker = insight_worker();
+    let (lock, cvar) = &*worker.pair;
+    let Ok(mut st) = lock.lock() else {
+        return InsightToken { request_id: 0 };
+    };
+    st.latest_seq = st.latest_seq.saturating_add(1);
+    let seq = st.latest_seq;
+    st.busy = true;
+    st.pending = Some((seq, path.to_path_buf()));
+    cvar.notify_one();
+    InsightToken { request_id: seq }
+}
+
+pub fn poll_image_insight() -> AsyncInsightResult {
+    let worker = insight_worker();
+    let (lock, _) = &*worker.pair;
+    let Ok(st) = lock.lock() else {
+        return AsyncInsightResult {
+            ready: false,
+            in_flight: false,
+            request_id: 0,
+            result: None,
+        };
+    };
+    let in_flight = st.busy || st.pending.is_some();
+    if let Some(ref done) = st.latest_done {
+        let mut out = done.clone();
+        out.in_flight = in_flight || out.request_id < st.latest_seq;
+        out.ready = out.request_id >= st.latest_seq && !in_flight;
+        return out;
+    }
+    AsyncInsightResult {
+        ready: false,
+        in_flight,
+        request_id: st.latest_seq,
+        result: None,
     }
 }
 
@@ -1886,6 +2241,74 @@ mod tests {
         assert!(res.ok, "tiny crop failed: {}", res.message);
         let out_img = image::open(&res.output_path).unwrap();
         assert!(out_img.width() >= 1 && out_img.height() >= 1);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_local_insight_pixel_stats_and_async_worker() {
+        let base = std::env::temp_dir().join("pixwit_gallery_insight_test");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let src = base.join("doc.png");
+        // White page with dark horizontal "text" stripes and a colored block.
+        let mut img = ImageBuffer::from_pixel(240, 180, Rgba([250u8, 250, 250, 255]));
+        for y in (20..150).step_by(24) {
+            for x in 20..200 {
+                for dy in 0..6 {
+                    let _ = img.get_pixel_mut(x, y + dy);
+                    img.put_pixel(x, y + dy, Rgba([24, 24, 24, 255]));
+                }
+            }
+        }
+        for y in 70..105 {
+            for x in 120..190 {
+                img.put_pixel(x, y, Rgba([210, 60, 40, 255]));
+            }
+        }
+        img.save(&src).unwrap();
+
+        let stats = compute_pixel_stats(&img);
+        assert!(stats.brightness > 200, "brightness={}", stats.brightness);
+        assert!(!stats.palette.is_empty());
+        assert!(stats.edge_density > 0.02, "edge_density={}", stats.edge_density);
+        assert!(stats.orientation.contains("横向"), "orientation={}", stats.orientation);
+
+        let res = analyze_image_locally(&src);
+        assert!(res.ok, "err={:?}", res.error);
+        assert_eq!(res.width, 240);
+        assert_eq!(res.height, 180);
+        assert!(res.summary.contains("完全离线"));
+        assert!(!res.palette.is_empty());
+        assert!(!res.category.is_empty());
+        assert!(!res.layout_summary.is_empty());
+        assert!(res.markdown.contains("主色调色板"));
+
+        let token = request_image_insight_async(&src);
+        assert!(token.request_id > 0);
+        let mut done = poll_image_insight();
+        for _ in 0..300 {
+            done = poll_image_insight();
+            if done.ready && done.request_id == token.request_id {
+                break;
+            }
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(done.ready, "insight async not ready");
+        assert_eq!(done.request_id, token.request_id);
+        assert!(done.result.expect("insight result").ok);
+
+        let missing = request_image_insight_async(&base.join("missing.png"));
+        let mut failed = poll_image_insight();
+        for _ in 0..100 {
+            failed = poll_image_insight();
+            if failed.ready && failed.request_id == missing.request_id {
+                break;
+            }
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(failed.ready);
+        assert!(!failed.result.expect("failure insight").ok);
 
         let _ = fs::remove_dir_all(&base);
     }

@@ -61,6 +61,29 @@ export function cornersToImagePixels(
   }));
 }
 
+/** Checks that four ordered corners (TL, TR, BR, BL) form a non-degenerate,
+ * convex, non-self-intersecting quad. Coordinates may be normalized or pixels. */
+export function isConvexQuad(corners: readonly PerspectivePoint[], epsilon = 1e-6): boolean {
+  if (corners.length !== 4) return false;
+  if (corners.some((p) => !Number.isFinite(p.x) || !Number.isFinite(p.y))) return false;
+  let sign = 0;
+  for (let i = 0; i < 4; i += 1) {
+    const a = corners[i];
+    const b = corners[(i + 1) % 4];
+    const c = corners[(i + 2) % 4];
+    const abx = b.x - a.x;
+    const aby = b.y - a.y;
+    const bcx = c.x - b.x;
+    const bcy = c.y - b.y;
+    const cross = abx * bcy - aby * bcx;
+    if (Math.abs(cross) <= epsilon) return false;
+    const nextSign = cross > 0 ? 1 : -1;
+    if (sign === 0) sign = nextSign;
+    else if (nextSign !== sign) return false;
+  }
+  return true;
+}
+
 export function fitImageContainRect(
   containerWidth: number,
   containerHeight: number,

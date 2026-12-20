@@ -300,7 +300,52 @@ export function snapToKeyframe(
   return bestDist <= toleranceSec ? Number(best.toFixed(2)) : base;
 }
 
-export const EDITOR_SPEED_OPTIONS = [0.5, 1, 1.5, 2] as const;
+export const EDITOR_SPEED_OPTIONS = [0.25, 0.5, 1, 1.25, 1.5, 2, 3, 4] as const;
+
+export interface WaveformBar {
+  /** Fraction of the track width where this bar begins (0..1). */
+  leftRatio: number;
+  /** Fraction of the track width covered by this bar (0..1). */
+  widthRatio: number;
+  peak: number;
+}
+
+/** Maps native timeline peaks onto time-aligned waveform bars. The native
+ * extractor emits `peaksPerSec` buckets across the full video duration, so each
+ * bar is anchored to its true timestamp rather than merely flex-distributed. */
+export function audioWaveformBars(
+  peaks: readonly number[],
+  peaksPerSec: number,
+  durationSec: number,
+  trackWidthPx: number,
+  maxBars = 400,
+): WaveformBar[] {
+  if (!peaks || peaks.length === 0) return [];
+  const pps = Number.isFinite(peaksPerSec) && peaksPerSec > 0 ? peaksPerSec : 20;
+  const dur = Number.isFinite(durationSec) && durationSec > 0 ? durationSec : peaks.length / pps;
+  if (!Number.isFinite(dur) || dur <= 0) return [];
+  const width = Math.max(1, trackWidthPx);
+  const byPixels = Math.max(1, Math.floor(width / 2));
+  const count = Math.max(1, Math.min(maxBars, byPixels, peaks.length));
+  const bars: WaveformBar[] = [];
+  for (let i = 0; i < count; i += 1) {
+    const t0 = (i / count) * dur;
+    const t1 = ((i + 1) / count) * dur;
+    const from = Math.max(0, Math.min(peaks.length - 1, Math.floor(t0 * pps)));
+    const to = Math.max(from + 1, Math.min(peaks.length, Math.ceil(t1 * pps)));
+    let peak = 0;
+    for (let j = from; j < to; j += 1) {
+      const v = Number(peaks[j]);
+      if (Number.isFinite(v) && v > peak) peak = v;
+    }
+    bars.push({
+      leftRatio: i / count,
+      widthRatio: 1 / count,
+      peak: Math.max(0, Math.min(1, peak)),
+    });
+  }
+  return bars;
+}
 
 export function normalizeEditorSpeed(raw: number): number {
   if (!Number.isFinite(raw)) return 1;

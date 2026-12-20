@@ -3,22 +3,64 @@
 //! Unicode-math to LaTeX conversion. No network or extra model is required.
 
 use super::ocr::OcrBox;
+use serde::Serialize;
+
+#[derive(Clone, Debug, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct LayoutBlock {
+    pub kind: String,
+    pub text: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
 
 #[derive(Clone, Debug)]
 struct Line {
     blocks: Vec<OcrBox>,
+    /// Vertical center of the line in pixels.
     y: i32,
     height: i32,
 }
 
+fn join_cjk_aware(parts: impl IntoIterator<Item = String>) -> String {
+    let mut out = String::new();
+    for part in parts {
+        let text = part.trim();
+        if text.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            let last = out.chars().last().unwrap_or(' ');
+            let first = text.chars().next().unwrap_or(' ');
+            if !(is_cjk(last) && is_cjk(first)) {
+                out.push(' ');
+            }
+        }
+        out.push_str(text);
+    }
+    out
+}
+
 impl Line {
     fn text(&self) -> String {
+        join_cjk_aware(
+            self.blocks
+                .iter()
+                .map(|b| b.text.trim().to_owned())
+                .collect::<Vec<_>>(),
+        )
+    }
+    fn x_min(&self) -> i32 {
+        self.blocks.iter().map(|b| b.x).min().unwrap_or(0)
+    }
+    fn x_max(&self) -> i32 {
         self.blocks
             .iter()
-            .map(|b| b.text.trim())
-            .filter(|t| !t.is_empty())
-            .collect::<Vec<_>>()
-            .join(" ")
+            .map(|b| b.x + b.width)
+            .max()
+            .unwrap_or(0)
     }
 }
 
@@ -76,13 +118,177 @@ fn median_height(lines: &[Line]) -> f32 {
     hs[hs.len() / 2] as f32
 }
 
-fn split_table_cells(line: &Line) -> Vec<String> {
+fn math_symbol_to_latex(c: char) -> Option<&'static str> {
+    Some(match c {
+        '∫' => "\\int ",
+        '∑' => "\\sum ",
+        '√' => "\\sqrt ",
+        '≤' | '≦' => "\\le ",
+        '≥' | '≧' => "\\ge ",
+        '≠' => "\\ne ",
+        '≈' => "\\approx ",
+        '∞' => "\\infty ",
+        'π' => "\\pi ",
+        '±' => "\\pm ",
+        '×' => "\\times ",
+        '÷' => "\\div ",
+        '∂' => "\\partial ",
+        '∇' => "\\nabla ",
+        '∈' => "\\in ",
+        '∉' => "\\notin ",
+        '⊂' => "\\subset ",
+        '⊆' => "\\subseteq ",
+        '∪' => "\\cup ",
+        '∩' => "\\cap ",
+        '→' => "\\to ",
+        '⇒' => "\\Rightarrow ",
+        '⟹' => "\\Longrightarrow ",
+        'α' => "\\alpha ",
+        'β' => "\\beta ",
+        'γ' => "\\gamma ",
+        'δ' => "\\delta ",
+        'θ' => "\\theta ",
+        'λ' => "\\lambda ",
+        'μ' => "\\mu ",
+        'σ' => "\\sigma ",
+        'φ' => "\\phi ",
+        'ω' => "\\omega ",
+        'Δ' => "\\Delta ",
+        'Σ' => "\\Sigma ",
+        'Ω' => "\\Omega ",
+        _ => return None,
+    })
+}
+
+fn convert_math_symbols(input: &str) -> (String, bool) {
+    let mut has_math = false;
+    let mut out = String::with_capacity(input.len() + 16);
+    for c in input.chars() {
+        if let Some(replacement) = math_symbol_to_latex(c) {
+            has_math = true;
+            out.push_str(replacement);
+        } else {
+            out.push(c);
+        }
+    }
+    (out, has_math)
+}
+
+fn collapse_latex_ws(input: &str) -> String {
+    input.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn is_strong_math_symbol(c: char) -> bool {
+    matches!(
+        c,
+        '∫' | '∑' | '√' | '≤' | '≦' | '≥' | '≧' | '≠' | '≈' | '∞' | '∂' | '∇' | '∈' | '∉'
+            | '⊂' | '⊆' | '∪' | '∩' | '⇒' | '⟹' | '±' | '×' | '÷'
+    )
+}
+
+fn inline_math_with_cjk(raw: &str) -> String {
+    let chars: Vec<char> = raw.chars().collect();
+    let mut out = String::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if is_cjk(ch) {
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < chars.len() {
+            let c = chars[i];
+            if is_cjk(c) {
+                break;
+            }
+            let math_capable = math_symbol_to_latex(c).is_some()
+                || c.is_ascii_alphanumeric()
+                || " +-*/=^_()[]{}<>.,'~!|:;\\".contains(c);
+            if !math_capable {
+                break;
+            }
+            i += 1;
+        }
+        if i == start {
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        let seg: String = chars[start..i].iter().collect();
+        let has_symbol = seg.chars().any(|c| math_symbol_to_latex(c).is_some());
+        if !has_symbol {
+            out.push_str(&seg);
+            continue;
+        }
+        let trimmed = seg.trim();
+        if trimmed.is_empty() {
+            out.push_str(&seg);
+            continue;
+        }
+        if seg.starts_with(char::is_whitespace) {
+            out.push(' ');
+        }
+        let (converted, _) = convert_math_symbols(trimmed);
+        out.push('$');
+        out.push_str(&collapse_latex_ws(&converted));
+        out.push('$');
+        if seg.ends_with(char::is_whitespace) {
+            out.push(' ');
+        }
+    }
+    out
+}
+
+pub fn latexify_math_text(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let math_count = trimmed
+        .chars()
+        .filter(|c| math_symbol_to_latex(*c).is_some())
+        .count();
+    if math_count == 0 {
+        return None;
+    }
+    let has_cjk = trimmed.chars().any(is_cjk);
+    if has_cjk {
+        // Mixed prose keeps the original wording and converts only the math
+        // run into inline LaTeX without duplicating the whole line.
+        return Some(inline_math_with_cjk(trimmed));
+    }
+    let has_operand = trimmed.chars().any(|c| {
+        c.is_ascii_alphanumeric() || "=+-*/^()[]{}<>.,'\"".contains(c)
+    });
+    let has_strong = trimmed.chars().any(is_strong_math_symbol);
+    if math_count < 2 && !has_operand && !has_strong {
+        return None;
+    }
+    let (converted, has_math) = convert_math_symbols(trimmed);
+    if !has_math {
+        return None;
+    }
+    let safe = collapse_latex_ws(&converted.replace('$', "\\$"));
+    if safe.is_empty() {
+        return None;
+    }
+    Some(format!("$$\n{safe}\n$$"))
+}
+
+fn vertical_gap(prev: &Line, cur: &Line) -> f32 {
+    (cur.y - prev.y - (prev.height + cur.height) / 2) as f32
+}
+
+fn split_table_cell_spans(line: &Line) -> Vec<(String, i32)> {
     if line.blocks.len() < 2 {
         return Vec::new();
     }
     let gap_threshold = ((line.height as f32) * 1.6).max(32.0);
-    let mut cells: Vec<String> = Vec::new();
+    let mut cells: Vec<(String, i32)> = Vec::new();
     let mut current = String::new();
+    let mut current_x: Option<i32> = None;
     let mut prev_end: Option<i32> = None;
     for b in &line.blocks {
         let text = b.text.trim().to_owned();
@@ -90,9 +296,16 @@ fn split_table_cells(line: &Line) -> Vec<String> {
             && (b.x - end) as f32 > gap_threshold
         {
             if !current.trim().is_empty() {
-                cells.push(current.trim().to_owned());
+                cells.push((
+                    current.trim().to_owned(),
+                    current_x.unwrap_or(b.x),
+                ));
             }
             current.clear();
+            current_x = None;
+        }
+        if current_x.is_none() {
+            current_x = Some(b.x);
         }
         if !current.is_empty() {
             let last_char = current.chars().last().unwrap_or(' ');
@@ -105,9 +318,19 @@ fn split_table_cells(line: &Line) -> Vec<String> {
         prev_end = Some(b.x + b.width);
     }
     if !current.trim().is_empty() {
-        cells.push(current.trim().to_owned());
+        cells.push((
+            current.trim().to_owned(),
+            current_x.unwrap_or(0),
+        ));
     }
     cells
+}
+
+fn split_table_cells(line: &Line) -> Vec<String> {
+    split_table_cell_spans(line)
+        .into_iter()
+        .map(|(text, _)| text)
+        .collect()
 }
 
 fn escape_table_cell(cell: &str) -> String {
@@ -117,7 +340,7 @@ fn escape_table_cell(cell: &str) -> String {
 fn heading_prefix(line: &Line, median_h: f32, next_gap_ratio: f32) -> Option<&'static str> {
     let text = line.text();
     let chars = text.chars().count();
-    if line.blocks.len() != 1 || chars == 0 || chars > 64 {
+    if chars == 0 || chars > 64 {
         return None;
     }
     if text.ends_with(['。', '.', '；', ';', '，', ',']) {
@@ -165,7 +388,7 @@ fn list_prefix(text: &str) -> Option<String> {
         {
             let body = stripped.trim();
             if !body.is_empty() && body.chars().count() <= 200 {
-                return Some(format!("{}. {body}", digits));
+                return Some(format!("{digits}. {body}"));
             }
         }
     }
@@ -190,101 +413,109 @@ fn looks_like_code(text: &str) -> bool {
     t.contains("=>") || t.contains("::") || t.contains("&&") || t.contains("||")
 }
 
-fn math_symbol_to_latex(c: char) -> Option<&'static str> {
-    Some(match c {
-        '∫' => "\\int ",
-        '∑' => "\\sum ",
-        '√' => "\\sqrt ",
-        '≤' | '≦' => "\\le ",
-        '≥' | '≧' => "\\ge ",
-        '≠' => "\\ne ",
-        '≈' => "\\approx ",
-        '∞' => "\\infty ",
-        'π' => "\\pi ",
-        '±' => "\\pm ",
-        '×' => "\\times ",
-        '÷' => "\\div ",
-        '∂' => "\\partial ",
-        '∇' => "\\nabla ",
-        '∈' => "\\in ",
-        '∉' => "\\notin ",
-        '⊂' => "\\subset ",
-        '⊆' => "\\subseteq ",
-        '∪' => "\\cup ",
-        '∩' => "\\cap ",
-        '→' => "\\to ",
-        '⇒' => "\\Rightarrow ",
-        '⟹' => "\\Longrightarrow ",
-        'α' => "\\alpha ",
-        'β' => "\\beta ",
-        'γ' => "\\gamma ",
-        'δ' => "\\delta ",
-        'θ' => "\\theta ",
-        'λ' => "\\lambda ",
-        'μ' => "\\mu ",
-        'σ' => "\\sigma ",
-        'φ' => "\\phi ",
-        'ω' => "\\omega ",
-        'Δ' => "\\Delta ",
-        'Σ' => "\\Sigma ",
-        'Ω' => "\\Omega ",
-        _ => return None,
-    })
+fn code_language(first_line: &str) -> &'static str {
+    let t = first_line.trim();
+    if t.starts_with("#include") {
+        "c"
+    } else if t.starts_with("fn ")
+        || t.starts_with("pub fn ")
+        || t.starts_with("let mut ")
+        || t.starts_with("impl ")
+        || t.contains("::")
+    {
+        "rust"
+    } else if t.starts_with("def ") || t.starts_with("import ") && t.contains(" as ") {
+        "python"
+    } else if t.starts_with("function ")
+        || t.starts_with("const ")
+        || t.starts_with("let ")
+        || t.starts_with("var ")
+        || t.contains("=>")
+    {
+        if t.starts_with("interface ") || t.contains(": string") || t.contains(": number") {
+            "ts"
+        } else {
+            "js"
+        }
+    } else if t.starts_with("SELECT ") || t.starts_with("INSERT ") {
+        "sql"
+    } else {
+        ""
+    }
 }
 
-pub fn latexify_math_text(text: &str) -> Option<String> {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let mut has_math = false;
-    let mut out = String::with_capacity(trimmed.len() + 16);
-    for c in trimmed.chars() {
-        if let Some(replacement) = math_symbol_to_latex(c) {
-            has_math = true;
-            out.push_str(replacement);
-        } else {
-            out.push(c);
+fn estimate_char_width(lines: &[&Line]) -> f32 {
+    let mut samples: Vec<f32> = Vec::new();
+    for line in lines {
+        for b in &line.blocks {
+            let chars = b.text.trim().chars().count();
+            if chars > 0 {
+                samples.push(b.width as f32 / chars as f32);
+            }
         }
     }
-    // Require at least one math glyph so ordinary prose is never wrapped.
-    if !has_math {
-        return None;
+    if samples.is_empty() {
+        return 10.0;
     }
-    let safe = out.replace('$', "\\$");
-    let has_cjk = trimmed.chars().any(is_cjk);
-    if has_cjk {
-        // Mixed prose lines keep inline math; wrap the converted run inline.
-        Some(format!("{}（数学表达式：${}$）", trimmed, safe.trim()))
-    } else {
-        Some(format!("$$\n{}\n$$", safe.trim()))
-    }
+    samples.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    samples[samples.len() / 2].clamp(6.0, 24.0)
 }
 
-fn emit_table(lines: &[Line], start: usize) -> Option<(String, usize)> {
-    let first = split_table_cells(&lines[start]);
+fn emit_table(
+    lines: &[Line],
+    start: usize,
+    median_h: f32,
+) -> Option<(String, usize)> {
+    let first = split_table_cell_spans(&lines[start]);
     if first.len() < 2 {
         return None;
     }
-    let mut rows: Vec<Vec<String>> = vec![first.clone()];
+    let anchors: Vec<i32> = first.iter().map(|(_, x)| *x).collect();
+    let mut rows: Vec<Vec<String>> = vec![first.iter().map(|(t, _)| t.clone()).collect()];
     let mut idx = start + 1;
+    let mut prev = &lines[start];
+    let align_tol = (median_h * 4.0).max(48.0);
     while idx < lines.len() {
-        let cells = split_table_cells(&lines[idx]);
-        if cells.len() >= 2 && (cells.len() as i32 - first.len() as i32).abs() <= 1 {
-            rows.push(cells);
-            idx += 1;
-        } else {
+        let cur = &lines[idx];
+        let gap = vertical_gap(prev, cur);
+        if gap > median_h * 1.8 && gap > 24.0 {
             break;
         }
+        let spans = split_table_cell_spans(cur);
+        if spans.len() < 2 || spans.len() > 8 {
+            break;
+        }
+        let cur_text = cur.text();
+        if list_prefix(&cur_text).is_some() || looks_like_code(&cur_text) {
+            break;
+        }
+        let compare = anchors.len().min(spans.len());
+        let aligned = spans
+            .iter()
+            .take(compare)
+            .enumerate()
+            .filter(|(i, (_, x))| (*x - anchors[*i]).abs() as f32 <= align_tol)
+            .count();
+        if aligned < 2 {
+            break;
+        }
+        rows.push(spans.into_iter().map(|(t, _)| t).collect());
+        prev = cur;
+        idx += 1;
     }
     if rows.len() < 2 {
         return None;
     }
-    let cols = rows[0].len();
+    let cols = rows.iter().map(|r| r.len()).max().unwrap_or(1);
     let mut out = String::new();
+    let header = {
+        let mut h = rows[0].clone();
+        h.resize(cols, String::new());
+        h
+    };
     out.push_str("| ");
     out.push_str(
-        &rows[0]
+        &header
             .iter()
             .map(|c| escape_table_cell(c))
             .collect::<Vec<_>>()
@@ -309,6 +540,17 @@ fn emit_table(lines: &[Line], start: usize) -> Option<(String, usize)> {
     Some((out, idx))
 }
 
+fn ensure_block_break(out: &mut String) {
+    if out.is_empty() || out.ends_with("\n\n") {
+        return;
+    }
+    if out.ends_with('\n') {
+        out.push('\n');
+    } else {
+        out.push_str("\n\n");
+    }
+}
+
 /// Converts OCR blocks (top-down image coordinates) into a Markdown document.
 pub fn markdown_from_blocks(blocks: &[OcrBox]) -> String {
     let lines = group_lines(blocks.to_vec());
@@ -318,14 +560,14 @@ pub fn markdown_from_blocks(blocks: &[OcrBox]) -> String {
     let median_h = median_height(&lines);
     let mut out = String::new();
     let mut i = 0usize;
+    let mut prev_was_list = false;
     while i < lines.len() {
-        // GFM table: at least two consecutive multi-column rows.
-        if let Some((table, next)) = emit_table(&lines, i) {
-            if !out.ends_with("\n\n") && !out.is_empty() {
-                out.push('\n');
-            }
+        // GFM table: at least two consecutive aligned multi-column rows.
+        if let Some((table, next)) = emit_table(&lines, i, median_h) {
+            ensure_block_break(&mut out);
             out.push_str(&table);
             out.push('\n');
+            prev_was_list = false;
             i = next;
             continue;
         }
@@ -333,47 +575,69 @@ pub fn markdown_from_blocks(blocks: &[OcrBox]) -> String {
         let line = &lines[i];
         let text = line.text();
         let next_gap_ratio = if let Some(next) = lines.get(i + 1) {
-            let gap = (next.y - line.y - (line.height + next.height) / 2) as f32;
-            gap / median_h.max(1.0)
+            vertical_gap(line, next) / median_h.max(1.0)
         } else {
             1.5
         };
 
         if let Some(prefix) = heading_prefix(line, median_h, next_gap_ratio) {
+            ensure_block_break(&mut out);
             out.push_str(prefix);
             out.push_str(&text);
             out.push_str("\n\n");
+            prev_was_list = false;
             i += 1;
             continue;
         }
 
-        // Code fence for consecutive code-looking lines.
+        // Code fence for consecutive code-looking lines, preserving relative
+        // indentation from OCR x-coordinates and tagging a heuristic language.
         if looks_like_code(&text) {
             let mut j = i;
-            let mut code_lines: Vec<String> = Vec::new();
+            let mut code_lines: Vec<&Line> = Vec::new();
             while j < lines.len() && looks_like_code(&lines[j].text()) {
-                code_lines.push(lines[j].text());
+                code_lines.push(&lines[j]);
                 j += 1;
             }
             if code_lines.len() >= 2 {
-                out.push_str("```\n");
-                out.push_str(&code_lines.join("\n"));
-                out.push_str("\n```\n\n");
+                let min_x = code_lines.iter().map(|l| l.x_min()).min().unwrap_or(0);
+                let char_w = estimate_char_width(&code_lines);
+                let lang = code_language(&code_lines[0].text());
+                ensure_block_break(&mut out);
+                out.push_str("```");
+                out.push_str(lang);
+                out.push('\n');
+                for code_line in &code_lines {
+                    let indent = ((code_line.x_min() - min_x) as f32 / char_w)
+                        .round()
+                        .max(0.0) as usize;
+                    out.push_str(&" ".repeat(indent.min(24)));
+                    out.push_str(code_line.text().trim_end());
+                    out.push('\n');
+                }
+                out.push_str("```\n\n");
+                prev_was_list = false;
                 i = j;
                 continue;
             }
         }
 
         if let Some(item) = list_prefix(&text) {
+            if !prev_was_list {
+                ensure_block_break(&mut out);
+            }
             out.push_str(&item);
             out.push('\n');
+            prev_was_list = true;
             i += 1;
             continue;
         }
 
         if let Some(math) = latexify_math_text(&text) {
+            ensure_block_break(&mut out);
             out.push_str(&math);
             out.push_str("\n\n");
+            prev_was_list = false;
             i += 1;
             continue;
         }
@@ -385,7 +649,7 @@ pub fn markdown_from_blocks(blocks: &[OcrBox]) -> String {
         while j < lines.len() {
             let prev = &lines[j - 1];
             let cur = &lines[j];
-            let gap = (cur.y - prev.y - (prev.height + cur.height) / 2) as f32;
+            let gap = vertical_gap(prev, cur);
             let tight = gap / median_h.max(1.0) < 0.55;
             let cur_text = cur.text();
             if !tight
@@ -407,8 +671,10 @@ pub fn markdown_from_blocks(blocks: &[OcrBox]) -> String {
             }
             j += 1;
         }
+        ensure_block_break(&mut out);
         out.push_str(para.trim());
         out.push_str("\n\n");
+        prev_was_list = false;
         i = j;
     }
     let trimmed = out.trim_end().to_owned();
@@ -417,6 +683,83 @@ pub fn markdown_from_blocks(blocks: &[OcrBox]) -> String {
     } else {
         format!("{trimmed}\n")
     }
+}
+
+fn lines_bbox(lines: &[Line]) -> (i32, i32, i32, i32) {
+    let min_x = lines.iter().map(|l| l.x_min()).min().unwrap_or(0);
+    let max_x = lines.iter().map(|l| l.x_max()).max().unwrap_or(0);
+    let min_y = lines
+        .iter()
+        .flat_map(|l| l.blocks.iter().map(|b| b.y))
+        .min()
+        .unwrap_or(0);
+    let max_y = lines
+        .iter()
+        .flat_map(|l| l.blocks.iter().map(|b| b.y + b.height))
+        .max()
+        .unwrap_or(0);
+    (min_x, min_y, (max_x - min_x).max(0), (max_y - min_y).max(0))
+}
+
+/// Produces Stage B document layout blocks (heading/paragraph/list/table/code/
+/// formula) from OCR boxes without changing the Markdown output path.
+pub fn layout_blocks_from_boxes(blocks: &[OcrBox]) -> Vec<LayoutBlock> {
+    let lines = group_lines(blocks.to_vec());
+    if lines.is_empty() {
+        return Vec::new();
+    }
+    let median_h = median_height(&lines);
+    let mut out: Vec<LayoutBlock> = Vec::new();
+    let mut i = 0usize;
+    while i < lines.len() {
+        if let Some((_, next)) = emit_table(&lines, i, median_h) {
+            let slice = &lines[i..next];
+            let (x, y, w, h) = lines_bbox(slice);
+            let text = slice
+                .iter()
+                .map(|l| split_table_cells(l).join(" | "))
+                .collect::<Vec<_>>()
+                .join("\n");
+            out.push(LayoutBlock {
+                kind: "table".to_owned(),
+                text,
+                x,
+                y,
+                width: w,
+                height: h,
+            });
+            i = next;
+            continue;
+        }
+        let line = &lines[i];
+        let text = line.text();
+        let next_gap_ratio = lines
+            .get(i + 1)
+            .map(|next| vertical_gap(line, next) / median_h.max(1.0))
+            .unwrap_or(1.5);
+        let kind = if heading_prefix(line, median_h, next_gap_ratio).is_some() {
+            "heading"
+        } else if looks_like_code(&text) {
+            "code"
+        } else if list_prefix(&text).is_some() {
+            "list"
+        } else if latexify_math_text(&text).is_some() {
+            "formula"
+        } else {
+            "paragraph"
+        };
+        let (x, y, w, h) = lines_bbox(std::slice::from_ref(line));
+        out.push(LayoutBlock {
+            kind: kind.to_owned(),
+            text,
+            x,
+            y,
+            width: w,
+            height: h,
+        });
+        i += 1;
+    }
+    out
 }
 
 #[cfg(test)]
@@ -476,7 +819,7 @@ mod tests {
             b(20, 110, 260, 20, "x ≤ ∫ f dx + ∑ α"),
         ];
         let md = markdown_from_blocks(&blocks);
-        assert!(md.contains("```\nfn main() {\nreturn 0;\n}\n```"), "md={md}");
+        assert!(md.contains("```rust\nfn main() {\nreturn 0;\n}\n```"), "md={md}");
         assert!(md.contains("$$"), "md={md}");
         assert!(md.contains("\\le"), "md={md}");
         assert!(md.contains("\\int"), "md={md}");
@@ -487,5 +830,80 @@ mod tests {
         let blocks = vec![b(10, 10, 300, 20, "hello world")];
         let md = markdown_from_blocks(&blocks);
         assert_eq!(md, "hello world\n");
+    }
+
+    #[test]
+    fn cjk_join_inline_math_and_list_blank_line() {
+        // Two CJK boxes on the same visual heading line join without a space.
+        let heading_blocks = vec![
+            b(20, 10, 80, 42, "项目"),
+            b(100, 10, 80, 42, "报告"),
+        ];
+        let md = markdown_from_blocks(&heading_blocks);
+        assert_eq!(md, "项目报告\n");
+
+        // Mixed CJK+formula keeps original wording, converts inline math only.
+        let mixed = vec![b(20, 10, 420, 20, "面积为 S ≤ α 平方米")];
+        let md_mixed = markdown_from_blocks(&mixed);
+        assert!(
+            md_mixed.contains("面积为 $S \\le \\alpha$ 平方米"),
+            "md={md_mixed}"
+        );
+        assert!(!md_mixed.contains("数学表达式"), "md={md_mixed}");
+
+        // List followed by a paragraph keeps a blank line between blocks.
+        let blocks = vec![
+            b(20, 10, 160, 20, "• 第一项"),
+            b(20, 70, 200, 20, "后续段落"),
+        ];
+        let md_list = markdown_from_blocks(&blocks);
+        assert!(md_list.contains("- 第一项\n\n后续段落"), "md={md_list}");
+    }
+
+    #[test]
+    fn wider_table_rows_and_continuation_prose() {
+        let blocks = vec![
+            b(20, 10, 60, 20, "名称"),
+            b(220, 10, 60, 20, "数值"),
+            b(20, 40, 60, 20, "Alpha"),
+            b(220, 40, 60, 20, "42"),
+            b(400, 40, 60, 20, "备注一"),
+            b(20, 70, 60, 20, "Beta"),
+            b(220, 70, 60, 20, "7"),
+            // Prose/list row must not be swallowed as a table continuation.
+            b(20, 100, 100, 20, "• 表格后的列表项"),
+            b(300, 100, 120, 20, "不应进入表格"),
+        ];
+        let md = markdown_from_blocks(&blocks);
+        assert_eq!(
+            md.lines().find(|l| l.contains("名称")).unwrap(),
+            "| 名称 | 数值 |  |"
+        );
+        assert_eq!(
+            md.lines().find(|l| l.contains("Alpha")).unwrap(),
+            "| Alpha | 42 | 备注一 |"
+        );
+        assert!(md.contains("- 表格后的列表项"), "md={md}");
+    }
+
+    #[test]
+    fn code_indentation_and_layout_blocks() {
+        let blocks = vec![
+            b(60, 10, 240, 42, "章节标题"),
+            b(20, 80, 220, 20, "fn main() {"),
+            b(56, 106, 180, 20, "return 0;"),
+            b(20, 132, 60, 20, "}"),
+            b(20, 180, 160, 20, "• 列表项"),
+            b(20, 210, 260, 20, "x ≤ α"),
+        ];
+        let md = markdown_from_blocks(&blocks);
+        assert!(md.contains("```rust\nfn main() {\n  return 0;\n}\n```"), "md={md}");
+        let layout = layout_blocks_from_boxes(&blocks);
+        let kinds: Vec<&str> = layout.iter().map(|b| b.kind.as_str()).collect();
+        assert!(kinds.contains(&"heading"), "kinds={kinds:?}");
+        assert!(kinds.contains(&"code"), "kinds={kinds:?}");
+        assert!(kinds.contains(&"list"), "kinds={kinds:?}");
+        assert!(kinds.contains(&"formula"), "kinds={kinds:?}");
+        assert!(layout.iter().any(|b| b.kind == "heading" && b.text == "章节标题"));
     }
 }

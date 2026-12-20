@@ -4,6 +4,7 @@ import { PixWitCore } from "pixwit-native";
 
 import { openFolderPicker } from "./FolderPickerWindow";
 import {
+  audioWaveformBars,
   buildDefaultOutputName,
   buildMultiCutOutputName,
   durationAtSpeed,
@@ -20,6 +21,7 @@ import {
   type CutRangeInput,
   type ExportFormat,
 } from "./mediaStudioLogic";
+import { activeLocale, normalizeLocale, t, tr } from "./i18n";
 import { getTheme } from "./theme";
 import { openVideoPicker } from "./VideoPickerWindow";
 
@@ -79,6 +81,48 @@ interface VideoTimelineResult {
   message: string;
 }
 
+interface AsyncVideoTimelineResult {
+  ready: boolean;
+  inFlight: boolean;
+  requestId: number;
+  result?: VideoTimelineResult | null;
+}
+
+interface GifFramePreview {
+  index: number;
+  delayMs: number;
+  width: number;
+  height: number;
+  dataUrl: string;
+}
+
+interface GifFramesResult {
+  ok: boolean;
+  path: string;
+  width: number;
+  height: number;
+  totalDurationMs: number;
+  frames: GifFramePreview[];
+  truncated: boolean;
+  error?: string | null;
+  message: string;
+}
+
+interface AsyncGifFramesResult {
+  ready: boolean;
+  inFlight: boolean;
+  requestId: number;
+  result?: GifFramesResult | null;
+}
+
+interface GifEditStatus {
+  ok: boolean;
+  active: boolean;
+  outputPath: string;
+  frameCount: number;
+  message: string;
+}
+
 interface ExportJobStatus {
   ok: boolean;
   active: boolean;
@@ -100,6 +144,11 @@ interface RangeSnapshot {
   endText: string;
   cutStartText: string;
   cutEndText: string;
+  speed: number;
+  speedText: string;
+  multiCutEnabled: boolean;
+  extraCuts: CutRangeInput[];
+  snapKeyframes: boolean;
 }
 
 const videoPath = signal<string>("");
@@ -119,6 +168,7 @@ const gifFps = signal<number>(15);
 const gifWidth = signal<number>(640);
 
 const editorSpeed = signal<number>(1);
+const editorSpeedText = signal<string>("1");
 const snapKeyframes = signal<boolean>(true);
 const timelineKeyframes = signal<number[]>([]);
 const timelineAudioPeaks = signal<number[]>([]);
@@ -142,7 +192,7 @@ const videoLoaded = signal<boolean>(false);
 const videoBuffering = signal<boolean>(false);
 const nativeVideoFailed = signal<boolean>(false);
 
-const studioStatus = signal<string>("正在解析视频...");
+const studioStatus = signal<string>(tr("正在解析视频...", "Probing video..."));
 const studioError = signal<boolean>(false);
 const exportJob = signal<ExportJobStatus | null>(null);
 
@@ -154,12 +204,14 @@ let nativeSeekTimer: number | undefined;
 let probePollTimer: number | undefined;
 let previewPollTimer: number | undefined;
 let filmstripPollTimer: number | undefined;
+let timelinePollTimer: number | undefined;
 let exportPollTimer: number | undefined;
-let activeDragTarget: "playhead" | "in" | "out" = "playhead";
+let activeDragTarget = "playhead";
 let activeProbeReqId = 0;
 let activePreviewReqId = 0;
 let activeFilmstripReqId = 0;
 let activeTimelineToken = 0;
+let activeTimelineReqId = 0;
 let previewBusy = false;
 let lastLoopSeekTs = 0;
 let pendingNativeSeekSec: number | null = null;
@@ -181,6 +233,11 @@ function currentSnapshot(): RangeSnapshot {
     endText: endSecText(),
     cutStartText: cutStartText(),
     cutEndText: cutEndText(),
+    speed: editorSpeed(),
+    speedText: editorSpeedText(),
+    multiCutEnabled: multiCutEnabled(),
+    extraCuts: extraCuts().map((c) => ({ startText: c.startText, endText: c.endText })),
+    snapKeyframes: snapKeyframes(),
   };
 }
 
@@ -196,6 +253,16 @@ function applySnapshot(snap: RangeSnapshot) {
   endSecText.set(snap.endText);
   cutStartText.set(snap.cutStartText);
   cutEndText.set(snap.cutEndText);
+  const speed = normalizeEditorSpeed(snap.speed);
+  editorSpeed.set(speed);
+  editorSpeedText.set(snap.speedText ?? String(speed));
+  multiCutEnabled.set(Boolean(snap.multiCutEnabled));
+  extraCuts.set(
+    Array.isArray(snap.extraCuts) && snap.extraCuts.length > 0
+      ? snap.extraCuts.map((c) => ({ startText: c.startText, endText: c.endText }))
+      : [{ startText: "1.0", endText: "2.0" }],
+  );
+  snapKeyframes.set(snap.snapKeyframes !== false);
   syncAutoOutputName();
 }
 
@@ -232,7 +299,13 @@ function syncAutoOutputName() {
   outputName.set(buildDefaultOutputName(videoPath(), clipMode(), s, e, cs, ce));
 }
 
-function updateExtraCut(index: number, field: "startText" | "endText", value: string) {
+function updateExtraCut(
+  index: number,
+  field: "startText" | "endText",
+  value: string,
+  recordUndo = true,
+) {
+  if (recordUndo) pushUndoSnapshot();
   extraCuts.update((list) =>
     list.map((cut, i) => (i === index ? { ...cut, [field]: value } : cut)),
   );
@@ -240,6 +313,7 @@ function updateExtraCut(index: number, field: "startText" | "endText", value: st
 }
 
 function addExtraCut() {
+  pushUndoSnapshot();
   const dur = probeInfo()?.durationSec ?? 0;
   const list = extraCuts();
   const lastEnd = Number.parseFloat(list[list.length - 1]?.endText ?? "0") || 0;
@@ -253,50 +327,53 @@ function addExtraCut() {
 }
 
 function removeExtraCut(index: number) {
+  pushUndoSnapshot();
   extraCuts.update((list) => list.filter((_, i) => i !== index));
   syncAutoOutputName();
 }
 
-function downsampleAudioPeaks(peaks: readonly number[], buckets: number): number[] {
-  if (!peaks || peaks.length === 0 || buckets <= 0) return [];
-  const count = Math.min(buckets, peaks.length);
-  const result: number[] = [];
-  for (let i = 0; i < count; i += 1) {
-    const from = Math.floor((i * peaks.length) / count);
-    const to = Math.max(from + 1, Math.floor(((i + 1) * peaks.length) / count));
-    let max = 0;
-    for (let j = from; j < to && j < peaks.length; j += 1) {
-      if (peaks[j] > max) max = peaks[j];
-    }
-    result.push(Math.max(0, Math.min(1, max)));
+function stopTimelinePollTimer() {
+  if (timelinePollTimer !== undefined) {
+    clearInterval(timelinePollTimer);
+    timelinePollTimer = undefined;
   }
-  return result;
 }
 
 function requestVideoTimeline(path: string, durationSec: number) {
-  const token = ++activeTimelineToken;
+  const generation = ++activeTimelineToken;
+  stopTimelinePollTimer();
   timelineExtracting.set(true);
-  setTimeout(() => {
-    if (videoPath() !== path || token !== activeTimelineToken) return;
-    let res: VideoTimelineResult = {
-      ok: false,
-      path,
-      durationSec,
-      keyframesSec: [],
-      audioPeaks: [],
-      peaksPerSec: 20,
-      message: "时间线提取失败",
-    };
-    try {
-      res = parseJson<VideoTimelineResult>(
-        PixWitCore.extractVideoTimeline(path, durationSec),
-        res,
-      );
-    } catch {
-      res = { ...res, message: "时间线提取调用失败" };
-    }
-    if (videoPath() !== path || token !== activeTimelineToken) return;
+  timelineKeyframes.set([]);
+  timelineAudioPeaks.set([]);
+  timelinePeaksPerSec.set(20);
+  activeTimelineReqId = 0;
+  const tok = parseJson<AsyncRequestToken>(
+    PixWitCore.requestVideoTimelineAsync(path, durationSec),
+    { requestId: 0 },
+  );
+  if (tok.requestId <= 0) {
     timelineExtracting.set(false);
+    studioStatus.set(tr("无法启动后台时间线提取", "Unable to start background timeline extraction"));
+    return;
+  }
+  activeTimelineReqId = tok.requestId;
+  timelinePollTimer = setInterval(() => {
+    if (generation !== activeTimelineToken || videoPath() !== path || !timelineExtracting()) {
+      stopTimelinePollTimer();
+      return;
+    }
+    const asyncRes = parseJson<AsyncVideoTimelineResult>(PixWitCore.pollVideoTimeline(), {
+      ready: false,
+      inFlight: false,
+      requestId: 0,
+      result: null,
+    });
+    if (!(asyncRes.ready && !asyncRes.inFlight && asyncRes.requestId === activeTimelineReqId && asyncRes.result)) {
+      return;
+    }
+    stopTimelinePollTimer();
+    timelineExtracting.set(false);
+    const res = asyncRes.result;
     if (res.ok) {
       timelineKeyframes.set(Array.isArray(res.keyframesSec) ? res.keyframesSec : []);
       timelineAudioPeaks.set(Array.isArray(res.audioPeaks) ? res.audioPeaks : []);
@@ -304,6 +381,8 @@ function requestVideoTimeline(path: string, durationSec: number) {
     } else {
       timelineKeyframes.set([]);
       timelineAudioPeaks.set([]);
+      timelinePeaksPerSec.set(20);
+      studioStatus.set(res.message || tr("时间线提取失败", "Timeline extraction failed"));
     }
   }, 60);
 }
@@ -348,6 +427,7 @@ function stopMediaBackgroundPollers() {
   stopProbePollTimer();
   stopPreviewPollTimer();
   stopFilmstripPollTimer();
+  stopTimelinePollTimer();
   previewBusy = false;
 }
 
@@ -362,7 +442,7 @@ function requestPreviewFrameNow(tSec: number) {
     requestId: 0,
   });
   if (tok.requestId <= 0) {
-    previewError.set("无法请求预览抽帧");
+    previewError.set(tr("无法请求预览抽帧", "Unable to request preview frame"));
     return;
   }
   activePreviewReqId = tok.requestId;
@@ -384,7 +464,7 @@ function requestPreviewFrameNow(tSec: number) {
           previewFrameUrl.set(res.dataUrl);
           previewError.set(null);
         } else if (res.ready && !res.ok) {
-          previewError.set(res.error ?? "无法预览该时间点");
+          previewError.set(res.error ?? tr("无法预览该时间点", "Unable to preview this timestamp"));
         }
         if (res.ready && !res.inFlight) {
           stopPreviewPollTimer();
@@ -596,7 +676,10 @@ function handleNativeError(e: { message: string; code?: string }) {
   nativeVideoFailed.set(true);
   previewFrameUrl.set("");
   studioError.set(false);
-  studioStatus.set(`原生播放器不可用（${e.code || e.message || "解码失败"}），已切换为静态帧预览`);
+  studioStatus.set(tr(
+    `原生播放器不可用（${e.code || e.message || tr("解码失败", "decode failed")}），已切换为静态帧预览`,
+    `Native player unavailable (${e.code || e.message || "decode failed"}); using still-frame preview`,
+  ));
   requestPreviewFrameNow(playheadSec());
 }
 
@@ -652,7 +735,7 @@ export function prepareEditorSession(
       outputSize: 0,
       outputDurationSec: 0,
       format: exportFormat(),
-      message: "正在取消导出...",
+      message: tr("正在取消导出...", "Cancelling export..."),
     });
     exportJob.set(cancelled);
   }
@@ -663,7 +746,7 @@ export function prepareEditorSession(
   outputDir.set(split.dir);
   exportJob.set(null);
   studioError.set(false);
-  studioStatus.set("正在解析视频...");
+  studioStatus.set(tr("正在解析视频...", "Probing video..."));
   probeInfo.set(null);
   probeLoading.set(true);
   nativeVideoFailed.set(false);
@@ -675,6 +758,7 @@ export function prepareEditorSession(
   timelineExtracting.set(false);
   multiCutEnabled.set(false);
   editorSpeed.set(1);
+  editorSpeedText.set("1");
   extraCuts.set([{ startText: "1.0", endText: "2.0" }]);
   undoHistory.set([]);
   redoHistory.set([]);
@@ -690,7 +774,7 @@ export function prepareEditorSession(
   if (tok.requestId <= 0) {
     probeLoading.set(false);
     studioError.set(true);
-    studioStatus.set("无法启动异步视频探测");
+    studioStatus.set(tr("无法启动异步视频探测", "Unable to start async video probing"));
     return;
   }
   activeProbeReqId = tok.requestId;
@@ -719,7 +803,7 @@ export function prepareEditorSession(
       height: 0,
       fileSize: 0,
       hasAudio: false,
-      error: "视频解析失败",
+      error: tr("视频解析失败", "Video probing failed"),
     };
     probeInfo.set(probe);
     if (probe.ok) {
@@ -740,7 +824,7 @@ export function prepareEditorSession(
       playheadSec.set(resumed);
       syncAutoOutputName();
       studioError.set(false);
-      studioStatus.set("已就绪：可拖动时间轴或播放预览，确认区间后导出");
+      studioStatus.set(tr("已就绪：可拖动时间轴或播放预览，确认区间后导出", "Ready: drag the timeline or preview, then export"));
 
       setTimeout(() => {
         if (videoPath() !== trimmed) return;
@@ -749,7 +833,7 @@ export function prepareEditorSession(
       }, 10);
     } else {
       studioError.set(true);
-      studioStatus.set(probe.error ?? "解析视频失败");
+      studioStatus.set(probe.error ?? tr("解析视频失败", "Video probing failed"));
     }
   }, 50);
 }
@@ -778,18 +862,24 @@ function handleStartExport() {
   const multiVal = validateMultiCutRanges(dur, extraCuts());
   if (useMulti && !multiVal.ok) {
     studioError.set(true);
-    studioStatus.set(multiVal.error ?? "请修正多段删减区间后再导出");
+    studioStatus.set(multiVal.error ?? tr("请修正多段删减区间后再导出", "Fix the multi-cut ranges before exporting"));
     return;
   }
   if (!useMulti && !val.ok) {
     studioError.set(true);
-    studioStatus.set(val.startError ?? val.endError ?? "请修正时间范围后再导出");
+    studioStatus.set(val.startError ?? val.endError ?? tr("请修正时间范围后再导出", "Fix the time range before exporting"));
     return;
   }
 
   stopPlayback();
+  const parsedSpeed = Number.parseFloat(editorSpeedText());
+  if (!Number.isFinite(parsedSpeed) || parsedSpeed < 0.25 || parsedSpeed > 4) {
+    studioError.set(true);
+    studioStatus.set(tr("倍速需在 0.25–4 之间，请修正后再导出", "Speed must be between 0.25 and 4; fix it before exporting"));
+    return;
+  }
   studioError.set(false);
-  const speed = normalizeEditorSpeed(editorSpeed());
+  const speed = normalizeEditorSpeed(parsedSpeed);
   const req = {
     inputPath: path,
     format: exportFormat(),
@@ -823,7 +913,7 @@ function handleStartExport() {
     outputSize: 0,
     outputDurationSec: 0,
     format: exportFormat(),
-    message: "启动导出失败",
+    message: tr("启动导出失败", "Unable to start export"),
   });
   exportJob.set(initial);
   studioStatus.set(initial.message);
@@ -856,7 +946,7 @@ function handleCancelExport() {
     outputSize: 0,
     outputDurationSec: 0,
     format: exportFormat(),
-    message: "正在取消导出...",
+    message: tr("正在取消导出...", "Cancelling export..."),
   });
   exportJob.set(st);
   studioStatus.set(st.message);
@@ -887,6 +977,8 @@ export function cleanupEditorSession(cancelExportIfBusy = true) {
   activePreviewReqId = 0;
   activeFilmstripReqId = 0;
   activeTimelineToken += 1;
+  activeTimelineReqId = 0;
+  stopTimelinePollTimer();
   timelineExtracting.set(false);
   previewBusy = false;
   probeLoading.set(false);
@@ -930,6 +1022,23 @@ export function handleEditorKeyDown(e: {
   }
   if (k === "o" || k === "O") {
     setOutPointFromPlayhead();
+    return true;
+  }
+  if (k === "s" || k === "S") {
+    const options = EDITOR_SPEED_OPTIONS;
+    const curIdx = options.findIndex((sp) => Math.abs(sp - editorSpeed()) < 1e-6);
+    const next = options[(curIdx + 1) % options.length];
+    pushUndoSnapshot();
+    editorSpeed.set(next);
+    editorSpeedText.set(String(next));
+    studioStatus.set(tr(`播放与导出倍速已设为 ${next}x`, `Playback and export speed set to ${next}x`));
+    return true;
+  }
+  if (k === "m" || k === "M") {
+    pushUndoSnapshot();
+    multiCutEnabled.set(!multiCutEnabled());
+    syncAutoOutputName();
+    studioStatus.set(multiCutEnabled() ? tr("已启用多段删减", "Multi-cut enabled") : tr("已切换回单段剪辑", "Switched to single-range editing"));
     return true;
   }
   if (k === "Enter" && !exportJob()?.active && probeInfo()?.ok) {
@@ -981,11 +1090,39 @@ export function MediaEditorPanel() {
       mp4Crf: mp4Crf(),
     });
   const exportReady = () =>
-    Boolean(p()?.ok) && (multiCutEnabled() ? multiVal().ok : rangeVal().ok);
+    Boolean(p()?.ok) && speedTextValid() && (multiCutEnabled() ? multiVal().ok : rangeVal().ok);
 
   const job = () => exportJob();
   const isBusy = () => Boolean(job()?.active);
   const finishedOk = () => Boolean(job() && !job()!.active && job()!.ok && job()!.stage === "completed");
+
+  const applySpeedPreset = (sp: number) => {
+    const norm = normalizeEditorSpeed(sp);
+    if (Math.abs(norm - editorSpeed()) > 1e-6) pushUndoSnapshot();
+    editorSpeed.set(norm);
+    editorSpeedText.set(String(norm));
+    studioStatus.set(tr(`播放与导出倍速已设为 ${norm}x`, `Playback and export speed set to ${norm}x`));
+  };
+
+  const applySpeedText = (raw: string) => {
+    const parsed = Number.parseFloat(raw);
+    if (!Number.isFinite(parsed) || parsed < 0.25 || parsed > 4) {
+      editorSpeedText.set(raw);
+      return;
+    }
+    const norm = normalizeEditorSpeed(parsed);
+    if (Math.abs(norm - editorSpeed()) > 1e-6) {
+      pushUndoSnapshot();
+      editorSpeed.set(norm);
+      studioStatus.set(tr(`播放与导出倍速已设为 ${norm}x`, `Playback and export speed set to ${norm}x`));
+    }
+    editorSpeedText.set(raw);
+  };
+
+  const speedTextValid = () => {
+    const parsed = Number.parseFloat(editorSpeedText());
+    return Number.isFinite(parsed) && parsed >= 0.25 && parsed <= 4;
+  };
 
   const activeStartSec = () => {
     const v = rangeVal();
@@ -1005,13 +1142,42 @@ export function MediaEditorPanel() {
     return Math.max(0, Math.min(total, (x / w) * total));
   };
 
+  const snapSec = (rawSec: number, total: number) =>
+    snapKeyframes()
+      ? Number(snapToKeyframe(rawSec, timelineKeyframes(), 0.35, total).toFixed(1))
+      : Number(rawSec.toFixed(1));
+
   const updateBoundaryFromX = (x: number) => {
     const total = dur();
     if (total <= 0.1) return;
     const rawSec = Number(secFromX(x).toFixed(1));
-    const sec = snapKeyframes()
-      ? Number(snapToKeyframe(rawSec, timelineKeyframes(), 0.35, total).toFixed(1))
-      : rawSec;
+    const sec = snapSec(rawSec, total);
+    if (activeDragTarget.startsWith("cut:")) {
+      const [, idxText, field] = activeDragTarget.split(":");
+      const idx = Number.parseInt(idxText, 10);
+      const list = extraCuts();
+      const cur = list[idx];
+      if (cur) {
+        const prevEnd = idx > 0 ? Number.parseFloat(list[idx - 1].endText) || 0 : 0;
+        const nextStart =
+          idx + 1 < list.length ? Number.parseFloat(list[idx + 1].startText) || total : total;
+        const selfStart = Number.parseFloat(cur.startText) || 0;
+        const selfEnd = Number.parseFloat(cur.endText) || total;
+        if (field === "start") {
+          const upper = Math.max(0, Math.min(selfEnd - 0.05, nextStart - 0.05));
+          const nextVal = Math.max(prevEnd + 0.05, Math.min(upper, sec));
+          updateExtraCut(idx, "startText", nextVal.toFixed(1), false);
+          seekPlayhead(nextVal, false);
+        } else {
+          const lower = Math.max(selfStart + 0.05, prevEnd + 0.05);
+          const upper = Math.max(lower, nextStart - 0.05);
+          const nextVal = Math.max(lower, Math.min(upper, sec));
+          updateExtraCut(idx, "endText", nextVal.toFixed(1), false);
+          seekPlayhead(nextVal, false);
+        }
+      }
+      return;
+    }
     if (activeDragTarget === "playhead" || multiCutEnabled()) {
       seekPlayhead(sec, false);
       return;
@@ -1048,8 +1214,30 @@ export function MediaEditorPanel() {
       const inX = (activeStartSec() / total) * w;
       const outX = (activeEndSec() / total) * w;
       if (multiCutEnabled()) {
-        activeDragTarget = "playhead";
-      } else if (Math.abs(e.locationX - inX) <= 12) {
+        let picked: { idx: number; field: "start" | "end"; dist: number } | null = null;
+        for (let idx = 0; idx < extraCuts().length; idx += 1) {
+          const cut = extraCuts()[idx];
+          const cs = Number.parseFloat(cut.startText);
+          const ce = Number.parseFloat(cut.endText);
+          if (Number.isFinite(cs)) {
+            const d = Math.abs(e.locationX - (Math.max(0, Math.min(total, cs)) / total) * w);
+            if (d <= 12 && (!picked || d < picked.dist)) picked = { idx, field: "start", dist: d };
+          }
+          if (Number.isFinite(ce)) {
+            const d = Math.abs(e.locationX - (Math.max(0, Math.min(total, ce)) / total) * w);
+            if (d <= 12 && (!picked || d < picked.dist)) picked = { idx, field: "end", dist: d };
+          }
+        }
+        if (picked) {
+          pushUndoSnapshot();
+          activeDragTarget = `cut:${picked.idx}:${picked.field}`;
+        } else {
+          activeDragTarget = "playhead";
+        }
+        updateBoundaryFromX(e.locationX);
+        return;
+      }
+      if (Math.abs(e.locationX - inX) <= 12) {
         pushUndoSnapshot();
         activeDragTarget = "in";
       } else if (Math.abs(e.locationX - outX) <= 12) {
@@ -1065,6 +1253,7 @@ export function MediaEditorPanel() {
     },
     onPanResponderRelease: () => {
       flushEditorSeek(playheadSec());
+      activeDragTarget = "playhead";
     },
   });
 
@@ -1093,7 +1282,7 @@ export function MediaEditorPanel() {
                 height: 38,
                 backgroundColor: M.bgBar,
                 borderBottomWidth: 1,
-                borderBottomColor: "rgba(255, 255, 255, 0.06)",
+                borderBottomColor: M.borderHairline,
                 paddingLeft: 12,
                 paddingRight: 14,
                 flexDirection: "row",
@@ -1105,7 +1294,7 @@ export function MediaEditorPanel() {
               <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexShrink: 1 }}>
                 <Button
                   onPress={exitMediaEditor}
-                  accessibilityLabel="返回查看"
+                  accessibilityLabel={t("viewer.backViewer")}
                   hoverStyle={{ backgroundColor: M.ghostHover }}
                   style={{
                     height: 26,
@@ -1118,9 +1307,9 @@ export function MediaEditorPanel() {
                     justifyContent: "center",
                   }}
                 >
-                  <Text style={{ color: M.textPrimary, fontSize: 11.5 }}>← 返回查看</Text>
+                  <Text style={{ color: M.textPrimary, fontSize: 11.5 }}>{t("editor.back")}</Text>
                 </Button>
-                <Text style={{ color: M.textPrimary, fontSize: 12.5, fontWeight: "600" }}>视频编辑器</Text>
+                <Text style={{ color: M.textPrimary, fontSize: 12.5, fontWeight: "600" }}>{t("editor.title")}</Text>
                 <Text
                   style={{
                     color: M.textMuted,
@@ -1132,7 +1321,7 @@ export function MediaEditorPanel() {
                   {split().fileName}
                 </Text>
               </View>
-              <Text style={{ color: M.textMuted, fontSize: 11 }}>Space 播放 · I/O 设点 · Enter 导出 · Esc 返回</Text>
+              <Text style={{ color: M.textMuted, fontSize: 11 }}>{tr("Space 播放 · S 倍速 · M 多段 · I/O 设点 · Enter 导出 · Esc 返回", "Space play · S speed · M multi-cut · I/O set points · Enter export · Esc back")}</Text>
             </View>
 
             <Scroll
@@ -1167,7 +1356,7 @@ export function MediaEditorPanel() {
                   textOverflow: "ellipsis",
                 }}
               >
-                {split().fileName || "未选择视频文件（支持直接拖入窗口）"}
+                {split().fileName || tr("未选择视频文件（支持直接拖入窗口）", "No video selected (drag a file into the window)")}
               </Text>
               {p()?.ok ? (
                 <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
@@ -1191,7 +1380,7 @@ export function MediaEditorPanel() {
                 textOverflow: "ellipsis-middle",
               }}
             >
-              {split().dir || "支持 MP4 / M4V / MKV / MOV / AVI / WebM"}
+              {split().dir || tr("支持 MP4 / M4V / MKV / MOV / AVI / WebM", "Supports MP4 / M4V / MKV / MOV / AVI / WebM")}
             </Text>
           </View>
 
@@ -1200,7 +1389,7 @@ export function MediaEditorPanel() {
               <Button
                 onPress={() => {
                   PixWitCore.copyText(videoPath());
-                  studioStatus.set("已复制源视频路径");
+                  studioStatus.set(tr("已复制源视频路径", "Source video path copied"));
                 }}
                 hoverStyle={{ backgroundColor: M.ghostHover }}
                 style={{
@@ -1214,12 +1403,12 @@ export function MediaEditorPanel() {
                   justifyContent: "center",
                 }}
               >
-                <Text style={{ color: M.textSecondary, fontSize: 11.5 }}>复制路径</Text>
+                <Text style={{ color: M.textSecondary, fontSize: 11.5 }}>{t("editor.copyPath")}</Text>
               </Button>
             ) : null}
             <Button
               onPress={handlePickVideo}
-              accessibilityLabel="选择视频"
+              accessibilityLabel={t("editor.pickVideo")}
               hoverStyle={{ backgroundColor: videoPath() ? M.ghostHover : M.accentHover }}
               style={{
                 height: 30,
@@ -1232,8 +1421,8 @@ export function MediaEditorPanel() {
                 justifyContent: "center",
               }}
             >
-              <Text style={{ color: videoPath() ? M.textPrimary : "#FFFFFF", fontSize: 12, fontWeight: "600" }}>
-                {videoPath() ? "更换视频..." : "选择视频..."}
+              <Text style={{ color: videoPath() ? M.textPrimary : M.textOnAccent, fontSize: 12, fontWeight: "600" }}>
+                {videoPath() ? t("editor.changeVideo") : t("editor.pickVideo")}
               </Text>
             </Button>
           </View>
@@ -1259,7 +1448,7 @@ export function MediaEditorPanel() {
             }}
           >
             {probeLoading() ? (
-              <Text style={{ color: M.textMuted, fontSize: 12 }}>正在解析视频...</Text>
+              <Text style={{ color: M.textMuted, fontSize: 12 }}>{t("editor.parsing")}</Text>
             ) : videoPath() && p()?.ok && !nativeVideoFailed() ? (
               <Video
                 ref={(node) => {
@@ -1284,10 +1473,10 @@ export function MediaEditorPanel() {
                 <Text style={{ color: previewError() ? M.dangerText : M.textMuted, fontSize: 12 }}>
                   {previewError() ??
                     (nativeVideoFailed()
-                      ? "原生播放器无法解码该视频，已切换为静态帧预览"
+                      ? t("editor.previewOnly")
                       : videoPath() && p()?.ok
-                        ? "正在准备视频画面..."
-                        : "拖入或选择视频后可在此实时预览画面")}
+                        ? tr("正在准备视频画面...", "Preparing preview...")
+                        : tr("拖入或选择视频后可在此实时预览画面", "Drop or choose a video to preview it here"))}
                 </Text>
                 {nativeVideoFailed() && videoPath() ? (
                   <Button
@@ -1304,7 +1493,7 @@ export function MediaEditorPanel() {
                       justifyContent: "center",
                     }}
                   >
-                    <Text style={{ color: M.textPrimary, fontSize: 11.5 }}>用系统播放器打开</Text>
+                    <Text style={{ color: M.textPrimary, fontSize: 11.5 }}>{t("viewer.systemPlayer")}</Text>
                   </Button>
                 ) : null}
               </View>
@@ -1323,7 +1512,7 @@ export function MediaEditorPanel() {
                   backgroundColor: "rgba(0, 0, 0, 0.62)",
                 }}
               >
-                <Text style={{ color: M.textPrimary, fontSize: 11 }}>缓冲中...</Text>
+                <Text style={{ color: M.textPrimary, fontSize: 11 }}>{t("viewer.buffering")}</Text>
               </View>
             ) : null}
           </View>
@@ -1334,7 +1523,7 @@ export function MediaEditorPanel() {
               height: 38,
               backgroundColor: M.bgSurface,
               borderTopWidth: 1,
-              borderTopColor: "rgba(255,255,255,0.06)",
+              borderTopColor: M.borderHairline,
               paddingLeft: 12,
               paddingRight: 12,
               flexDirection: "row",
@@ -1360,7 +1549,13 @@ export function MediaEditorPanel() {
                 }}
               >
                 <Text style={{ color: M.textPrimary, fontSize: 11.5, fontWeight: "600" }}>
-                  {nativeVideoFailed() ? "播放不可用" : !nativePlaybackReady() ? "等待解析" : isPlaying() ? "暂停" : "播放预览"}
+                  {nativeVideoFailed()
+                    ? tr("播放不可用", "Playback unavailable")
+                    : !nativePlaybackReady()
+                      ? tr("等待解析", "Waiting for probe")
+                      : isPlaying()
+                        ? t("viewer.pause")
+                        : tr("播放预览", "Play preview")}
                 </Text>
               </Button>
               <Button
@@ -1386,7 +1581,7 @@ export function MediaEditorPanel() {
                 hoverStyle={{ backgroundColor: M.ghostHover }}
                 style={{ height: 26, paddingLeft: 8, paddingRight: 8, borderRadius: 6, backgroundColor: M.bgCard, justifyContent: "center" }}
               >
-                <Text style={{ color: M.violetTint, fontSize: 11.5 }}>{clipMode() === "keep" ? "设为起点 (I)" : "删段起 (I)"}</Text>
+                <Text style={{ color: M.violetTint, fontSize: 11.5 }}>{clipMode() === "keep" ? tr("设为起点 (I)", "Set in (I)") : tr("删段起 (I)", "Cut start (I)")}</Text>
               </Button>
               <Button
                 onPress={setOutPointFromPlayhead}
@@ -1394,7 +1589,7 @@ export function MediaEditorPanel() {
                 hoverStyle={{ backgroundColor: M.ghostHover }}
                 style={{ height: 26, paddingLeft: 8, paddingRight: 8, borderRadius: 6, backgroundColor: M.bgCard, justifyContent: "center" }}
               >
-                <Text style={{ color: M.violetTint, fontSize: 11.5 }}>{clipMode() === "keep" ? "设为终点 (O)" : "删段终 (O)"}</Text>
+                <Text style={{ color: M.violetTint, fontSize: 11.5 }}>{clipMode() === "keep" ? tr("设为终点 (O)", "Set out (O)") : tr("删段终 (O)", "Cut end (O)")}</Text>
               </Button>
               <Button
                 onPress={handleUndoRange}
@@ -1402,7 +1597,7 @@ export function MediaEditorPanel() {
                 hoverStyle={{ backgroundColor: M.ghostHover }}
                 style={{ height: 26, paddingLeft: 7, paddingRight: 7, borderRadius: 6, backgroundColor: "transparent", justifyContent: "center", opacity: undoHistory().length > 0 ? 1 : 0.4 }}
               >
-                <Text style={{ color: M.textSecondary, fontSize: 11 }}>撤销</Text>
+                <Text style={{ color: M.textSecondary, fontSize: 11 }}>{t("editor.undo")}</Text>
               </Button>
               <Button
                 onPress={handleRedoRange}
@@ -1410,12 +1605,12 @@ export function MediaEditorPanel() {
                 hoverStyle={{ backgroundColor: M.ghostHover }}
                 style={{ height: 26, paddingLeft: 7, paddingRight: 7, borderRadius: 6, backgroundColor: "transparent", justifyContent: "center", opacity: redoHistory().length > 0 ? 1 : 0.4 }}
               >
-                <Text style={{ color: M.textSecondary, fontSize: 11 }}>重做</Text>
+                <Text style={{ color: M.textSecondary, fontSize: 11 }}>{t("editor.redo")}</Text>
               </Button>
             </View>
 
             <Text style={{ color: M.textPrimary, fontSize: 12, fontWeight: "600", fontVariant: ["tabular-nums"] }}>
-              {`${formatMediaTime(playheadSec())} / ${formatMediaTime(dur())}${activeDurationSec() > 0 ? ` · 成片 ${durationAtSpeed(activeDurationSec(), editorSpeed()).toFixed(1)}s${editorSpeed() !== 1 ? ` (${editorSpeed()}x)` : ""}` : ""}`}
+              {`${formatMediaTime(playheadSec())} / ${formatMediaTime(dur())}${activeDurationSec() > 0 ? ` · ${tr("成片", "Output")} ${durationAtSpeed(activeDurationSec(), editorSpeed()).toFixed(1)}s${editorSpeed() !== 1 ? ` (${editorSpeed()}x)` : ""}` : ""}`}
             </Text>
           </View>
         </View>
@@ -1433,7 +1628,7 @@ export function MediaEditorPanel() {
         >
           <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
             <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-              <Text style={{ color: M.textPrimary, fontSize: 12.5, fontWeight: "600" }}>剪辑模式</Text>
+              <Text style={{ color: M.textPrimary, fontSize: 12.5, fontWeight: "600" }}>{t("editor.mode")}</Text>
               <View
                 style={{
                   flexDirection: "row",
@@ -1446,8 +1641,8 @@ export function MediaEditorPanel() {
                 }}
               >
                 {[
-                  { id: "keep" as const, label: "保留一段" },
-                  { id: "cut_middle" as const, label: "删除中间一段" },
+                  { id: "keep" as const, label: t("editor.modeKeep") },
+                  { id: "cut_middle" as const, label: t("editor.modeCut") },
                 ].map((opt) => {
                   const active = clipMode() === opt.id;
                   return (
@@ -1482,29 +1677,26 @@ export function MediaEditorPanel() {
 
             <Text style={{ color: M.textMuted, fontSize: 11 }}>
               {multiCutEnabled()
-                ? "多段删减：红色区间将被删除，其余片段按时间顺序拼接"
+                ? tr("多段删减：红色区间将被删除，其余片段按时间顺序拼接", "Multi-cut: red ranges are removed; remaining segments are joined in order")
                 : clipMode() === "keep"
-                  ? "保留高亮区间（MP4 与 GIF 共用同一选区）"
-                  : "删去中间红区并拼接前后两段（MP4 与 GIF 均支持）"}
+                  ? tr("保留高亮区间（MP4 与 GIF 共用同一选区）", "Keep the highlighted range (shared by MP4 and GIF)")
+                  : tr("删去中间红区并拼接前后两段（MP4 与 GIF 均支持）", "Remove the red middle range and join the ends (MP4 and GIF)")}
             </Text>
           </View>
 
           <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
             <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-              <Text style={{ color: M.textSecondary, fontSize: 11.5 }}>倍速:</Text>
+              <Text style={{ color: M.textSecondary, fontSize: 11.5 }}>{`${t("editor.speed")}:`}</Text>
               {EDITOR_SPEED_OPTIONS.map((sp) => {
                 const active = Math.abs(editorSpeed() - sp) < 1e-6;
                 return (
                   <Button
-                    onPress={() => {
-                      editorSpeed.set(sp);
-                      studioStatus.set(`播放与导出倍速已设为 ${sp}x`);
-                    }}
+                    onPress={() => applySpeedPreset(sp)}
                     hoverStyle={{ backgroundColor: active ? M.accentSegBg : M.ghostHover }}
                     style={{
                       height: 24,
-                      paddingLeft: 9,
-                      paddingRight: 9,
+                      paddingLeft: 7,
+                      paddingRight: 7,
                       borderRadius: 6,
                       backgroundColor: active ? M.accentSegBg : M.bgWell,
                       borderWidth: 1,
@@ -1516,11 +1708,31 @@ export function MediaEditorPanel() {
                   </Button>
                 );
               })}
+              <Input
+                value={editorSpeedText()}
+                onChange={(e: { value: string }) => applySpeedText(e.value)}
+                style={{
+                  width: 58,
+                  height: 24,
+                  paddingLeft: 7,
+                  paddingRight: 7,
+                  borderRadius: 6,
+                  backgroundColor: M.bgWell,
+                  borderWidth: 1,
+                  borderColor: speedTextValid() ? M.borderHairline : M.dangerText,
+                  color: M.textPrimary,
+                  fontSize: 11,
+                }}
+              />
+              <Text style={{ color: speedTextValid() ? M.textMuted : M.dangerText, fontSize: 10.5 }}>
+                {speedTextValid() ? tr("x (0.25–4)", "x (0.25–4)") : tr("倍速需 0.25–4", "Speed must be 0.25–4")}
+              </Text>
               <Button
                 onPress={() => {
+                  pushUndoSnapshot();
                   multiCutEnabled.set(!multiCutEnabled());
                   syncAutoOutputName();
-                  studioStatus.set(multiCutEnabled() ? "已启用多段删减" : "已切换回单段剪辑");
+                  studioStatus.set(multiCutEnabled() ? tr("已启用多段删减", "Multi-cut enabled") : tr("已切换回单段剪辑", "Switched to single-range editing"));
                 }}
                 hoverStyle={{ backgroundColor: multiCutEnabled() ? M.accentHover : M.ghostHover }}
                 style={{
@@ -1535,12 +1747,15 @@ export function MediaEditorPanel() {
                   marginLeft: 6,
                 }}
               >
-                <Text style={{ color: multiCutEnabled() ? "#FFFFFF" : M.textPrimary, fontSize: 11, fontWeight: multiCutEnabled() ? "600" : "500" }}>
-                  {multiCutEnabled() ? "多段删减：开" : "多段删减"}
+                <Text style={{ color: multiCutEnabled() ? M.textOnAccent : M.textPrimary, fontSize: 11, fontWeight: multiCutEnabled() ? "600" : "500" }}>
+                  {multiCutEnabled() ? tr("多段删减：开", "Multi-cut: on") : t("editor.multiCut")}
                 </Text>
               </Button>
               <Button
-                onPress={() => snapKeyframes.set(!snapKeyframes())}
+                onPress={() => {
+                  pushUndoSnapshot();
+                  snapKeyframes.set(!snapKeyframes());
+                }}
                 hoverStyle={{ backgroundColor: snapKeyframes() ? M.accentHover : M.ghostHover }}
                 style={{
                   height: 24,
@@ -1554,14 +1769,25 @@ export function MediaEditorPanel() {
                 }}
               >
                 <Text style={{ color: snapKeyframes() ? M.violetTint : M.textSecondary, fontSize: 11 }}>
-                  {`关键帧吸附：${snapKeyframes() ? "开" : "关"}`}
+                  {`${t("editor.snap")}: ${snapKeyframes() ? tr("开", "On") : tr("关", "Off")}`}
                 </Text>
               </Button>
             </View>
             <Text style={{ color: M.textMuted, fontSize: 10.5, fontVariant: ["tabular-nums"] }}>
               {timelineExtracting()
-                ? "正在提取波形与关键帧..."
-                : `关键帧 ${timelineKeyframes().length} · 音频波形 ${timelineAudioPeaks().length > 0 ? `${timelineAudioPeaks().length} 点` : (p()?.hasAudio ? "未提取/无音轨" : "无音轨")}`}
+                ? tr("正在提取波形与关键帧...", "Extracting waveform and keyframes...")
+                : (() => {
+                    const points = timelineAudioPeaks().length;
+                    const wave = points > 0
+                      ? tr(`${points} 点`, `${points} pts`)
+                      : p()?.hasAudio
+                        ? tr("未提取/无音轨", "not extracted / no track")
+                        : tr("无音轨", "no audio");
+                    return tr(
+                      `关键帧 ${timelineKeyframes().length} · 音频波形 ${wave}`,
+                      `Keyframes ${timelineKeyframes().length} · Waveform ${wave}`,
+                    );
+                  })()}
             </Text>
           </View>
 
@@ -1589,7 +1815,7 @@ export function MediaEditorPanel() {
               ))}
             </View>
 
-            {/* 音频波形条 */}
+            {/* 音频波形条（按时长比例锚定到轨道像素，与播放头/区间对齐） */}
             <View
               style={{
                 position: "absolute",
@@ -1598,29 +1824,36 @@ export function MediaEditorPanel() {
                 bottom: 0,
                 height: 28,
                 backgroundColor: "rgba(10, 10, 14, 0.72)",
-                flexDirection: "row",
-                alignItems: "flex-end",
-                gap: 1,
-                paddingLeft: 2,
-                paddingRight: 2,
+                overflow: "hidden",
                 pointerEvents: "none",
               }}
             >
-              {downsampleAudioPeaks(timelineAudioPeaks(), 120).map((peak) => (
-                <View
-                  style={{
-                    flex: 1,
-                    height: Math.max(1, Math.round(peak * 24)),
-                    borderRadius: 1,
-                    backgroundColor: "#A78BFA",
-                  }}
-                />
-              ))}
+              {(() => {
+                const trackW = Math.max(120, timelineWidth());
+                return audioWaveformBars(
+                  timelineAudioPeaks(),
+                  timelinePeaksPerSec(),
+                  dur(),
+                  trackW,
+                ).map((bar) => (
+                  <View
+                    style={{
+                      position: "absolute",
+                      left: Math.round(bar.leftRatio * trackW),
+                      bottom: 2,
+                      width: Math.max(1, Math.round(bar.widthRatio * trackW) - 1),
+                      height: Math.max(1, Math.round(bar.peak * 24)),
+                      borderRadius: 1,
+                      backgroundColor: M.violetTint,
+                    }}
+                  />
+                ));
+              })()}
             </View>
 
-            {/* 关键帧刻度 */}
+            {/* 关键帧刻度（支持 Rust 提取的完整 800 个关键帧） */}
             {dur() > 0
-              ? timelineKeyframes().slice(0, 200).map((kf) => (
+              ? timelineKeyframes().slice(0, 800).map((kf) => (
                   <View
                     style={{
                       position: "absolute",
@@ -1678,8 +1911,42 @@ export function MediaEditorPanel() {
                               pointerEvents: "none",
                             }}
                           >
-                            <Text style={{ color: "#FFFFFF", fontSize: 10, fontWeight: "600" }}>删</Text>
+                            <Text style={{ color: M.textOnAccent, fontSize: 10, fontWeight: "600" }}>{tr("删", "Del")}</Text>
                           </View>
+                        ))
+                      : null}
+                    {mv.ok
+                      ? mv.cuts.map((cut) => (
+                          <>
+                            <View
+                              style={{
+                                position: "absolute",
+                                left: Math.max(0, pxFromSec(cut.startSec) - 5),
+                                width: 10,
+                                top: 0,
+                                bottom: 28,
+                                borderRadius: 3,
+                                backgroundColor: M.accentSolid,
+                                borderWidth: 1,
+                                borderColor: M.textOnAccent,
+                                pointerEvents: "none",
+                              }}
+                            />
+                            <View
+                              style={{
+                                position: "absolute",
+                                left: Math.max(0, pxFromSec(cut.endSec) - 5),
+                                width: 10,
+                                top: 0,
+                                bottom: 28,
+                                borderRadius: 3,
+                                backgroundColor: M.accentSolid,
+                                borderWidth: 1,
+                                borderColor: M.textOnAccent,
+                                pointerEvents: "none",
+                              }}
+                            />
+                          </>
                         ))
                       : null}
                   </>
@@ -1733,7 +2000,7 @@ export function MediaEditorPanel() {
                       pointerEvents: "none",
                     }}
                   >
-                    <Text style={{ color: "#FFFFFF", fontSize: 11, fontWeight: "600" }}>删去拼接</Text>
+                    <Text style={{ color: M.textOnAccent, fontSize: 11, fontWeight: "600" }}>{tr("删去拼接", "Cut & join")}</Text>
                   </View>
                 </>
               );
@@ -1748,7 +2015,7 @@ export function MediaEditorPanel() {
                   top: 0,
                   bottom: 0,
                   width: 2,
-                  backgroundColor: "#FFFFFF",
+                  backgroundColor: M.textPrimary,
                   pointerEvents: "none",
                 }}
               />
@@ -1759,7 +2026,7 @@ export function MediaEditorPanel() {
           {multiCutEnabled() ? (
             <View style={{ gap: 8 }}>
               <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
-                <Text style={{ color: M.textSecondary, fontSize: 12 }}>删减区间列表（秒，按时间顺序且不重叠）</Text>
+                <Text style={{ color: M.textSecondary, fontSize: 12 }}>{tr("删减区间列表（秒，按时间顺序且不重叠）", "Cut ranges in seconds (ordered, non-overlapping)")}</Text>
                 <Button
                   onPress={addExtraCut}
                   disabled={!p()?.ok}
@@ -1774,12 +2041,12 @@ export function MediaEditorPanel() {
                     opacity: p()?.ok ? 1 : 0.45,
                   }}
                 >
-                  <Text style={{ color: "#FFFFFF", fontSize: 11, fontWeight: "600" }}>+ 添加删减段</Text>
+                  <Text style={{ color: M.textOnAccent, fontSize: 11, fontWeight: "600" }}>{tr("+ 添加删减段", "+ Add cut range")}</Text>
                 </Button>
               </View>
               {extraCuts().map((cut, idx) => (
                 <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-                  <Text style={{ color: M.textSecondary, fontSize: 11.5, width: 62 }}>{`第 ${idx + 1} 段`}</Text>
+                  <Text style={{ color: M.textSecondary, fontSize: 11.5, width: 62 }}>{tr(`第 ${idx + 1} 段`, `Range ${idx + 1}`)}</Text>
                   <Input
                     value={cut.startText}
                     onChange={(e: { value: string }) => updateExtraCut(idx, "startText", e.value)}
@@ -1813,7 +2080,7 @@ export function MediaEditorPanel() {
                       fontSize: 12,
                     }}
                   />
-                  <Text style={{ color: M.textMuted, fontSize: 11.5 }}>秒</Text>
+                  <Text style={{ color: M.textMuted, fontSize: 11.5 }}>{tr("秒", "s")}</Text>
                   <Button
                     onPress={() => removeExtraCut(idx)}
                     disabled={extraCuts().length <= 1}
@@ -1830,7 +2097,7 @@ export function MediaEditorPanel() {
                       opacity: extraCuts().length > 1 ? 1 : 0.4,
                     }}
                   >
-                    <Text style={{ color: M.textSecondary, fontSize: 11 }}>移除</Text>
+                    <Text style={{ color: M.textSecondary, fontSize: 11 }}>{tr("移除", "Remove")}</Text>
                   </Button>
                 </View>
               ))}
@@ -1838,7 +2105,10 @@ export function MediaEditorPanel() {
                 <Text style={{ color: M.dangerText, fontSize: 11 }}>{multiVal().error}</Text>
               ) : (
                 <Text style={{ color: M.textMuted, fontSize: 11 }}>
-                  {`将保留 ${multiVal().keptSegments.length} 段，共 ${multiVal().totalKeptSec.toFixed(1)}s；${editorSpeed() !== 1 ? `按 ${editorSpeed()}x 输出约 ${durationAtSpeed(multiVal().totalKeptSec, editorSpeed()).toFixed(1)}s` : "按原速输出"}`}
+                  {tr(
+                    `将保留 ${multiVal().keptSegments.length} 段，共 ${multiVal().totalKeptSec.toFixed(1)}s；${editorSpeed() !== 1 ? `按 ${editorSpeed()}x 输出约 ${durationAtSpeed(multiVal().totalKeptSec, editorSpeed()).toFixed(1)}s` : tr("按原速输出", "original speed")}`,
+                    `Will keep ${multiVal().keptSegments.length} segments, ${multiVal().totalKeptSec.toFixed(1)}s total; ${editorSpeed() !== 1 ? `at ${editorSpeed()}x output ≈ ${durationAtSpeed(multiVal().totalKeptSec, editorSpeed()).toFixed(1)}s` : "original speed"}`,
+                  )}
                 </Text>
               )}
             </View>
@@ -1847,11 +2117,12 @@ export function MediaEditorPanel() {
             <View style={{ flex: 1, gap: 4 }}>
               <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
                 <Text style={{ color: M.textSecondary, fontSize: 12, width: 88 }}>
-                  {clipMode() === "keep" ? "起点(秒):" : "删段起点(秒):"}
+                  {clipMode() === "keep" ? tr("起点(秒):", "Start (s):") : tr("删段起点(秒):", "Cut start (s):")}
                 </Text>
                 <Input
                   value={clipMode() === "keep" ? startSecText() : cutStartText()}
                   onChange={(e: { value: string }) => {
+                    pushUndoSnapshot();
                     if (clipMode() === "keep") startSecText.set(e.value);
                     else cutStartText.set(e.value);
                     syncAutoOutputName();
@@ -1878,11 +2149,12 @@ export function MediaEditorPanel() {
             <View style={{ flex: 1, gap: 4 }}>
               <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
                 <Text style={{ color: M.textSecondary, fontSize: 12, width: 88 }}>
-                  {clipMode() === "keep" ? "终点(秒):" : "删段终点(秒):"}
+                  {clipMode() === "keep" ? tr("终点(秒):", "End (s):") : tr("删段终点(秒):", "Cut end (s):")}
                 </Text>
                 <Input
                   value={clipMode() === "keep" ? endSecText() : cutEndText()}
                   onChange={(e: { value: string }) => {
+                    pushUndoSnapshot();
                     if (clipMode() === "keep") endSecText.set(e.value);
                     else cutEndText.set(e.value);
                     syncAutoOutputName();
@@ -1923,7 +2195,7 @@ export function MediaEditorPanel() {
           {/* 第一行：输出格式 + 对应格式参数 */}
           <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 10 }}>
             <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-              <Text style={{ color: M.textPrimary, fontSize: 12.5, fontWeight: "600" }}>输出格式</Text>
+              <Text style={{ color: M.textPrimary, fontSize: 12.5, fontWeight: "600" }}>{t("editor.outputFormat")}</Text>
               <View
                 style={{
                   flexDirection: "row",
@@ -1936,8 +2208,8 @@ export function MediaEditorPanel() {
                 }}
               >
                 {[
-                  { id: "mp4" as const, label: "MP4 视频" },
-                  { id: "gif" as const, label: "GIF 动图" },
+                  { id: "mp4" as const, label: tr("MP4 视频", "MP4 video") },
+                  { id: "gif" as const, label: tr("GIF 动图", "GIF animation") },
                 ].map((fmt) => {
                   const active = exportFormat() === fmt.id;
                   return (
@@ -1966,11 +2238,11 @@ export function MediaEditorPanel() {
 
             {exportFormat() === "mp4" ? (
               <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-                <Text style={{ color: M.textSecondary, fontSize: 11.5 }}>画质:</Text>
+                <Text style={{ color: M.textSecondary, fontSize: 11.5 }}>{`${t("editor.quality")}:`}</Text>
                 {[
-                  { label: "高清", crf: 18 },
-                  { label: "标准", crf: 21 },
-                  { label: "小体积", crf: 26 },
+                  { label: tr("高清", "High"), crf: 18 },
+                  { label: tr("标准", "Standard"), crf: 21 },
+                  { label: tr("小体积", "Compact"), crf: 26 },
                 ].map((q) => {
                   const active = mp4Crf() === q.crf;
                   return (
@@ -2009,13 +2281,13 @@ export function MediaEditorPanel() {
                   }}
                 >
                   <Text style={{ color: M.textSecondary, fontSize: 11.5 }}>
-                    {p()?.hasAudio ? (keepAudio() ? "保留音频" : "静音导出") : "无音轨"}
+                    {p()?.hasAudio ? (keepAudio() ? t("editor.keepAudio") : t("editor.muteExport")) : t("editor.noAudio")}
                   </Text>
                 </Button>
               </View>
             ) : (
               <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                <Text style={{ color: M.textSecondary, fontSize: 11.5 }}>帧率:</Text>
+                <Text style={{ color: M.textSecondary, fontSize: 11.5 }}>{`${t("editor.fps")}:`}</Text>
                 {[10, 15, 20].map((fps) => (
                   <Button
                     onPress={() => gifFps.set(fps)}
@@ -2034,7 +2306,7 @@ export function MediaEditorPanel() {
                     <Text style={{ color: gifFps() === fps ? M.textPrimary : M.textSecondary, fontSize: 11.5 }}>{`${fps} fps`}</Text>
                   </Button>
                 ))}
-                <Text style={{ color: M.textSecondary, fontSize: 11.5, marginLeft: 4 }}>宽度:</Text>
+                <Text style={{ color: M.textSecondary, fontSize: 11.5, marginLeft: 4 }}>{`${t("editor.width")}:`}</Text>
                 {[480, 640, 960].map((w) => (
                   <Button
                     onPress={() => gifWidth.set(w)}
@@ -2059,13 +2331,13 @@ export function MediaEditorPanel() {
 
           {exportFormat() === "gif" ? (
             <Text style={{ color: M.textMuted, fontSize: 11 }}>
-              提示：自动启用高清色彩优化；帧率与宽度越高画面越细腻，文件体积也越大。
+              {tr("提示：自动启用高清色彩优化；帧率与宽度越高画面越细腻，文件体积也越大。", "Tip: high-quality color optimization is automatic; higher frame rate and width mean finer image and larger files.")}
             </Text>
           ) : null}
 
           {/* 第二行：输出目录与文件名 */}
           <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-            <Text style={{ color: M.textSecondary, fontSize: 11.5, width: 62 }}>保存至:</Text>
+            <Text style={{ color: M.textSecondary, fontSize: 11.5, width: 62 }}>{`${t("editor.saveTo")}:`}</Text>
             <View
               style={{
                 flex: 1,
@@ -2081,13 +2353,13 @@ export function MediaEditorPanel() {
               }}
             >
               <Text style={{ color: M.textSecondary, fontSize: 11.5, numberOfLines: 1, textOverflow: "ellipsis-middle" }}>
-                {outputDir() || "默认随源文件同目录"}
+                {outputDir() || tr("默认随源文件同目录", "Same folder as the source file")}
               </Text>
             </View>
             <Button
               onPress={() => {
                 openFolderPicker({
-                  title: "选择视频 / GIF 导出目录",
+                  title: tr("选择视频 / GIF 导出目录", "Choose video / GIF export folder"),
                   initialPath: outputDir(),
                   onSelect: (chosen) => outputDir.set(chosen),
                 });
@@ -2104,12 +2376,12 @@ export function MediaEditorPanel() {
                 justifyContent: "center",
               }}
             >
-              <Text style={{ color: M.textPrimary, fontSize: 11.5 }}>目录...</Text>
+              <Text style={{ color: M.textPrimary, fontSize: 11.5 }}>{t("editor.folder")}</Text>
             </Button>
 
             <Input
               value={outputName()}
-              placeholder="输出文件名"
+              placeholder={t("editor.outputName")}
               onChange={(e: { value: string }) => {
                 outputNameEdited.set(true);
                 outputName.set(e.value);
@@ -2144,7 +2416,7 @@ export function MediaEditorPanel() {
               }}
             >
               <Text style={{ color: M.textSecondary, fontSize: 11 }}>
-                {conflictPolicy() === "rename" ? "重名递增" : "覆盖同名"}
+                {conflictPolicy() === "rename" ? t("editor.renameOnConflict") : t("editor.overwriteOnConflict")}
               </Text>
             </Button>
           </View>
@@ -2154,7 +2426,7 @@ export function MediaEditorPanel() {
             style={{
               paddingTop: 10,
               borderTopWidth: 1,
-              borderTopColor: "rgba(255,255,255,0.06)",
+              borderTopColor: M.borderHairline,
               flexDirection: "row",
               alignItems: "center",
               justifyContent: "space-between",
@@ -2167,7 +2439,9 @@ export function MediaEditorPanel() {
                   <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
                     <Text style={{ color: M.textPrimary, fontSize: 12, fontWeight: "500" }}>{job()!.message}</Text>
                     <Text style={{ color: M.textSecondary, fontSize: 11, fontVariant: ["tabular-nums"] }}>
-                      {job()!.etaSec > 0 ? `预计剩余 ${job()!.etaSec.toFixed(1)}s` : `${Math.round(job()!.elapsedMs / 1000)}s`}
+                      {job()!.etaSec > 0
+                        ? tr(`预计剩余 ${job()!.etaSec.toFixed(1)}s`, `~${job()!.etaSec.toFixed(1)}s remaining`)
+                        : `${Math.round(job()!.elapsedMs / 1000)}s`}
                     </Text>
                   </View>
                   <View style={{ height: 6, borderRadius: 999, backgroundColor: M.bgWell, overflow: "hidden" }}>
@@ -2184,11 +2458,14 @@ export function MediaEditorPanel() {
                 <View style={{ gap: 2 }}>
                   <Text style={{ color: studioError() ? M.dangerText : M.textSecondary, fontSize: 11.5 }}>
                     {exportReady()
-                      ? `估算产物：成片 ${est().durationSec.toFixed(1)}s · 约 ${est().frames} 帧 · 体积约 ${formatFileSize(est().minSizeKb * 1024)} – ${formatFileSize(est().maxSizeKb * 1024)}`
+                      ? tr(
+                          `估算产物：成片 ${est().durationSec.toFixed(1)}s · 约 ${est().frames} 帧 · 体积约 ${formatFileSize(est().minSizeKb * 1024)} – ${formatFileSize(est().maxSizeKb * 1024)}`,
+                          `Estimated output: ${est().durationSec.toFixed(1)}s · ~${est().frames} frames · ${formatFileSize(est().minSizeKb * 1024)} – ${formatFileSize(est().maxSizeKb * 1024)}`,
+                        )
                       : studioStatus()}
                   </Text>
                   {est().warning ? (
-                    <Text style={{ color: "#FCD34D", fontSize: 11 }}>{`⚠ ${est().warning}`}</Text>
+                    <Text style={{ color: M.warningText, fontSize: 11 }}>{`⚠ ${est().warning}`}</Text>
                   ) : null}
                 </View>
               )}
@@ -2210,7 +2487,7 @@ export function MediaEditorPanel() {
                     justifyContent: "center",
                   }}
                 >
-                  <Text style={{ color: "#FDA4AF", fontSize: 12.5, fontWeight: "600" }}>取消导出</Text>
+                  <Text style={{ color: M.dangerText, fontSize: 12.5, fontWeight: "600" }}>{t("editor.cancelExport")}</Text>
                 </Button>
               ) : (
                 <Button
@@ -2228,8 +2505,8 @@ export function MediaEditorPanel() {
                     opacity: exportReady() ? 1 : 0.45,
                   }}
                 >
-                  <Text style={{ color: "#FFFFFF", fontSize: 12.5, fontWeight: "600" }}>
-                    {exportFormat() === "gif" ? "导出 GIF" : "导出 MP4"}
+                  <Text style={{ color: M.textOnAccent, fontSize: 12.5, fontWeight: "600" }}>
+                    {exportFormat() === "gif" ? t("editor.exportGif") : t("editor.export")}
                   </Text>
                 </Button>
               )}
@@ -2244,7 +2521,7 @@ export function MediaEditorPanel() {
               backgroundColor: M.bgSurface,
               borderRadius: 10,
               borderWidth: 1,
-              borderColor: "rgba(52, 211, 153, 0.38)",
+              borderColor: M.borderViolet,
               padding: 12,
               flexDirection: "row",
               alignItems: "center",
@@ -2260,7 +2537,7 @@ export function MediaEditorPanel() {
                   paddingTop: 4,
                   paddingBottom: 4,
                   borderRadius: 6,
-                  backgroundColor: "rgba(52, 211, 153, 0.14)",
+                  backgroundColor: M.accentSoft,
                 }}
               >
                 <Text style={{ color: M.successText, fontSize: 11, fontWeight: "700" }}>
@@ -2283,24 +2560,24 @@ export function MediaEditorPanel() {
                 hoverStyle={{ backgroundColor: M.ghostHover }}
                 style={{ height: 28, paddingLeft: 10, paddingRight: 10, borderRadius: 6, backgroundColor: M.bgCard, borderWidth: 1, borderColor: M.borderHairline, justifyContent: "center" }}
               >
-                <Text style={{ color: M.textPrimary, fontSize: 11.5 }}>打开文件</Text>
+                <Text style={{ color: M.textPrimary, fontSize: 11.5 }}>{t("editor.openFile")}</Text>
               </Button>
               <Button
                 onPress={() => PixWitCore.revealImageFile(job()!.outputPath)}
                 hoverStyle={{ backgroundColor: M.ghostHover }}
                 style={{ height: 28, paddingLeft: 10, paddingRight: 10, borderRadius: 6, backgroundColor: M.bgCard, borderWidth: 1, borderColor: M.borderHairline, justifyContent: "center" }}
               >
-                <Text style={{ color: M.textSecondary, fontSize: 11.5 }}>打开目录</Text>
+                <Text style={{ color: M.textSecondary, fontSize: 11.5 }}>{t("editor.openFolder")}</Text>
               </Button>
               <Button
                 onPress={() => {
                   PixWitCore.copyText(job()!.outputPath);
-                  studioStatus.set("已复制成品路径");
+                  studioStatus.set(tr("已复制成品路径", "Output path copied"));
                 }}
                 hoverStyle={{ backgroundColor: M.ghostHover }}
                 style={{ height: 28, paddingLeft: 10, paddingRight: 10, borderRadius: 6, backgroundColor: M.bgCard, borderWidth: 1, borderColor: M.borderHairline, justifyContent: "center" }}
               >
-                <Text style={{ color: M.textSecondary, fontSize: 11.5 }}>复制路径</Text>
+                <Text style={{ color: M.textSecondary, fontSize: 11.5 }}>{t("editor.copyPath")}</Text>
               </Button>
               {job()!.format === "mp4" ? (
                 <Button
@@ -2308,7 +2585,7 @@ export function MediaEditorPanel() {
                   hoverStyle={{ backgroundColor: M.ghostHover }}
                   style={{ height: 28, paddingLeft: 10, paddingRight: 10, borderRadius: 6, backgroundColor: M.accentSoft, borderWidth: 1, borderColor: M.borderViolet, justifyContent: "center" }}
                 >
-                  <Text style={{ color: M.violetTint, fontSize: 11.5 }}>继续剪辑</Text>
+                  <Text style={{ color: M.violetTint, fontSize: 11.5 }}>{t("editor.continueEdit")}</Text>
                 </Button>
               ) : null}
             </View>

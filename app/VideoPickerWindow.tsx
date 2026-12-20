@@ -6,6 +6,7 @@ import { PixWitCore } from "pixwit-native";
 import closeIcon from "./assets/icons/close.svg";
 import folderIcon from "./assets/icons/folder.svg";
 import { buildBreadcrumbs } from "./FolderPickerWindow";
+import { t, tr } from "./i18n";
 import { activeThemeId, getTheme } from "./theme";
 import { createVideoPickerWindowOptions } from "./windowOptions";
 
@@ -73,14 +74,14 @@ function navigateTo(targetPath: string) {
     parent: "",
     dirs: [],
     videos: [],
-    error: "读取目录失败",
+    error: tr("读取目录失败", "Failed to read directory"),
   });
   currentPath.set(res.path);
   parentPath.set(res.parent);
   dirEntries.set(res.dirs);
   videoEntries.set(res.videos);
   selectedVideoPath.set("");
-  listError.set(res.ok ? null : (res.error ?? "无法读取目录"));
+  listError.set(res.ok ? null : (res.error ?? tr("无法读取目录", "Unable to read directory")));
 }
 
 function closeVideoPicker() {
@@ -165,12 +166,12 @@ export function VideoPickerWindow() {
       >
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
           <Image src={V.brandIcon} style={{ width: 16, height: 16 }} />
-          <Text style={{ color: V.textPrimary, fontSize: 13, fontWeight: "600" }}>选择视频文件</Text>
+          <Text style={{ color: V.textPrimary, fontSize: 13, fontWeight: "600" }}>{t("picker.videoTitle")}</Text>
           <Text style={{ color: V.textMuted, fontSize: 11 }}>MP4 / M4V / MKV / MOV / AVI / WebM</Text>
         </View>
         <Button
           onPress={closeVideoPicker}
-          accessibilityLabel="关闭视频选择"
+          accessibilityLabel={tr("关闭视频选择", "Close video picker")}
           hoverStyle={{ backgroundColor: V.bgHover }}
           style={{ width: 26, height: 26, borderRadius: 6, alignItems: "center", justifyContent: "center" }}
         >
@@ -208,7 +209,7 @@ export function VideoPickerWindow() {
             opacity: parentPath() ? 1 : 0.4,
           }}
         >
-          <Text style={{ color: V.textPrimary, fontSize: 11 }}>上级</Text>
+          <Text style={{ color: V.textPrimary, fontSize: 11 }}>{t("picker.up")}</Text>
         </Button>
 
         <View
@@ -257,14 +258,14 @@ export function VideoPickerWindow() {
         >
           <Scroll style={{ flex: 1 }} contentStyle={{ gap: 2 }}>
             <Text style={{ color: V.textMuted, fontSize: 10.5, fontWeight: "600", paddingLeft: 6, paddingBottom: 3 }}>
-              快速访问
+              {tr("快速访问", "Quick access")}
             </Text>
             {specialFolders().map((item) => {
               const active = normalizePathCompare(currentPath()) === normalizePathCompare(item.path);
               return (
                 <Button
                   onPress={() => navigateTo(item.path)}
-                  hoverStyle={{ backgroundColor: active ? V.accentSoft : "rgba(255,255,255,0.05)" }}
+                  hoverStyle={{ backgroundColor: active ? V.accentSoft : V.bgSubtle }}
                   style={{
                     height: 28,
                     borderRadius: 6,
@@ -279,7 +280,7 @@ export function VideoPickerWindow() {
                   }}
                 >
                   <Image src={folderIcon} style={{ width: 13, height: 13, tintColor: active ? V.violetTint : V.textSecondary }} />
-                  <Text style={{ flex: 1, color: active ? V.textPrimary : "#D4D4D8", fontSize: 11.5, numberOfLines: 1, textOverflow: "ellipsis" }}>
+                  <Text style={{ flex: 1, color: active ? V.textPrimary : V.textSecondary, fontSize: 11.5, numberOfLines: 1, textOverflow: "ellipsis" }}>
                     {item.label}
                   </Text>
                 </Button>
@@ -288,14 +289,14 @@ export function VideoPickerWindow() {
 
             <View style={{ height: 1, backgroundColor: V.borderHairline, marginTop: 6, marginBottom: 6 }} />
             <Text style={{ color: V.textMuted, fontSize: 10.5, fontWeight: "600", paddingLeft: 6, paddingBottom: 3 }}>
-              此电脑
+              {tr("此电脑", "This PC")}
             </Text>
             {driveFolders().map((item) => {
               const active = normalizePathCompare(currentPath()) === normalizePathCompare(item.path);
               return (
                 <Button
                   onPress={() => navigateTo(item.path)}
-                  hoverStyle={{ backgroundColor: active ? V.accentSoft : "rgba(255,255,255,0.05)" }}
+                  hoverStyle={{ backgroundColor: active ? V.accentSoft : V.bgSubtle }}
                   style={{
                     height: 28,
                     borderRadius: 6,
@@ -308,7 +309,7 @@ export function VideoPickerWindow() {
                   }}
                 >
                   <Image src={folderIcon} style={{ width: 13, height: 13, tintColor: active ? V.violetTint : V.textSecondary }} />
-                  <Text style={{ flex: 1, color: active ? V.textPrimary : "#D4D4D8", fontSize: 11.5, numberOfLines: 1 }}>
+                  <Text style={{ flex: 1, color: active ? V.textPrimary : V.textSecondary, fontSize: 11.5, numberOfLines: 1 }}>
                     {item.label}
                   </Text>
                 </Button>
@@ -324,7 +325,7 @@ export function VideoPickerWindow() {
             </View>
           ) : dirEntries().length === 0 && videoEntries().length === 0 ? (
             <View style={{ flex: 1, alignItems: "center", justifyContent: "center" }}>
-              <Text style={{ color: V.textMuted, fontSize: 12 }}>当前目录无子文件夹或视频文件</Text>
+              <Text style={{ color: V.textMuted, fontSize: 12 }}>{tr("当前目录无子文件夹或视频文件", "No subfolders or videos in this folder")}</Text>
             </View>
           ) : (
             <Scroll style={{ flex: 1 }} contentStyle={{ gap: 2 }}>
@@ -347,7 +348,7 @@ export function VideoPickerWindow() {
                   <Text style={{ flex: 1, color: V.textPrimary, fontSize: 12, numberOfLines: 1, textOverflow: "ellipsis" }}>
                     {dir.name}
                   </Text>
-                  <Text style={{ color: V.textMuted, fontSize: 11 }}>文件夹 ›</Text>
+                  <Text style={{ color: V.textMuted, fontSize: 11 }}>{tr("文件夹 ›", "Folder ›")}</Text>
                 </Button>
               ))}
 
@@ -414,7 +415,9 @@ export function VideoPickerWindow() {
         }}
       >
         <Text style={{ flex: 1, color: V.textSecondary, fontSize: 11.5, numberOfLines: 1, textOverflow: "ellipsis-middle" }}>
-          {selectedVideoPath() ? `已选中：${selectedVideoPath()}` : "单击选中视频，双击或点右侧按钮载入剪辑"}
+          {selectedVideoPath()
+            ? tr(`已选中：${selectedVideoPath()}`, `Selected: ${selectedVideoPath()}`)
+            : tr("单击选中视频，双击或点右侧按钮载入剪辑", "Select a video; double-click or use the button to edit")}
         </Text>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
           <Button
@@ -431,7 +434,7 @@ export function VideoPickerWindow() {
               justifyContent: "center",
             }}
           >
-            <Text style={{ color: V.textPrimary, fontSize: 12 }}>取消</Text>
+            <Text style={{ color: V.textPrimary, fontSize: 12 }}>{t("picker.cancel")}</Text>
           </Button>
           <Button
             onPress={() => confirmVideoSelection()}
@@ -448,7 +451,7 @@ export function VideoPickerWindow() {
               opacity: selectedVideoPath() ? 1 : 0.45,
             }}
           >
-            <Text style={{ color: "#FFFFFF", fontSize: 12, fontWeight: "600" }}>打开视频</Text>
+            <Text style={{ color: V.textOnAccent, fontSize: 12, fontWeight: "600" }}>{tr("打开视频", "Open video")}</Text>
           </Button>
         </View>
       </View>

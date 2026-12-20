@@ -1,4 +1,4 @@
-import { Canvas, Image, mount, PanResponder, Scroll, signal, Text, View, type ViewRef } from "nsh";
+import { Canvas, Image, mount, Notifications, PanResponder, Scroll, signal, Text, View, type ViewRef } from "nsh";
 import { Button, Input } from "nsh/base";
 import {
   Application,
@@ -53,9 +53,13 @@ import {
 import {
   activeCaptureShortcut,
   captureShortcutLabel,
+  captureShortcutRecordingActive,
   DEFAULT_CAPTURE_SHORTCUT,
   normalizeCaptureShortcut,
+  setCaptureShortcutStatus,
+  shortcutRetryDelayMs,
 } from "./captureShortcut";
+import { activeLocale, normalizeLocale, t, tr } from "./i18n";
 import {
   createMainCapsuleWindowOptions,
   createRecordingAnnotationWindowOptions,
@@ -352,6 +356,9 @@ const recAnnotStrokes = signal<Array<Array<{ x: number; y: number }>>>([]);
 const recCurrentStroke = signal<Array<{ x: number; y: number }>>([]);
 const recAnnotRevision = signal<number>(0);
 const lastRecordedVideoPath = signal<string>("");
+const recFinalizeActive = signal<boolean>(false);
+const recFinalizeStage = signal<string>("");
+const recFinalizeMessage = signal<string>("");
 const scrollState = signal<ScrollCaptureStatus>({
   ok: false,
   active: false,
@@ -368,6 +375,7 @@ const toastMessage = signal<string | null>(null);
 
 let recPollTimer: number | undefined;
 let recFinalizeTimer: number | undefined;
+let recFinalizeHideTimer: number | undefined;
 let recWindowLogicalRect: { x: number; y: number; width: number; height: number } | null = null;
 let recFrameBlinkTimer: number | undefined;
 let scrollStatusPollTimer: number | undefined;
@@ -400,6 +408,10 @@ let recAnnotViewRef: ViewRef | null = null;
 let registeredCaptureKey: string | null = null;
 let captureRegisterBusy = false;
 let captureRegisterToken = 0;
+let captureAttemptedKey: string | null = null;
+let captureRetryAt = 0;
+let captureRegisterFailures = 0;
+let capturePausedForRecording = false;
 
 function captureKeyHandler() {
   startCaptureFlow(false);
@@ -408,12 +420,15 @@ function captureKeyHandler() {
 function registerCaptureShortcut(raw: string) {
   if (!isAvailable) return;
   const wanted = normalizeCaptureShortcut(raw);
+  if (captureShortcutRecordingActive()) return;
   if (captureRegisterBusy || registeredCaptureKey === wanted) return;
+  if (captureAttemptedKey === wanted && Date.now() < captureRetryAt) return;
   const token = ++captureRegisterToken;
   if (registeredCaptureKey) {
     GlobalShortcut.unregister(registeredCaptureKey);
     registeredCaptureKey = null;
   }
+  captureAttemptedKey = wanted;
   captureRegisterBusy = true;
   void GlobalShortcut.register(wanted, captureKeyHandler)
     .then((ok) => {
@@ -424,17 +439,35 @@ function registerCaptureShortcut(raw: string) {
       captureRegisterBusy = false;
       if (ok) {
         registeredCaptureKey = wanted;
+        captureAttemptedKey = null;
+        captureRetryAt = 0;
+        captureRegisterFailures = 0;
+        const label = captureShortcutLabel(wanted);
+        statusHint.set(`截图快捷键 ${label} 已就绪`);
+        setCaptureShortcutStatus({ kind: "ok", message: `当前生效：${label}` });
         return;
       }
       PixWitCore.logViewerEvent(`capture shortcut rejected by host: ${wanted}`);
       if (wanted === DEFAULT_CAPTURE_SHORTCUT) {
-        statusHint.set(`截图快捷键 ${captureShortcutLabel(wanted)} 注册失败（可能被其他程序占用）`);
+        captureRegisterFailures += 1;
+        captureRetryAt = Date.now() + shortcutRetryDelayMs(captureRegisterFailures);
+        const label = captureShortcutLabel(wanted);
+        const msg = `截图快捷键 ${label} 注册失败（可能被其他程序占用），${Math.round(
+          shortcutRetryDelayMs(captureRegisterFailures) / 1000,
+        )} 秒后重试`;
+        statusHint.set(msg);
+        setCaptureShortcutStatus({ kind: "error", message: msg });
+        notifyRecordingDone("PixWit 快捷键注册失败", msg, "pixwit-shortcut-status");
         return;
       }
       const fallback = DEFAULT_CAPTURE_SHORTCUT;
       activeCaptureShortcut.set(fallback);
       persistCaptureShortcutValue(fallback);
-      statusHint.set(`快捷键 ${captureShortcutLabel(wanted)} 不可用，已回退为 ${captureShortcutLabel(fallback)}`);
+      const fallbackLabel = captureShortcutLabel(fallback);
+      const msg = `快捷键 ${captureShortcutLabel(wanted)} 不可用，已回退为 ${fallbackLabel}`;
+      statusHint.set(msg);
+      setCaptureShortcutStatus({ kind: "fallback", message: msg });
+      notifyRecordingDone("PixWit 快捷键已回退", msg, "pixwit-shortcut-status");
       const fallbackToken = ++captureRegisterToken;
       captureRegisterBusy = true;
       void GlobalShortcut.register(fallback, captureKeyHandler)
@@ -446,18 +479,32 @@ function registerCaptureShortcut(raw: string) {
           captureRegisterBusy = false;
           if (okFallback) {
             registeredCaptureKey = fallback;
+            captureAttemptedKey = null;
+            captureRetryAt = 0;
+            captureRegisterFailures = 0;
           } else {
+            captureRegisterFailures += 1;
+            captureRetryAt = Date.now() + shortcutRetryDelayMs(captureRegisterFailures);
+            const err = `回退快捷键 ${fallbackLabel} 也被占用，稍后自动重试`;
+            statusHint.set(err);
+            setCaptureShortcutStatus({ kind: "error", message: err });
             PixWitCore.logViewerEvent("fallback capture shortcut alt+w rejected by host");
           }
         })
         .catch((err) => {
           captureRegisterBusy = false;
+          captureRegisterFailures += 1;
+          captureRetryAt = Date.now() + shortcutRetryDelayMs(captureRegisterFailures);
           PixWitCore.logViewerEvent(`fallback capture shortcut error: ${String(err)}`);
+          setCaptureShortcutStatus({ kind: "error", message: `快捷键注册异常：${String(err)}` });
         });
     })
     .catch((err) => {
       captureRegisterBusy = false;
+      captureRegisterFailures += 1;
+      captureRetryAt = Date.now() + shortcutRetryDelayMs(captureRegisterFailures);
       PixWitCore.logViewerEvent(`capture shortcut register error: ${String(err)}`);
+      setCaptureShortcutStatus({ kind: "error", message: `快捷键注册异常：${String(err)}` });
     });
 }
 
@@ -1036,10 +1083,42 @@ function stopRecordFinalizePoll() {
     clearTimeout(recFinalizeTimer);
     recFinalizeTimer = undefined;
   }
+  if (recFinalizeHideTimer !== undefined) {
+    clearTimeout(recFinalizeHideTimer);
+    recFinalizeHideTimer = undefined;
+  }
+  recFinalizeActive.set(false);
+  recFinalizeStage.set("");
+  recFinalizeMessage.set("");
+}
+
+function ensureFinalizeBarVisible() {
+  if (!isAvailable) return;
+  if (!Window.get("recording-bar")) {
+    openWindowSafely(RecordingBarView, createRecordingBarWindowOptions(), "录屏状态条打开失败");
+  }
+}
+
+function closeFinalizeBarLater(delayMs: number) {
+  if (recFinalizeHideTimer !== undefined) {
+    clearTimeout(recFinalizeHideTimer);
+  }
+  recFinalizeHideTimer = setTimeout(() => {
+    recFinalizeHideTimer = undefined;
+    if (!recState().recording && !recFinalizeTimer) {
+      Window.get("recording-bar")?.close();
+      recFinalizeActive.set(false);
+      recFinalizeMessage.set("");
+    }
+  }, delayMs);
 }
 
 function startRecordFinalizePoll(fallbackPath: string) {
   stopRecordFinalizePoll();
+  recFinalizeActive.set(true);
+  recFinalizeStage.set("正在处理录屏…");
+  recFinalizeMessage.set("");
+  ensureFinalizeBarVisible();
   const tick = () => {
     const poll = parseJson<RecordFinalizeStatus>(PixWitCore.pollRecordingFinalize(), {
       active: false,
@@ -1061,7 +1140,9 @@ function startRecordFinalizePoll(fallbackPath: string) {
                 : poll.stage === "recording"
                   ? "正在录制…"
                   : "正在处理录屏…";
+      recFinalizeStage.set(stageLabel);
       statusHint.set(stageLabel);
+      ensureFinalizeBarVisible();
       recFinalizeTimer = setTimeout(tick, 100);
       return;
     }
@@ -1069,21 +1150,38 @@ function startRecordFinalizePoll(fallbackPath: string) {
     if (poll.done && poll.result) {
       const path = poll.result.filePath || fallbackPath;
       if (poll.result.ok && path) {
+        const msg = poll.result.message || "录屏已保存";
         lastRecordedVideoPath.set(path);
-        statusHint.set(poll.result.message || "录屏已保存");
+        statusHint.set(msg);
+        recFinalizeStage.set("录屏已保存");
+        recFinalizeMessage.set(msg);
+        ensureFinalizeBarVisible();
+        notifyRecordingDone("PixWit 录屏已保存", msg);
         PixWitCore.revealImageFile(path);
         syncTrayMenu();
+        closeFinalizeBarLater(1800);
       } else {
-        statusHint.set(poll.result.message || "录屏保存失败，已清理临时文件");
+        const msg = poll.result.message || "录屏保存失败，已清理临时文件";
+        statusHint.set(msg);
         recMeta.set({ captureMode: "", encoder: "", audio: "" });
         recState.set({ recording: false, paused: false });
         recElapsedSec.set(0);
+        recFinalizeStage.set("录屏保存失败");
+        recFinalizeMessage.set(msg);
+        ensureFinalizeBarVisible();
+        notifyRecordingDone("PixWit 录屏保存失败", msg);
+        closeFinalizeBarLater(2600);
       }
       return;
     }
-    statusHint.set(poll.error || "录屏保存状态未知");
+    const errMsg = poll.error || "录屏保存状态未知";
+    statusHint.set(errMsg);
+    recFinalizeStage.set("录屏保存状态未知");
+    recFinalizeMessage.set(errMsg);
+    notifyRecordingDone("PixWit 录屏状态未知", errMsg);
+    closeFinalizeBarLater(2200);
   };
-  recFinalizeTimer = setTimeout(tick, 100);
+  recFinalizeTimer = setTimeout(tick, 60);
 }
 
 function startRecordingTimer() {
@@ -1108,7 +1206,23 @@ function startRecordingTimer() {
   }, 500);
 }
 
-function closeRecordingWindows() {
+function notifyRecordingDone(title: string, body: string, id = "pixwit-recording-finalize") {
+  if (!isAvailable) return;
+  try {
+    void Notifications.show({
+      id,
+      title,
+      body,
+      silent: false,
+    }).catch((err) => {
+      PixWitCore.logViewerEvent(`recording notification error: ${String(err)}`);
+    });
+  } catch (err) {
+    PixWitCore.logViewerEvent(`recording notification error: ${String(err)}`);
+  }
+}
+
+function closeRecordingWindows(keepBar = false) {
   recWindowLogicalRect = null;
   syncAnnotationEscShortcut(false);
   stopRecordingFrameBlink();
@@ -1120,7 +1234,9 @@ function closeRecordingWindows() {
     Window.get("recording-annot")?.set({ pointerEvents: "none", focusable: false });
     Window.get("recording-annot")?.close();
     Window.get("recording-frame")?.close();
-    Window.get("recording-bar")?.close();
+    if (!keepBar) {
+      Window.get("recording-bar")?.close();
+    }
   }
 }
 
@@ -1503,27 +1619,48 @@ function openSettingsWindow() {
   }
 }
 
+function syncWindowTitles() {
+  if (!isAvailable) return;
+  const titles: Array<[string, string]> = [
+    ["main", t("window.main")],
+    ["settings-window", t("window.settings")],
+    ["edit-window", t("window.edit")],
+    ["folder-picker", t("window.folderPicker")],
+    ["video-picker", t("window.videoPicker")],
+    ["recording-bar", t("window.recordingBar")],
+    ["sticky-note", t("window.sticker")],
+  ];
+  for (const [id, title] of titles) {
+    try {
+      Window.get(id)?.set({ title });
+    } catch (err) {
+      PixWitCore.logViewerEvent(`syncWindowTitles(${id}) error: ${String(err)}`);
+    }
+  }
+}
+
 function syncTrayMenu() {
   if (!isAvailable) return;
+  syncWindowTitles();
   const theme = getTheme();
   const latestRec = lastRecordedVideoPath();
   const shortcutLabel = captureShortcutLabel(activeCaptureShortcut());
   Tray.set({
     icon: theme.brandIcon,
-    tooltip: `PixWit · ${shortcutLabel} 截图`,
+    tooltip: tr(`PixWit · ${shortcutLabel} 截图`, `PixWit · ${shortcutLabel} capture`),
     menu: [
-      { label: `区域截图 (${shortcutLabel})`, onSelect: () => startCaptureFlow(false) },
-      { label: "全屏截图", onSelect: () => startCaptureFlow(true) },
-      { label: "剪贴板直贴为贴图", onSelect: pinClipboardToSticky },
-      { label: "录屏：当前显示器", onSelect: () => startFullscreenRecording("cursor") },
-      { label: "录屏：全跨屏虚拟桌面", onSelect: () => startFullscreenRecording("virtual") },
-      ...(latestRec ? [{ label: "定位最近录屏", onSelect: () => PixWitCore.revealImageFile(latestRec) }] : []),
-      { label: "历史画廊 / 媒体查看器", onSelect: openGalleryViewer },
-      { label: "偏好设置", onSelect: openSettingsWindow },
-      { label: "显示悬浮胶囊", onSelect: () => showCapsule(true) },
-      { label: "打开历史目录", onSelect: handleOpenHistory },
+      { label: tr(`区域截图 (${shortcutLabel})`, `Region capture (${shortcutLabel})`), onSelect: () => startCaptureFlow(false) },
+      { label: tr("全屏截图", "Fullscreen capture"), onSelect: () => startCaptureFlow(true) },
+      { label: tr("剪贴板直贴为贴图", "Pin clipboard as sticky"), onSelect: pinClipboardToSticky },
+      { label: tr("录屏：当前显示器", "Record: current display"), onSelect: () => startFullscreenRecording("cursor") },
+      { label: tr("录屏：全跨屏虚拟桌面", "Record: all displays (virtual desktop)"), onSelect: () => startFullscreenRecording("virtual") },
+      ...(latestRec ? [{ label: tr("定位最近录屏", "Reveal latest recording"), onSelect: () => PixWitCore.revealImageFile(latestRec) }] : []),
+      { label: tr("历史画廊 / 媒体查看器", "History gallery / media viewer"), onSelect: openGalleryViewer },
+      { label: tr("偏好设置", "Preferences"), onSelect: openSettingsWindow },
+      { label: tr("显示悬浮胶囊", "Show floating capsule"), onSelect: () => showCapsule(true) },
+      { label: tr("打开历史目录", "Open history folder"), onSelect: handleOpenHistory },
       { type: "separator" },
-      { label: "退出 PixWit", onSelect: () => Application.quit() },
+      { label: tr("退出 PixWit", "Quit PixWit"), onSelect: () => Application.quit() },
     ],
   });
 }
@@ -1531,6 +1668,7 @@ function syncTrayMenu() {
 let desktopInitialized = false;
 let pendingOpenTimer: number | undefined;
 let lastSystemThemePollTs = 0;
+let lastTraySyncKey = "";
 function initDesktopIntegrations() {
   if (!isAvailable || desktopInitialized) {
     return;
@@ -1606,9 +1744,29 @@ function initDesktopIntegrations() {
       lastSystemThemePollTs = now;
       refreshSystemThemeFromNative();
     }
-    const currentShortcut = activeCaptureShortcut();
-    if (registeredCaptureKey !== currentShortcut) {
-      registerCaptureShortcut(currentShortcut);
+    if (captureShortcutRecordingActive()) {
+      if (!capturePausedForRecording) {
+        capturePausedForRecording = true;
+        captureAttemptedKey = null;
+        captureRetryAt = 0;
+        unregisterCaptureShortcut();
+      }
+    } else {
+      if (capturePausedForRecording) {
+        capturePausedForRecording = false;
+        captureAttemptedKey = null;
+        captureRetryAt = 0;
+        setCaptureShortcutStatus(null);
+      }
+      const currentShortcut = normalizeCaptureShortcut(activeCaptureShortcut());
+      if (registeredCaptureKey !== currentShortcut) {
+        registerCaptureShortcut(currentShortcut);
+      }
+    }
+    const traySyncKey = `${getTheme().id}|${activeThemeMode()}|${activeLocale()}|${activeCaptureShortcut()}|${lastRecordedVideoPath()}`;
+    if (traySyncKey !== lastTraySyncKey) {
+      lastTraySyncKey = traySyncKey;
+      syncTrayMenu();
     }
     const pending = PixWitCore.takePendingOpenFile().trim();
     if (pending) {
@@ -1686,8 +1844,8 @@ function MainCapsuleView() {
       {/* 截图入口 */}
       <Button
         onPress={() => startCaptureFlow(false)}
-        tooltip={`区域截图 (${captureShortcutLabel(activeCaptureShortcut())})`}
-        accessibilityLabel="区域截图"
+        tooltip={tr(`区域截图 (${captureShortcutLabel(activeCaptureShortcut())})`, `Region capture (${captureShortcutLabel(activeCaptureShortcut())})`)}
+        accessibilityLabel={tr("区域截图", "Region capture")}
         hoverStyle={{ backgroundColor: T.accentHover, borderColor: T.violetTint }}
         activeStyle={{ backgroundColor: T.accentActive, transform: [{ scale: 0.94 }] }}
         style={{
@@ -1709,8 +1867,8 @@ function MainCapsuleView() {
       {/* 收起到托盘 */}
       <Button
         onPress={hideCapsule}
-        tooltip="隐藏到系统托盘"
-        accessibilityLabel="隐藏到系统托盘"
+        tooltip={tr("隐藏到系统托盘", "Hide to system tray")}
+        accessibilityLabel={tr("隐藏到系统托盘", "Hide to system tray")}
         hoverStyle={{ backgroundColor: T.dangerHoverBg }}
         activeStyle={{ backgroundColor: "rgba(244, 63, 94, 0.34)", transform: [{ scale: 0.94 }] }}
         style={{
@@ -3763,6 +3921,45 @@ function RecordingBarView() {
         const meta = recMeta();
         const metaText = formatRecordingMeta(meta.captureMode, meta.encoder, meta.audio);
         const annotOn = recAnnotActive();
+        if (recFinalizeActive() && !recState().recording) {
+          const failed = recFinalizeStage().includes("失败") || recFinalizeStage().includes("未知");
+          return (
+            <View
+              desktop={{ windowDrag: true }}
+              style={{
+                flex: 1,
+                backgroundColor: T.glassToolbar,
+                borderRadius: 999,
+                borderWidth: 1,
+                borderColor: failed ? T.borderHairline : T.borderActiveViolet,
+                paddingLeft: 14,
+                paddingRight: 14,
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 8,
+              }}
+            >
+              <View
+                style={{
+                  width: 8,
+                  height: 8,
+                  borderRadius: 999,
+                  backgroundColor: failed ? "#F59E0B" : T.accentSolid,
+                }}
+              />
+              <View style={{ flex: 1, minWidth: 0 }}>
+                <Text style={{ color: T.textPrimary, fontSize: 12, fontWeight: "600", numberOfLines: 1 }}>
+                  {recFinalizeStage() || tr("正在处理录屏…", "Finalizing recording...")}
+                </Text>
+                {recFinalizeMessage() ? (
+                  <Text style={{ color: T.textMuted, fontSize: 10, numberOfLines: 1, textOverflow: "ellipsis" }}>
+                    {recFinalizeMessage()}
+                  </Text>
+                ) : null}
+              </View>
+            </View>
+          );
+        }
         return (
           <View
             desktop={{ windowDrag: true }}
@@ -3823,11 +4020,11 @@ function RecordingBarView() {
                       paddingLeft: 7,
                       paddingRight: 7,
                       borderRadius: 6,
-                      backgroundColor: "rgba(255,255,255,0.08)",
+                      backgroundColor: T.ghostHover,
                       justifyContent: "center",
                     }}
                   >
-                    <Text style={{ color: T.textPrimary, fontSize: 11 }}>撤销</Text>
+                    <Text style={{ color: T.textPrimary, fontSize: 11 }}>{tr("撤销", "Undo")}</Text>
                   </Button>
                   <Button
                     onPress={() => {
@@ -3841,25 +4038,25 @@ function RecordingBarView() {
                       paddingLeft: 7,
                       paddingRight: 7,
                       borderRadius: 6,
-                      backgroundColor: "rgba(255,255,255,0.08)",
+                      backgroundColor: T.ghostHover,
                       justifyContent: "center",
                     }}
                   >
-                    <Text style={{ color: T.textPrimary, fontSize: 11 }}>清空</Text>
+                    <Text style={{ color: T.textPrimary, fontSize: 11 }}>{tr("清空", "Clear")}</Text>
                   </Button>
                 </>
               ) : null}
 
               <Button
                 onPress={() => setRecordingAnnotationActive(!recAnnotActive())}
-                tooltip="切换录制实时标注（本轮笔迹会进入视频）"
+                tooltip={tr("切换录制实时标注（本轮笔迹会进入视频）", "Toggle live annotation during recording (strokes are burned into the video)")}
                 hoverStyle={{ backgroundColor: annotOn ? T.accentSoftBg : T.ghostHover }}
                 style={{
                   height: 26,
                   paddingLeft: 8,
                   paddingRight: 8,
                   borderRadius: 6,
-                  backgroundColor: annotOn ? T.accentSoftBg : "rgba(255,255,255,0.08)",
+                  backgroundColor: annotOn ? T.accentSoftBg : T.ghostHover,
                   borderWidth: annotOn ? 1 : 0,
                   borderColor: annotOn ? T.borderActiveViolet : "transparent",
                   justifyContent: "center",
@@ -3872,7 +4069,7 @@ function RecordingBarView() {
                     fontWeight: annotOn ? "600" : "400",
                   }}
                 >
-                  {annotOn ? "标注中" : "标注"}
+                  {annotOn ? tr("标注中", "Annotating") : tr("标注", "Annotate")}
                 </Text>
               </Button>
 
@@ -3897,11 +4094,11 @@ function RecordingBarView() {
                   paddingLeft: 8,
                   paddingRight: 8,
                   borderRadius: 6,
-                  backgroundColor: "rgba(255,255,255,0.08)",
+                  backgroundColor: T.ghostHover,
                   justifyContent: "center",
                 }}
               >
-                <Text style={{ color: T.textPrimary, fontSize: 11 }}>{recState().paused ? "继续" : "暂停"}</Text>
+                <Text style={{ color: T.textPrimary, fontSize: 11 }}>{recState().paused ? tr("继续", "Resume") : tr("暂停", "Pause")}</Text>
               </Button>
 
               <Button
@@ -3916,17 +4113,21 @@ function RecordingBarView() {
                     paused: false,
                     elapsedSec: 0,
                     filePath: "",
-                    message: "停止失败",
+                    message: tr("停止失败", "Stop failed"),
                   });
                   applyRecPollState(false, false, 0);
                   recMeta.set({ captureMode: "", encoder: "", audio: "" });
-                  closeRecordingWindows();
+                  // Keep the floating bar alive to show mux/validate/save stages
+                  // and the final success/failure result after capture overlays close.
+                  closeRecordingWindows(true);
                   showCapsule();
                   if (res.ok) {
-                    statusHint.set(res.message || "正在保存录屏…");
+                    statusHint.set(res.message || tr("正在保存录屏…", "Saving recording..."));
                     startRecordFinalizePoll(res.filePath || "");
                   } else {
                     statusHint.set(res.message);
+                    closeRecordingWindows(false);
+                    notifyRecordingDone(tr("PixWit 录屏停止失败", "PixWit recording stop failed"), res.message || tr("停止录屏失败", "Failed to stop recording"));
                   }
                 }}
                 hoverStyle={{ backgroundColor: "#E11D48" }}
@@ -3939,7 +4140,7 @@ function RecordingBarView() {
                   justifyContent: "center",
                 }}
               >
-                <Text style={{ color: "#FFFFFF", fontSize: 11, fontWeight: "600" }}>停止</Text>
+                <Text style={{ color: "#FFFFFF", fontSize: 11, fontWeight: "600" }}>{tr("停止", "Stop")}</Text>
               </Button>
             </View>
           </View>

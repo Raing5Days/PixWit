@@ -5,6 +5,7 @@ import { PixWitCore } from "pixwit-native";
 
 import closeIcon from "./assets/icons/close.svg";
 import folderIcon from "./assets/icons/folder.svg";
+import { t, tr } from "./i18n";
 import { activeThemeId, getTheme } from "./theme";
 import { createFolderPickerWindowOptions } from "./windowOptions";
 
@@ -94,13 +95,13 @@ function navigateTo(targetPath: string) {
     path: targetPath,
     parent: "",
     dirs: [],
-    error: "读取目录失败",
+    error: tr("读取目录失败", "Failed to read directory"),
   });
   currentPath.set(res.path);
   parentPath.set(res.parent);
   dirEntries.set(res.dirs);
   selectedPath.set("");
-  listError.set(res.ok ? null : (res.error ?? "无法读取目录"));
+  listError.set(res.ok ? null : (res.error ?? tr("无法读取目录", "Unable to read directory")));
 }
 
 function closePickerWindow() {
@@ -125,16 +126,16 @@ function confirmSelection() {
 function handleCreateNewFolder() {
   const name = newFolderName().trim();
   if (!name) {
-    createFolderError.set("请输入文件夹名称");
+    createFolderError.set(tr("请输入文件夹名称", "Please enter a folder name"));
     return;
   }
   const res = parseJson<CreateFolderResult>(PixWitCore.createDirectory(currentPath(), name), {
     ok: false,
     path: "",
-    error: "创建失败",
+    error: tr("创建失败", "Creation failed"),
   });
   if (!res.ok) {
-    createFolderError.set(res.error ?? "创建失败");
+    createFolderError.set(res.error ?? tr("创建失败", "Creation failed"));
     return;
   }
   showNewFolderRow.set(false);
@@ -148,7 +149,7 @@ export function openFolderPicker(options: {
   initialPath?: string;
   onSelect: (folder: string) => void;
 }) {
-  pickerTitle.set(options.title ?? "选择图片存储文件夹");
+  pickerTitle.set(options.title ?? t("picker.folderTitle"));
   activeOnSelect = options.onSelect;
   showNewFolderRow.set(false);
   newFolderName.set("");
@@ -191,7 +192,7 @@ export function FolderPickerWindow() {
           return (
             <Button
               onPress={() => navigateTo(item.path)}
-              hoverStyle={{ backgroundColor: active ? F.accentSoft : "rgba(255, 255, 255, 0.05)" }}
+              hoverStyle={{ backgroundColor: active ? F.accentSoft : F.bgSubtle }}
               style={{
                 height: 30,
                 borderRadius: 6,
@@ -213,7 +214,7 @@ export function FolderPickerWindow() {
                 style={{
                   flex: 1,
                   flexShrink: 1,
-                  color: active ? F.textPrimary : "#D4D4D8",
+                  color: active ? F.textPrimary : F.textSecondary,
                   fontSize: 12,
                   fontWeight: active ? "600" : "500",
                   numberOfLines: 1,
@@ -259,7 +260,7 @@ export function FolderPickerWindow() {
         </View>
         <Button
           onPress={closePickerWindow}
-          accessibilityLabel="关闭文件夹选择"
+          accessibilityLabel={tr("关闭文件夹选择", "Close folder picker")}
           hoverStyle={{ backgroundColor: F.bgHover }}
           style={{
             width: 26,
@@ -292,8 +293,8 @@ export function FolderPickerWindow() {
             if (parentPath()) navigateTo(parentPath());
           }}
           disabled={!parentPath()}
-          accessibilityLabel="返回上一级"
-          tooltip="返回上一级目录"
+          accessibilityLabel={t("picker.up")}
+          tooltip={t("picker.up")}
           hoverStyle={{ backgroundColor: F.bgHover }}
           disabledStyle={{ opacity: 0.32 }}
           style={{
@@ -307,7 +308,7 @@ export function FolderPickerWindow() {
             justifyContent: "center",
           }}
         >
-          <Text style={{ color: "#D4D4D8", fontSize: 12, fontWeight: "600" }}>↑</Text>
+          <Text style={{ color: F.textPrimary, fontSize: 12, fontWeight: "600" }}>↑</Text>
         </Button>
 
         <View
@@ -332,7 +333,7 @@ export function FolderPickerWindow() {
               <View style={{ flexDirection: "row", alignItems: "center", gap: 2, flexShrink: isLast ? 1 : 0 }}>
                 <Button
                   onPress={() => navigateTo(seg.path)}
-                  hoverStyle={{ backgroundColor: "rgba(255, 255, 255, 0.07)" }}
+                  hoverStyle={{ backgroundColor: F.bgHover }}
                   style={{
                     height: 24,
                     paddingLeft: 7,
@@ -365,7 +366,7 @@ export function FolderPickerWindow() {
             showNewFolderRow.set(!showNewFolderRow());
             createFolderError.set(null);
           }}
-          accessibilityLabel="新建文件夹"
+          accessibilityLabel={tr("新建文件夹", "New folder")}
           hoverStyle={{ backgroundColor: F.bgHover }}
           style={{
             height: 26,
@@ -378,7 +379,7 @@ export function FolderPickerWindow() {
             justifyContent: "center",
           }}
         >
-          <Text style={{ color: showNewFolderRow() ? F.violetTint : "#D4D4D8", fontSize: 11 }}>+ 新建</Text>
+          <Text style={{ color: showNewFolderRow() ? F.violetTint : F.textPrimary, fontSize: 11 }}>{tr("+ 新建", "+ New")}</Text>
         </Button>
       </View>
 
@@ -386,7 +387,7 @@ export function FolderPickerWindow() {
       {showNewFolderRow() ? (
         <View
           style={{
-            backgroundColor: "#12101B",
+            backgroundColor: F.bgBar,
             borderBottomWidth: 1,
             borderBottomColor: F.borderHairline,
             paddingLeft: 12,
@@ -399,7 +400,7 @@ export function FolderPickerWindow() {
           <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
             <Input
               value={newFolderName()}
-              placeholder="输入新文件夹名称..."
+              placeholder={tr("输入新文件夹名称...", "Enter new folder name...")}
               onChange={(e) => {
                 newFolderName.set(e.value);
                 createFolderError.set(null);
@@ -434,7 +435,7 @@ export function FolderPickerWindow() {
                 justifyContent: "center",
               }}
             >
-              <Text style={{ color: "#FFFFFF", fontSize: 11, fontWeight: "600" }}>创建</Text>
+              <Text style={{ color: F.textOnAccent, fontSize: 11, fontWeight: "600" }}>{tr("创建", "Create")}</Text>
             </Button>
             <Button
               onPress={() => {
@@ -452,7 +453,7 @@ export function FolderPickerWindow() {
                 justifyContent: "center",
               }}
             >
-              <Text style={{ color: F.textSecondary, fontSize: 11 }}>取消</Text>
+              <Text style={{ color: F.textSecondary, fontSize: 11 }}>{t("picker.cancel")}</Text>
             </Button>
           </View>
           {createFolderError() ? (
@@ -485,11 +486,11 @@ export function FolderPickerWindow() {
                 paddingBottom: 4,
               }}
             >
-              快速访问
+              {tr("快速访问", "Quick access")}
             </Text>
             {specialFolders().map(renderQuickRow)}
             {driveFolders().length > 0 ? (
-              <View style={{ height: 1, backgroundColor: "rgba(255, 255, 255, 0.06)", marginTop: 4, marginBottom: 4 }} />
+              <View style={{ height: 1, backgroundColor: F.borderHairline, marginTop: 4, marginBottom: 4 }} />
             ) : null}
             {driveFolders().map(renderQuickRow)}
           </Scroll>
@@ -501,12 +502,12 @@ export function FolderPickerWindow() {
             {listError() ? (
               <View style={{ padding: 24, alignItems: "center", gap: 4 }}>
                 <Text style={{ color: F.dangerText, fontSize: 12 }}>{listError()}</Text>
-                <Text style={{ color: F.textMuted, fontSize: 11 }}>请从左侧切换其他目录</Text>
+                <Text style={{ color: F.textMuted, fontSize: 11 }}>{tr("请从左侧切换其他目录", "Choose another folder on the left")}</Text>
               </View>
             ) : dirEntries().length === 0 ? (
               <View style={{ paddingTop: 72, alignItems: "center", gap: 6 }}>
-                <Text style={{ color: F.textMuted, fontSize: 12 }}>当前目录无子文件夹</Text>
-                <Text style={{ color: F.textSubtle, fontSize: 11 }}>可直接点击右下角确认选择当前路径</Text>
+                <Text style={{ color: F.textMuted, fontSize: 12 }}>{tr("当前目录无子文件夹", "No subfolders in this folder")}</Text>
+                <Text style={{ color: F.textSubtle, fontSize: 11 }}>{tr("可直接点击右下角确认选择当前路径", "Confirm below to select the current path")}</Text>
               </View>
             ) : (
               dirEntries().map((dir) => {
@@ -520,7 +521,7 @@ export function FolderPickerWindow() {
                         selectedPath.set(dir.path);
                       }
                     }}
-                    hoverStyle={{ backgroundColor: isSelected ? F.accentSoft : "rgba(255, 255, 255, 0.055)" }}
+                    hoverStyle={{ backgroundColor: isSelected ? F.accentSoft : F.bgSubtle }}
                     style={{
                       height: 32,
                       borderRadius: 6,
@@ -538,7 +539,7 @@ export function FolderPickerWindow() {
                     <View style={{ flex: 1, flexShrink: 1, flexDirection: "row", alignItems: "center", gap: 9 }}>
                       <Image
                         src={folderIcon}
-                        style={{ width: 15, height: 15, tintColor: isSelected ? F.violetTint : "#8B88A0" }}
+                        style={{ width: 15, height: 15, tintColor: isSelected ? F.violetTint : F.textSecondary }}
                       />
                       <Text
                         style={{
@@ -596,32 +597,32 @@ export function FolderPickerWindow() {
         >
           <Text
             style={{
-              color: "#D4D4D8",
+              color: F.textPrimary,
               fontSize: 11,
               numberOfLines: 1,
               textOverflow: "ellipsis-middle",
             }}
           >
-            {selectedPath() || currentPath() || "未选择路径"}
+            {selectedPath() || currentPath() || tr("未选择路径", "No path selected")}
           </Text>
         </View>
 
         <View style={{ flexDirection: "row", gap: 8, flexShrink: 0 }}>
           <Button
             onPress={closePickerWindow}
-            hoverStyle={{ backgroundColor: "rgba(255, 255, 255, 0.09)" }}
+            hoverStyle={{ backgroundColor: F.bgHover }}
             style={{
               height: 30,
               paddingLeft: 12,
               paddingRight: 12,
               borderRadius: 6,
-              backgroundColor: "rgba(255, 255, 255, 0.05)",
+              backgroundColor: F.bgSubtle,
               borderWidth: 1,
-              borderColor: "rgba(255, 255, 255, 0.09)",
+              borderColor: F.borderHairline,
               justifyContent: "center",
             }}
           >
-            <Text style={{ color: "#D4D4D8", fontSize: 12, fontWeight: "500" }}>取消</Text>
+            <Text style={{ color: F.textPrimary, fontSize: 12, fontWeight: "500" }}>{t("picker.cancel")}</Text>
           </Button>
           <Button
             onPress={confirmSelection}
@@ -636,7 +637,7 @@ export function FolderPickerWindow() {
               justifyContent: "center",
             }}
           >
-            <Text style={{ color: "#FFFFFF", fontSize: 12, fontWeight: "600" }}>选择文件夹</Text>
+            <Text style={{ color: F.textOnAccent, fontSize: 12, fontWeight: "600" }}>{t("picker.selectFolder")}</Text>
           </Button>
         </View>
       </View>
