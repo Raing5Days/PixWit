@@ -403,6 +403,32 @@ export function isThumbRequestablePath(path: string): boolean {
   return classifyMediaPath(path) !== null;
 }
 
+export interface ViewerPanPoint {
+  x: number;
+  y: number;
+}
+
+/**
+ * Viewer drag must track pointer movement in surface coordinates. NSH's
+ * locationX/Y is relative to the hit target, and the dragged image itself is
+ * transformed, so using locationX/Y feeds the image offset back into the next
+ * pointer delta and causes violent oscillation.
+ */
+export function viewerPanSurfacePoint(e: { pageX: number; pageY: number; locationX?: number; locationY?: number }): ViewerPanPoint {
+  return { x: e.pageX, y: e.pageY };
+}
+
+export function computeViewerPanOffset(
+  startOffset: ViewerPanPoint,
+  startPoint: ViewerPanPoint,
+  currentPoint: ViewerPanPoint,
+): ViewerPanPoint {
+  return {
+    x: startOffset.x + (currentPoint.x - startPoint.x),
+    y: startOffset.y + (currentPoint.y - startPoint.y),
+  };
+}
+
 export function computeGridColumns(viewportWidth: number): number {
   if (viewportWidth <= 0) return 4;
   return Math.max(
@@ -1599,7 +1625,8 @@ export function ViewerWindow() {
     onMoveShouldSetPanResponder: () => true,
     onPanResponderGrant: (e) => {
       const now = Date.now();
-      const dist = Math.hypot(e.locationX - lastViewerTapPos.x, e.locationY - lastViewerTapPos.y);
+      const point = viewerPanSurfacePoint(e);
+      const dist = Math.hypot(point.x - lastViewerTapPos.x, point.y - lastViewerTapPos.y);
       if (now - lastViewerTapTs <= 320 && dist <= 12) {
         lastViewerTapTs = 0;
         if (viewerZoom() > 1.05) {
@@ -1608,20 +1635,17 @@ export function ViewerWindow() {
         } else {
           viewerZoom.set(2.0);
         }
-        return;
+      } else {
+        lastViewerTapTs = now;
+        lastViewerTapPos = point;
       }
-      lastViewerTapTs = now;
-      lastViewerTapPos = { x: e.locationX, y: e.locationY };
       panStartOffset.set(viewerOffset());
-      panStartPointer.set({ x: e.locationX, y: e.locationY });
+      panStartPointer.set(point);
     },
     onPanResponderMove: (e) => {
       const startOff = panStartOffset();
       const startPt = panStartPointer();
-      viewerOffset.set({
-        x: startOff.x + (e.locationX - startPt.x),
-        y: startOff.y + (e.locationY - startPt.y),
-      });
+      viewerOffset.set(computeViewerPanOffset(startOff, startPt, viewerPanSurfacePoint(e)));
     },
   });
 
@@ -2621,6 +2645,8 @@ export function ViewerWindow() {
                     { scale: viewerZoom() },
                     { rotate: `${viewerRotation()}deg` },
                   ],
+                  // Keep the transformed image out of hit testing so location coordinates stay on the stable stage.
+                  pointerEvents: "none",
                 }}
               >
                 <Image
