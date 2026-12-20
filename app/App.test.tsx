@@ -61,6 +61,7 @@ import {
   resolveViewerOcrTargetPath,
 } from "./viewerLogic";
 import { classifyMediaPath, extractMediaPathFromArgs, fileExtension, isImagePath, isVideoPath } from "./mediaKinds";
+import { createVideoProgressInteractionPolicy } from "./videoProgressLogic";
 import {
   clampPlaybackTime,
   createVideoSeekGate,
@@ -734,6 +735,16 @@ test("videoPlayerLogic clamps, formats, seeks, steps rates/volume, and detects e
   expect(isPlaybackAtEnd(9.8, 10)).toBe(false);
   expect(playheadFraction(5, 20)).toBe(0.25);
   expect(playheadFraction(5, 0)).toBe(0);
+});
+
+test("video progress track keeps the track as the only hit target", () => {
+  expect(createVideoProgressInteractionPolicy()).toEqual({
+    trackPointerEvents: "box-only",
+    visualPointerEvents: "none",
+    captureResponder: true,
+    stableTrackHost: true,
+    mouseFallbackOnAncestor: true,
+  });
 });
 
 test("video seek gate keeps drag and seek target from being overwritten by stale progress", () => {

@@ -26,6 +26,7 @@ import {
 } from "./perspectiveLogic";
 import { t, tr } from "./i18n";
 import { captureTrackOriginPageX, trackXFromPointer } from "./pointerTrackLogic";
+import { createVideoProgressInteractionPolicy } from "./videoProgressLogic";
 import { getTheme, resolveDisabledControlColors } from "./theme";
 import {
   canApplyViewerOcrResult,
@@ -302,7 +303,7 @@ const viewerVideoMuted = signal<boolean>(false);
 const viewerVideoVolume = signal<number>(1);
 const viewerVideoRate = signal<number>(1);
 const viewerVideoResumeSec = signal<number>(0);
-const viewerVideoProgressWidth = signal<number>(180);
+const viewerVideoProgressWidth = signal<number>(150);
 
 const panStartOffset = signal<{ x: number; y: number }>({ x: 0, y: 0 });
 const panStartPointer = signal<{ x: number; y: number }>({ x: 0, y: 0 });
@@ -315,6 +316,7 @@ let deleteConfirmTimer: number | undefined;
 let viewerVideoSeekTimer: number | undefined;
 let viewerVideoDragging = false;
 let viewerVideoTrackOriginPageX: number | null = null;
+let viewerVideoDragTargetSec: number | null = null;
 let viewerVideoPendingSeek: number | null = null;
 let viewerVideoSeekGate: VideoSeekGate | null = null;
 let viewerOcrTargetPath = "";
@@ -961,6 +963,7 @@ function stopViewerVideoPlayback() {
   clearViewerVideoSeekTimer();
   viewerVideoDragging = false;
   viewerVideoTrackOriginPageX = null;
+  viewerVideoDragTargetSec = null;
   viewerVideoPendingSeek = null;
   viewerVideoSeekGate = null;
 }
@@ -992,6 +995,27 @@ function viewerSeekTo(nextSec: number, immediate = false) {
       }
     }, 55);
   }
+}
+
+function updateViewerVideoDragFromPageX(pageX: number) {
+  if (!viewerVideoDragging || viewerVideoTrackOriginPageX === null) return;
+  const target = seekTimeFromRatio(
+    pageX - viewerVideoTrackOriginPageX,
+    Math.max(1, viewerVideoProgressWidth()),
+    viewerVideoDuration(),
+  );
+  viewerVideoDragTargetSec = target;
+  viewerSeekTo(target, false);
+}
+
+function finishViewerVideoDrag(commit = true, pageX?: number) {
+  if (!viewerVideoDragging) return;
+  if (typeof pageX === "number" && Number.isFinite(pageX)) updateViewerVideoDragFromPageX(pageX);
+  const target = viewerVideoDragTargetSec;
+  if (commit && target !== null) viewerSeekTo(target, true);
+  viewerVideoDragging = false;
+  viewerVideoTrackOriginPageX = null;
+  viewerVideoDragTargetSec = null;
 }
 
 function toggleViewerPlayback() {
@@ -1748,32 +1772,31 @@ export function ViewerWindow() {
     },
   });
 
+  const canScrubViewerVideo = () => viewerVideoDuration() > 0 && !viewerVideoError();
+  const videoProgressPolicy = createVideoProgressInteractionPolicy();
+  const shouldCaptureVideoProgress = () => videoProgressPolicy.captureResponder && canScrubViewerVideo();
+  const beginViewerVideoDrag = (e: { pageX: number; locationX?: number }) => {
+    viewerVideoDragging = true;
+    viewerVideoTrackOriginPageX = captureTrackOriginPageX(e);
+    const trackX = trackXFromPointer(e, viewerVideoTrackOriginPageX);
+    const target = seekTimeFromRatio(trackX, Math.max(1, viewerVideoProgressWidth()), viewerVideoDuration());
+    viewerVideoDragTargetSec = target;
+    viewerSeekTo(target, false);
+  };
   const videoProgressPan = PanResponder.create({
-    onStartShouldSetPanResponder: () => viewerVideoDuration() > 0 && !viewerVideoError(),
-    onMoveShouldSetPanResponder: () => viewerVideoDuration() > 0 && !viewerVideoError(),
-    onPanResponderGrant: (e) => {
-      viewerVideoDragging = true;
-      viewerVideoTrackOriginPageX = captureTrackOriginPageX(e);
-      const trackX = trackXFromPointer(e, viewerVideoTrackOriginPageX);
-      const target = seekTimeFromRatio(trackX, Math.max(1, viewerVideoProgressWidth()), viewerVideoDuration());
-      viewerSeekTo(target, false);
-    },
-    onPanResponderMove: (e) => {
-      const trackX = trackXFromPointer(e, viewerVideoTrackOriginPageX);
-      const target = seekTimeFromRatio(trackX, Math.max(1, viewerVideoProgressWidth()), viewerVideoDuration());
-      viewerSeekTo(target, false);
-    },
+    // Capture at the track surface so a drag cannot be re-targeted to the knob/fill visual.
+    onStartShouldSetPanResponderCapture: shouldCaptureVideoProgress,
+    onMoveShouldSetPanResponderCapture: shouldCaptureVideoProgress,
+    onStartShouldSetPanResponder: canScrubViewerVideo,
+    onMoveShouldSetPanResponder: canScrubViewerVideo,
+    onPanResponderGrant: beginViewerVideoDrag,
+    onPanResponderMove: (e) => updateViewerVideoDragFromPageX(e.pageX),
     onPanResponderRelease: (e) => {
-      const trackX = trackXFromPointer(e, viewerVideoTrackOriginPageX);
-      const target = seekTimeFromRatio(trackX, Math.max(1, viewerVideoProgressWidth()), viewerVideoDuration());
-      viewerVideoDragging = false;
-      viewerVideoTrackOriginPageX = null;
-      viewerSeekTo(target, true);
+      updateViewerVideoDragFromPageX(e.pageX);
+      finishViewerVideoDrag(true);
     },
-    onPanResponderTerminate: () => {
-      viewerVideoDragging = false;
-      viewerVideoTrackOriginPageX = null;
-    },
+    onPanResponderTerminate: () => finishViewerVideoDrag(true),
+    onPanResponderTerminationRequest: () => !viewerVideoDragging,
   });
 
   const rows = () => groupItemsIntoRows(galleryItems(), gridCols());
@@ -2441,7 +2464,19 @@ export function ViewerWindow() {
       ) : gifEditorOpen() ? (
         <GifFrameEditorPanel />
       ) : (
-        <View style={{ flex: 1, backgroundColor: "#0B0A12", overflow: "hidden" }}>
+        <View
+          onMouseMove={(e) => {
+            if (!viewerVideoDragging) return;
+            if (e.pressedButton !== "left") {
+              finishViewerVideoDrag(true);
+              return;
+            }
+            updateViewerVideoDragFromPageX(e.pagePosition.x);
+          }}
+          onMouseUp={(e) => finishViewerVideoDrag(true, e.pagePosition.x)}
+          onMouseLeave={() => finishViewerVideoDrag(true)}
+          style={{ flex: 1, backgroundColor: "#0B0A12", overflow: "hidden" }}
+        >
           {viewerShowsVideo() ? (
             <View
               style={{
@@ -3196,7 +3231,7 @@ export function ViewerWindow() {
 
           {/* 底部悬浮 HUD 控制条（视频播放 / 图片查看） */}
           <View style={{ position: "absolute", bottom: 16, left: 0, right: 0, alignItems: "center" }}>
-            {currentIsVideo() ? (
+            {viewerShowsVideo() ? (
               <View
                 style={{
                   height: 44,
@@ -3270,49 +3305,58 @@ export function ViewerWindow() {
                 >
                   {`${formatPlaybackTime(viewerVideoTime())} / ${formatPlaybackTime(viewerVideoDuration())}`}
                 </Text>
-                {(() => {
-                  const fraction = playheadFraction(viewerVideoTime(), viewerVideoDuration());
-                  const trackWidth = Math.max(1, viewerVideoProgressWidth());
-                  const fillWidth = Math.round(fraction * trackWidth);
-                  return (
-                    <View
-                      onLayout={(e) => {
-                        const w = e.bounds.size.width;
-                        if (w > 40) viewerVideoProgressWidth.set(w);
-                      }}
-                      {...videoProgressPan.panHandlers}
-                      style={{
-                        width: 150,
-                        height: 22,
-                        justifyContent: "center",
-                        cursor: "pointer",
-                        // NSH reports locationX relative to the hit target; keep visuals out of hit testing.
-                        pointerEvents: "box-only",
-                      }}
-                    >
-                      <View
-                        style={{
-                          height: 4,
-                          borderRadius: 2,
-                          backgroundColor: V.borderHairline,
-                          overflow: "hidden",
-                        }}
-                      >
-                        <View style={{ width: fillWidth, height: 4, backgroundColor: V.violetTint }} />
-                      </View>
-                      <View
-                        style={{
-                          position: "absolute",
-                          left: fillWidth - 5,
-                          width: 10,
-                          height: 10,
-                          borderRadius: 5,
-                          backgroundColor: V.textOnAccent,
-                        }}
-                      />
-                    </View>
-                  );
-                })()}
+                <View
+                  onLayout={(e) => {
+                    const w = e.bounds.size.width;
+                    if (w > 40) viewerVideoProgressWidth.set(w);
+                  }}
+                  {...videoProgressPan.panHandlers}
+                  onMouseMove={(e) => {
+                    if (!viewerVideoDragging || e.pressedButton !== "left") return;
+                    updateViewerVideoDragFromPageX(e.pagePosition.x);
+                  }}
+                  onMouseUp={(e) => finishViewerVideoDrag(true, e.pagePosition.x)}
+                  style={{
+                    width: 150,
+                    height: 22,
+                    justifyContent: "center",
+                    cursor: "pointer",
+                    // NSH reports locationX relative to the hit target; keep visuals out of hit testing.
+                    pointerEvents: videoProgressPolicy.trackPointerEvents,
+                  }}
+                >
+                  {(() => {
+                    const fraction = playheadFraction(viewerVideoTime(), viewerVideoDuration());
+                    const trackWidth = Math.max(1, viewerVideoProgressWidth());
+                    const fillWidth = Math.round(fraction * trackWidth);
+                    return (
+                      <>
+                        <View
+                          style={{
+                            height: 4,
+                            borderRadius: 2,
+                            backgroundColor: V.borderHairline,
+                            overflow: "hidden",
+                            pointerEvents: videoProgressPolicy.visualPointerEvents,
+                          }}
+                        >
+                          <View style={{ width: fillWidth, height: 4, backgroundColor: V.violetTint, pointerEvents: videoProgressPolicy.visualPointerEvents }} />
+                        </View>
+                        <View
+                          style={{
+                            position: "absolute",
+                            left: fillWidth - 5,
+                            width: 10,
+                            height: 10,
+                            borderRadius: 5,
+                            backgroundColor: V.textOnAccent,
+                            pointerEvents: videoProgressPolicy.visualPointerEvents,
+                          }}
+                        />
+                      </>
+                    );
+                  })()}
+                </View>
 
                 <Button
                   onPress={() => viewerVideoRate.set(nextPlaybackRate(viewerVideoRate()))}

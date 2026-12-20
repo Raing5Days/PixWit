@@ -18,7 +18,7 @@
 ## B. 前端（NSH TSX）约束
 
 - **C-06 手势坐标**：凡拖拽内容带 `translate/scale/rotate`，必须用 `pageX/pageY` 等 surface 坐标或按下瞬间不可变快照计算；禁止使用相对于被变换子视图的 `locationX/Y`，禁止对实时窗口 bounds 累加局部 delta。进度条/时间线/滑块的拖动必须在按下时快照轨道左缘 `pageX - locationX`，后续移动与松手统一按 `pageX - origin` 映射轨道坐标。参考 KB-01。
-- **C-07 命中与指针穿透**：随变换移动的视觉子层设 `pointerEvents: "none"`；手势舞台保持稳定目标；外层轨道/遮罩需要 `pointerEvents: "box-only"`；按钮与拖拽抓手必须是兄弟节点；时间线胶片条/缩略图不能成为拖动命中目标。参考 KB-02。
+- **C-07 命中与指针穿透**：随变换移动的视觉子层设 `pointerEvents: "none"`；手势舞台保持稳定目标；外层轨道/遮罩需要 `pointerEvents: "box-only"`，且轨道、填充、滑块等所有视觉子层必须显式 `pointerEvents: "none"`，不能只依赖父级 `box-only`；关键拖拽轨道在 capture 阶段接管开始/移动事件；按钮与拖拽抓手必须是兄弟节点；时间线胶片条/缩略图不能成为拖动命中目标；承载手势的轨道宿主不得放在读取播放时间的响应式重建闭包中，Windows 鼠标的 `onMouseMove`/`onMouseUp` 必须由覆盖轨道与 HUD 的公共祖先兜底。参考 KB-02。
 - **C-08 主题响应式**：不得在 NSH 组件顶层写 `const T = getTheme()` 并长期缓存；窗口根节点内每次渲染读取当前主题，保证已打开窗口切换主题即时刷新。
 - **C-09 成对语义颜色**：缩略图徽标、时长角标、工具条、HUD 等浮层必须成对定义底/前景 token；禁止只把前景色反转为深色而保留深色底。禁用态按钮同样必须成对切换底色与前景（如 `bgSubtle` + `textSecondary`），禁止在浅色禁用底上继续使用白色 `textOnAccent`。浅色模式需保持文字/图标可读对比度与主题色低饱和 tinted 层次。参考 KB-06。
 - **C-10 窗口选项显式优先**：依赖 `WindowOptions` 纯模块（`windowOptions.ts`）并写契约测试；overlay 显式声明 `pointerEvents/focusable/activate/closeOnEscape`；带子模式的窗口不得依赖宿主 `closeOnEscape: true`，由组件层分层处理 Esc。参考 KB-07。
