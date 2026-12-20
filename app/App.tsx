@@ -1836,7 +1836,7 @@ function MainCapsuleView() {
             width: 18,
             height: 3,
             borderRadius: 999,
-            backgroundColor: "rgba(255, 255, 255, 0.24)",
+            backgroundColor: T.borderDivider,
           }}
         />
       </View>
@@ -1861,7 +1861,7 @@ function MainCapsuleView() {
           ...BTN_TRANSITION,
         }}
       >
-        <Image src={areaIcon} style={{ width: 20, height: 20, tintColor: "#F5F3FF" }} />
+        <Image src={areaIcon} style={{ width: 20, height: 20, tintColor: T.violetTint }} />
       </Button>
 
       {/* 收起到托盘 */}
@@ -1914,7 +1914,6 @@ function cursorForDragMode(mode: DragMode, tool: ToolId) {
 
 // 2. Snipaste 一体化全屏遮罩：自动窗口探测 + 8 手柄精调 + 原地实时标注与紧凑工具条
 function RegionSelectorOverlay() {
-  const T = getTheme();
   const overlayPan = PanResponder.create({
     onStartShouldSetPanResponder: () => true,
     onMoveShouldSetPanResponder: () => true,
@@ -2153,6 +2152,10 @@ function RegionSelectorOverlay() {
   };
 
   return (
+    <View style={{ flex: 1 }}>
+      {(() => {
+        const T = getTheme();
+        return (
     <View
       focusable
       onKeyDown={(e) => {
@@ -2501,9 +2504,9 @@ function RegionSelectorOverlay() {
                     top: pillTop,
                     height: 22,
                     borderRadius: 6,
-                    backgroundColor: "rgba(17, 15, 25, 0.90)",
+                    backgroundColor: T.glassToolbar,
                     borderWidth: 1,
-                    borderColor: "rgba(255, 255, 255, 0.14)",
+                    borderColor: T.borderHairline,
                     paddingLeft: 8,
                     paddingRight: 8,
                     justifyContent: "center",
@@ -2688,20 +2691,20 @@ function RegionSelectorOverlay() {
                 paddingLeft: 14,
                 paddingRight: 14,
                 borderRadius: 999,
-                backgroundColor: "rgba(17, 15, 25, 0.90)",
+                backgroundColor: T.glassToolbar,
                 borderWidth: 1,
-                borderColor: "rgba(255, 255, 255, 0.14)",
+                borderColor: T.borderHairline,
                 flexDirection: "row",
                 alignItems: "center",
                 gap: 8,
                 boxShadow: [{ x: 0, y: 8, blur: 24, color: "rgba(0, 0, 0, 0.45)" }],
               }}
             >
-              <View style={{ width: 5, height: 5, borderRadius: 999, backgroundColor: "#A78BFA" }} />
-              <Text style={{ color: "#E4E4E7", fontSize: 11.5, fontWeight: "500" }}>拖拽框选</Text>
-              <Text style={{ color: "#52525B", fontSize: 11 }}>·</Text>
-              <Text style={{ color: "#E4E4E7", fontSize: 11.5, fontWeight: "500" }}>单击高亮窗口</Text>
-              <Text style={{ color: "#52525B", fontSize: 11 }}>·</Text>
+              <View style={{ width: 5, height: 5, borderRadius: 999, backgroundColor: T.accentSolid }} />
+              <Text style={{ color: T.textPrimary, fontSize: 11.5, fontWeight: "500" }}>拖拽框选</Text>
+              <Text style={{ color: T.textSecondary, fontSize: 11 }}>·</Text>
+              <Text style={{ color: T.textPrimary, fontSize: 11.5, fontWeight: "500" }}>单击高亮窗口</Text>
+              <Text style={{ color: T.textSecondary, fontSize: 11 }}>·</Text>
               <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
                 <View
                   style={{
@@ -2709,30 +2712,30 @@ function RegionSelectorOverlay() {
                     paddingLeft: 5,
                     paddingRight: 5,
                     borderRadius: 4,
-                    backgroundColor: "rgba(255, 255, 255, 0.09)",
+                    backgroundColor: T.bgWell,
                     borderWidth: 1,
-                    borderColor: "rgba(255, 255, 255, 0.14)",
+                    borderColor: T.borderHairline,
                     justifyContent: "center",
                   }}
                 >
-                  <Text style={{ color: "#F4F4F5", fontSize: 10, fontWeight: "600" }}>右键</Text>
+                  <Text style={{ color: T.textPrimary, fontSize: 10, fontWeight: "600" }}>右键</Text>
                 </View>
-                <Text style={{ color: "#6B7280", fontSize: 10 }}>/</Text>
+                <Text style={{ color: T.textSecondary, fontSize: 10 }}>/</Text>
                 <View
                   style={{
                     height: 18,
                     paddingLeft: 5,
                     paddingRight: 5,
                     borderRadius: 4,
-                    backgroundColor: "rgba(255, 255, 255, 0.09)",
+                    backgroundColor: T.bgWell,
                     borderWidth: 1,
-                    borderColor: "rgba(255, 255, 255, 0.14)",
+                    borderColor: T.borderHairline,
                     justifyContent: "center",
                   }}
                 >
-                  <Text style={{ color: "#F4F4F5", fontSize: 10, fontWeight: "600" }}>ESC</Text>
+                  <Text style={{ color: T.textPrimary, fontSize: 10, fontWeight: "600" }}>ESC</Text>
                 </View>
-                <Text style={{ color: "#9CA3AF", fontSize: 11.5 }}>退出</Text>
+                <Text style={{ color: T.textSecondary, fontSize: 11.5 }}>退出</Text>
               </View>
             </View>
           </View>
@@ -2754,7 +2757,7 @@ function RegionSelectorOverlay() {
                 left,
                 top,
                 width: hudW,
-                backgroundColor: "rgba(17, 15, 25, 0.94)",
+                backgroundColor: T.glassToolbar,
                 borderRadius: 10,
                 borderWidth: 1,
                 borderColor: T.borderActiveViolet,
@@ -2772,7 +2775,7 @@ function RegionSelectorOverlay() {
                     height: 64,
                     borderRadius: 6,
                     borderWidth: 1,
-                    borderColor: "rgba(255,255,255,0.20)",
+                    borderColor: T.borderCard,
                   }}
                 />
                 <View style={{ flex: 1, gap: 4 }}>
@@ -2784,7 +2787,7 @@ function RegionSelectorOverlay() {
                         borderRadius: 3,
                         backgroundColor: cs.hex,
                         borderWidth: 1,
-                        borderColor: "rgba(255,255,255,0.45)",
+                        borderColor: T.borderCard,
                       }}
                     />
                     <Text style={{ color: T.textPrimary, fontSize: 11, fontWeight: "700", fontVariant: ["tabular-nums"] }}>
@@ -2794,7 +2797,7 @@ function RegionSelectorOverlay() {
                   <Text style={{ color: T.textSecondary, fontSize: 9.5, fontVariant: ["tabular-nums"] }}>
                     {`${cs.r}, ${cs.g}, ${cs.b}`}
                   </Text>
-                  <Text style={{ color: "#9CA3AF", fontSize: 9.5, fontVariant: ["tabular-nums"] }}>
+                  <Text style={{ color: T.textSecondary, fontSize: 9.5, fontVariant: ["tabular-nums"] }}>
                     {`${cs.x}, ${cs.y}`}
                   </Text>
                 </View>
@@ -2816,11 +2819,11 @@ function RegionSelectorOverlay() {
               left: barLayout().mainLeft,
               top: barLayout().mainTop,
               height: 40,
-              backgroundColor: "rgba(18, 16, 27, 0.94)",
+              backgroundColor: T.glassToolbar,
               borderRadius: 10,
               borderCurve: "continuous",
               borderWidth: 1,
-              borderColor: "rgba(255, 255, 255, 0.13)",
+              borderColor: T.borderHairline,
               paddingLeft: 6,
               paddingRight: 6,
               flexDirection: "row",
@@ -2867,7 +2870,7 @@ function RegionSelectorOverlay() {
               })}
             </View>
 
-            <View style={{ width: 1, height: 18, backgroundColor: "rgba(255, 255, 255, 0.10)", marginLeft: 2, marginRight: 2 }} />
+            <View style={{ width: 1, height: 18, backgroundColor: T.borderDivider, marginLeft: 2, marginRight: 2 }} />
 
             <Button
               onPress={handleUndo}
@@ -2890,7 +2893,7 @@ function RegionSelectorOverlay() {
               <Image src={undoIcon} style={{ width: 15, height: 15, tintColor: T.textIcon }} />
             </Button>
 
-            <View style={{ width: 1, height: 18, backgroundColor: "rgba(255, 255, 255, 0.10)", marginLeft: 2, marginRight: 2 }} />
+            <View style={{ width: 1, height: 18, backgroundColor: T.borderDivider, marginLeft: 2, marginRight: 2 }} />
 
             {/* OCR / 录屏 统一功效胶囊 */}
             <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
@@ -2898,40 +2901,40 @@ function RegionSelectorOverlay() {
                 onPress={handleOverlayOcr}
                 tooltip="离线 OCR 识别文字"
                 accessibilityLabel="OCR识字"
-                hoverStyle={{ backgroundColor: "rgba(139, 92, 246, 0.23)" }}
+                hoverStyle={{ backgroundColor: T.accentSoftBg }}
                 activeStyle={{ transform: [{ scale: 0.94 }] }}
                 style={{
                   height: 28,
                   paddingLeft: 8,
                   paddingRight: 9,
                   borderRadius: 7,
-                  backgroundColor: "rgba(139, 92, 246, 0.13)",
+                  backgroundColor: T.accentSoft,
                   borderWidth: 1,
-                  borderColor: "rgba(139, 92, 246, 0.28)",
+                  borderColor: T.borderViolet,
                   flexDirection: "row",
                   alignItems: "center",
                   gap: 5,
                   ...BTN_TRANSITION,
                 }}
               >
-                <Image src={scanIcon} style={{ width: 13, height: 13, tintColor: "#C4B5FD" }} />
-                <Text style={{ color: "#E9D5FF", fontSize: 11.5, fontWeight: "600" }}>OCR</Text>
+                <Image src={scanIcon} style={{ width: 13, height: 13, tintColor: T.violetTint }} />
+                <Text style={{ color: T.violetTint, fontSize: 11.5, fontWeight: "600" }}>OCR</Text>
               </Button>
 
               <Button
                 onPress={handleOverlayRecord}
                 tooltip="录制当前选区为 MP4"
                 accessibilityLabel="录制选区"
-                hoverStyle={{ backgroundColor: "rgba(244, 63, 94, 0.21)" }}
+                hoverStyle={{ backgroundColor: T.dangerHover }}
                 activeStyle={{ transform: [{ scale: 0.94 }] }}
                 style={{
                   height: 28,
                   paddingLeft: 8,
                   paddingRight: 9,
                   borderRadius: 7,
-                  backgroundColor: "rgba(244, 63, 94, 0.11)",
+                  backgroundColor: T.dangerHoverBg,
                   borderWidth: 1,
-                  borderColor: "rgba(244, 63, 94, 0.26)",
+                  borderColor: T.dangerHover,
                   flexDirection: "row",
                   alignItems: "center",
                   gap: 6,
@@ -2943,14 +2946,14 @@ function RegionSelectorOverlay() {
                     width: 10,
                     height: 10,
                     borderRadius: 999,
-                    backgroundColor: "rgba(244, 63, 94, 0.28)",
+                    backgroundColor: T.dangerHover,
                     alignItems: "center",
                     justifyContent: "center",
                   }}
                 >
-                  <View style={{ width: 6, height: 6, borderRadius: 999, backgroundColor: "#FB7185" }} />
+                  <View style={{ width: 6, height: 6, borderRadius: 999, backgroundColor: T.dangerText }} />
                 </View>
-                <Text style={{ color: "#FDA4AF", fontSize: 11.5, fontWeight: "600" }}>录屏</Text>
+                <Text style={{ color: T.dangerText, fontSize: 11.5, fontWeight: "600" }}>录屏</Text>
               </Button>
 
               <Button
@@ -2972,7 +2975,7 @@ function RegionSelectorOverlay() {
                   ...BTN_TRANSITION,
                 }}
               >
-                <Text style={{ color: "#6EE7B7", fontSize: 11.5, fontWeight: "600" }}>长截图</Text>
+                <Text style={{ color: T.successText, fontSize: 11.5, fontWeight: "600" }}>长截图</Text>
               </Button>
             </View>
 
@@ -2994,7 +2997,7 @@ function RegionSelectorOverlay() {
                   ...BTN_TRANSITION,
                 }}
               >
-                <Image src={pinIcon} style={{ width: 15, height: 15, tintColor: "#E4E4E7" }} />
+                <Image src={pinIcon} style={{ width: 15, height: 15, tintColor: T.textIcon }} />
               </Button>
 
               <Button
@@ -3013,7 +3016,7 @@ function RegionSelectorOverlay() {
                   ...BTN_TRANSITION,
                 }}
               >
-                <Image src={saveIcon} style={{ width: 15, height: 15, tintColor: "#E4E4E7" }} />
+                <Image src={saveIcon} style={{ width: 15, height: 15, tintColor: T.textIcon }} />
               </Button>
 
               <Button
@@ -3032,11 +3035,11 @@ function RegionSelectorOverlay() {
                   ...BTN_TRANSITION,
                 }}
               >
-                <Image src={closeIcon} style={{ width: 12, height: 12, tintColor: "#9CA3AF" }} />
+                <Image src={closeIcon} style={{ width: 12, height: 12, tintColor: T.textSecondary }} />
               </Button>
             </View>
 
-            <View style={{ width: 1, height: 18, backgroundColor: "rgba(255, 255, 255, 0.10)", marginLeft: 2, marginRight: 2 }} />
+            <View style={{ width: 1, height: 18, backgroundColor: T.borderDivider, marginLeft: 2, marginRight: 2 }} />
 
             {/* 隔离主动作：复制 */}
             <Button
@@ -3044,13 +3047,13 @@ function RegionSelectorOverlay() {
               tooltip="复制到剪贴板并完成"
               accessibilityLabel="复制并完成"
               hoverStyle={{ backgroundColor: T.accentHover }}
-              activeStyle={{ backgroundColor: "#6D28D9", transform: [{ scale: 0.95 }] }}
+              activeStyle={{ backgroundColor: T.accentActive, transform: [{ scale: 0.95 }] }}
               style={{
                 height: 28,
                 borderRadius: 7,
                 backgroundColor: T.accentSolid,
                 borderWidth: 1,
-                borderColor: "rgba(196, 181, 253, 0.35)",
+                borderColor: T.borderViolet,
                 paddingLeft: 10,
                 paddingRight: 11,
                 flexDirection: "row",
@@ -3059,8 +3062,8 @@ function RegionSelectorOverlay() {
                 ...BTN_TRANSITION,
               }}
             >
-              <Image src={copyIcon} style={{ width: 13, height: 13, tintColor: "#FFFFFF" }} />
-              <Text style={{ color: "#FFFFFF", fontSize: 11.5, fontWeight: "600" }}>复制</Text>
+              <Image src={copyIcon} style={{ width: 13, height: 13, tintColor: T.textOnAccent }} />
+              <Text style={{ color: T.textOnAccent, fontSize: 11.5, fontWeight: "600" }}>复制</Text>
             </Button>
           </View>
 
@@ -3104,7 +3107,7 @@ function RegionSelectorOverlay() {
                       justifyContent: "center",
                     }}
                   >
-                    <Text style={{ color: "#FFFFFF", fontSize: 11, fontWeight: "600" }}>复制并完成</Text>
+                    <Text style={{ color: T.textOnAccent, fontSize: 11, fontWeight: "600" }}>复制并完成</Text>
                   </Button>
                   <Button
                     onPress={() => overlayOcrText.set(null)}
@@ -3170,14 +3173,14 @@ function RegionSelectorOverlay() {
                             width: opt.dotSize,
                             height: opt.dotSize,
                             borderRadius: 999,
-                            backgroundColor: selected ? "#F5F3FF" : T.textSecondary,
+                            backgroundColor: selected ? T.violetTint : T.textSecondary,
                           }}
                         />
                       </Button>
                     );
                   })}
 
-                  <View style={{ width: 1, height: 15, backgroundColor: "rgba(255, 255, 255, 0.12)" }} />
+                  <View style={{ width: 1, height: 15, backgroundColor: T.borderDivider }} />
                 </>
               ) : null}
 
@@ -3193,7 +3196,7 @@ function RegionSelectorOverlay() {
                       borderRadius: 999,
                       backgroundColor: hex,
                       borderWidth: selected ? 2 : 1,
-                      borderColor: selected ? "#FFFFFF" : "rgba(255, 255, 255, 0.28)",
+                      borderColor: selected ? T.accentSolid : T.borderHairline,
                       ...BTN_TRANSITION,
                     }}
                   />
@@ -3202,7 +3205,7 @@ function RegionSelectorOverlay() {
 
               {activeTool() === "polyline" ? (
                 <>
-                  <View style={{ width: 1, height: 15, backgroundColor: "rgba(255, 255, 255, 0.12)" }} />
+                  <View style={{ width: 1, height: 15, backgroundColor: T.borderDivider }} />
                   <Text style={{ color: T.textSecondary, fontSize: 10.5 }}>
                     {`顶点 ${polylinePoints().length}`}
                   </Text>
@@ -3219,14 +3222,14 @@ function RegionSelectorOverlay() {
                       justifyContent: "center",
                     }}
                   >
-                    <Text style={{ color: "#FFFFFF", fontSize: 10.5, fontWeight: "600" }}>完成折线</Text>
+                    <Text style={{ color: T.textOnAccent, fontSize: 10.5, fontWeight: "600" }}>完成折线</Text>
                   </Button>
                 </>
               ) : null}
 
               {activeTool() === "watermark" ? (
                 <>
-                  <View style={{ width: 1, height: 15, backgroundColor: "rgba(255, 255, 255, 0.12)" }} />
+                  <View style={{ width: 1, height: 15, backgroundColor: T.borderDivider }} />
                   <Input
                     value={watermarkText()}
                     placeholder="输入平铺水印文字"
@@ -3234,7 +3237,7 @@ function RegionSelectorOverlay() {
                     style={{
                       width: 136,
                       height: 24,
-                      backgroundColor: "rgba(255, 255, 255, 0.08)",
+                      backgroundColor: T.bgWell,
                       borderRadius: 5,
                       borderWidth: 1,
                       borderColor: T.borderHairline,
@@ -3256,14 +3259,14 @@ function RegionSelectorOverlay() {
                       justifyContent: "center",
                     }}
                   >
-                    <Text style={{ color: "#FFFFFF", fontSize: 10.5, fontWeight: "600" }}>铺设水印</Text>
+                    <Text style={{ color: T.textOnAccent, fontSize: 10.5, fontWeight: "600" }}>铺设水印</Text>
                   </Button>
                 </>
               ) : null}
 
               {activeTool() === "text" ? (
                 <>
-                  <View style={{ width: 1, height: 15, backgroundColor: "rgba(255, 255, 255, 0.12)" }} />
+                  <View style={{ width: 1, height: 15, backgroundColor: T.borderDivider }} />
                   <Input
                     value={annotationText()}
                     placeholder="文字后点击选区放置"
@@ -3271,7 +3274,7 @@ function RegionSelectorOverlay() {
                     style={{
                       width: 145,
                       height: 24,
-                      backgroundColor: "rgba(255, 255, 255, 0.08)",
+                      backgroundColor: T.bgWell,
                       borderRadius: 5,
                       borderWidth: 1,
                       borderColor: T.borderHairline,
@@ -3315,7 +3318,7 @@ function RegionSelectorOverlay() {
               paddingLeft: 14,
               paddingRight: 14,
               borderRadius: 999,
-              backgroundColor: "rgba(17, 15, 25, 0.94)",
+              backgroundColor: T.glassToolbar,
               borderWidth: 1,
               borderColor: T.borderActiveViolet,
               justifyContent: "center",
@@ -3326,6 +3329,9 @@ function RegionSelectorOverlay() {
           </View>
         </View>
       ) : null}
+    </View>
+        );
+      })()}
     </View>
   );
 }
@@ -3756,7 +3762,7 @@ function StickyNoteView() {
             style={{
               height: 26,
               maxWidth: "100%",
-              backgroundColor: "rgba(19, 17, 28, 0.92)",
+              backgroundColor: T.glassToolbar,
               borderRadius: 999,
               borderWidth: 1,
               borderColor: T.borderHairline,
@@ -3841,7 +3847,7 @@ function StickyNoteView() {
               <Text style={{ color: stickyCropMode() ? T.violetTint : T.textSecondary, fontSize: 10 }}>裁剪</Text>
             </Button>
 
-            <View style={{ width: 1, height: 11, backgroundColor: "rgba(255, 255, 255, 0.14)" }} />
+            <View style={{ width: 1, height: 11, backgroundColor: T.borderDivider }} />
 
             <Button
               onPress={handleStickyCopy}
@@ -3881,7 +3887,7 @@ function StickyNoteView() {
               paddingLeft: 10,
               paddingRight: 10,
               borderRadius: 999,
-              backgroundColor: "rgba(17, 15, 25, 0.92)",
+              backgroundColor: T.glassToolbar,
               borderWidth: 1,
               borderColor: T.borderActiveViolet,
               justifyContent: "center",

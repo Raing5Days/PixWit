@@ -1509,10 +1509,10 @@ export function MediaEditorPanel() {
                   paddingTop: 3,
                   paddingBottom: 3,
                   borderRadius: 6,
-                  backgroundColor: "rgba(0, 0, 0, 0.62)",
+                  backgroundColor: M.overlaySurface,
                 }}
               >
-                <Text style={{ color: M.textPrimary, fontSize: 11 }}>{t("viewer.buffering")}</Text>
+                <Text style={{ color: M.overlayForeground, fontSize: 11 }}>{t("viewer.buffering")}</Text>
               </View>
             ) : null}
           </View>
