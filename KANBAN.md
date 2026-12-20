@@ -96,6 +96,7 @@
   - 已补清理失败注入、成功状态保持、跨录制队列与前端消费回归。2026-12-21 开发版正常录屏成功保存并发起打开，用户反馈「目前没问题」，本轮验收通过。清理失败的独立系统通知与退出异常边界由故障注入/契约测试覆盖，本轮未在桌面实机触发。
 - [x] **录屏 panic/spawn 失败路径计时准确性**通过固定入口 queue、显式回收 worker/audio 后同步清理一次实现。分别测量回收与 cleanup，中断阶段记录 null/na，保留已完成阶段耗时。（Issue [#36](https://github.com/Raing5Days/PixWit/issues/36)）
   - 已补 panic、阶段中断、spawn 失败与清理失败故障注入测试。2026-12-21 开发版实机正常录屏日志显示 finalize 成功，总耗时 196.4 ms，停止请求至 UI 完成 209.7 ms，各阶段计时正常输出。用户反馈「目前没问题」，本轮验收通过。panic/spawn 失败本轮未实机触发。本次为自行复核，未进行独立代理审查。
+  - 实现已提交至草稿 PR [#38](https://github.com/Raing5Days/PixWit/pull/38)，尚未合并。首轮 CI 测试 147/147，但报告目录缺失导致写入失败，已补目录创建并执行 JUnit 回归验证，远端重跑结果以 PR Checks 为准。
   - #31/#35/#36 本地验证通过，`nsh check`、`nsh test` 147/147、`cargo +1.100.1 test --manifest-path app/ext/pixwit-native/Cargo.toml` 101/101、`npm run build` 与 `git diff --check`。文档构建发现并修正 6 处既有失效链接。用户已完成本轮开发版本机验收。PR 检查流程新增文档构建、Windows `nsh check`、`nsh test` 与 Rust 单测，远端 CI 结果以 PR Checks 为准。正式版尚未部署。
 - [x] **浅色模式截图选区菜单文字不可见（2026-12-20 实机反馈）**：截图选区浮层在浅色主题下出现深色文字压在硬编码深底上，以及工具栏/提示/拾色器等仍使用硬编码深色背景导致文字难以辨认。（Issue [#17](https://github.com/Raing5Days/PixWit/issues/17)）
   - 实现（无头自验通过；PR [#29](https://github.com/Raing5Days/PixWit/pull/29) / commit `11fcff3`，merge `04e4fc4`）：`RegionSelectorOverlay` 移除顶层 `getTheme()` 捕获，改为动态闭包读取当前主题；尺寸胶囊、初始操作提示、拾色器 HUD、主工具栏、OCR/录屏/长截图胶囊、二级样式条、toast 统一改用 `glassToolbar/glassSubBar/borderHairline/borderDivider/textPrimary/textSecondary/violetTint/dangerText/successText/accent*` 等语义 token；同步修复悬浮胶囊截图图标/拖拽条及便签悬停工具条/toast。`nsh check` 通过，`nsh test` 126/126 通过。

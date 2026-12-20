@@ -76,7 +76,9 @@ jobs:
         run: nsh check
       - name: Run NSH and native tests
         working-directory: app
-        run: nsh test --junit ../test-results/nsh.xml
+        run: |
+          New-Item -ItemType Directory -Force ../test-results | Out-Null
+          nsh test --junit ../test-results/nsh.xml
       - name: Run native crate tests directly
         run: cargo +1.100.1 test --locked --manifest-path app/ext/pixwit-native/Cargo.toml
       - name: Upload test report
