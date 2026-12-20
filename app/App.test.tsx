@@ -39,6 +39,7 @@ import { formatRecordingMeta, physicalRectToLogicalRect } from "./recordingLogic
 import { resolveSettingsEscapeAction } from "./settingsWindowLogic";
 import {
   computeGridColumns,
+  computeViewerPanOffset,
   createGalleryGridContentStyle,
   createGalleryGridRowStyle,
   GALLERY_GRID_GAP,
@@ -47,6 +48,7 @@ import {
   isLatestGalleryResponse,
   isThumbRequestablePath,
   mergeFolderMediaItems,
+  viewerPanSurfacePoint,
   type GalleryItem,
 } from "./ViewerWindow";
 import { classifyMediaPath, extractMediaPathFromArgs, fileExtension, isImagePath, isVideoPath } from "./mediaKinds";
@@ -527,6 +529,28 @@ test("computeStickyDragOrigin computes drift-free coordinates across DPI scales"
   expect(computeStickyDragOrigin(startWin, startCursor, { x: 625, y: 525 }, 1.25)).toEqual({ x: 340, y: 280 });
   expect(computeStickyDragOrigin(startWin, startCursor, { x: 650, y: 550 }, 1.5)).toEqual({ x: 340, y: 280 });
   expect(computeStickyDragOrigin(startWin, startCursor, { x: 700, y: 600 }, 2.0)).toEqual({ x: 340, y: 280 });
+});
+
+test("viewer pan ignores transformed target location and stays stable on surface coordinates", () => {
+  const start = viewerPanSurfacePoint({ pageX: 400, pageY: 300, locationX: 120, locationY: 80 });
+  expect(start).toEqual({ x: 400, y: 300 });
+
+  const baseOffset = { x: 10, y: -5 };
+  const moved = computeViewerPanOffset(
+    baseOffset,
+    start,
+    viewerPanSurfacePoint({ pageX: 425, pageY: 318, locationX: 5, locationY: 2 }),
+  );
+  expect(moved).toEqual({ x: 35, y: 13 });
+
+  // As the image moves under a stationary cursor, its target-local coordinates
+  // swing wildly; the computed offset must depend only on surface movement.
+  const afterFeedbackSwing = computeViewerPanOffset(
+    baseOffset,
+    start,
+    viewerPanSurfacePoint({ pageX: 425, pageY: 318, locationX: 197, locationY: 144 }),
+  );
+  expect(afterFeedbackSwing).toEqual(moved);
 });
 
 test("control-level snapping picks deepest UIA/MSAA child control inside hovered window", () => {
