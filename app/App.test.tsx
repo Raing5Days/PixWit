@@ -51,6 +51,15 @@ import {
   viewerPanSurfacePoint,
   type GalleryItem,
 } from "./ViewerWindow";
+import { captureTrackOriginPageX, trackXFromPointer } from "./pointerTrackLogic";
+import {
+  canApplyViewerOcrResult,
+  canExportViewerOcrSession,
+  findMediaIndexByPath,
+  normalizeMediaPathKey,
+  resolveGallerySelectionAfterUpdate,
+  resolveViewerOcrTargetPath,
+} from "./viewerLogic";
 import { classifyMediaPath, extractMediaPathFromArgs, fileExtension, isImagePath, isVideoPath } from "./mediaKinds";
 import {
   clampPlaybackTime,
@@ -77,6 +86,7 @@ import {
   normalizeThemeId,
   normalizeThemeMode,
   registerThemeChangedHandler,
+  resolveDisabledControlColors,
   resolveThemeMode,
   setSystemLightTheme,
   THEME_LIST,
@@ -90,6 +100,7 @@ import {
   estimateExportMetrics,
   formatMediaTime,
   normalizeEditorSpeed,
+  resolveEditorSnapTime,
   snapToKeyframe,
   splitFilePath,
   validateClipRange,
@@ -821,6 +832,146 @@ test("video seek gate keeps drag and seek target from being overwritten by stale
   ).toBe(true);
 });
 
+test("horizontal track dragging uses a fixed page-space origin even when locationX shrinks to child pixels", () => {
+  // Viewer progress track: pointer down at local 50px; origin must stay fixed
+  // when the move event hits a 10px knob and reports locationX=3.
+  const origin = captureTrackOriginPageX({ pageX: 500, locationX: 50 });
+  expect(origin).toBe(450);
+  expect(trackXFromPointer({ pageX: 500, locationX: 50 }, origin)).toBe(50);
+  const movedTrackX = trackXFromPointer({ pageX: 530, locationX: 3 }, origin);
+  expect(movedTrackX).toBe(80);
+  const movedSec = seekTimeFromRatio(movedTrackX, 150, 10);
+  expect(Math.abs(movedSec - 5.3333) < 0.01).toBe(true);
+  // Raw locationX=3 would have mapped to ~0.2s and jumped back to the start.
+  expect(Math.abs(seekTimeFromRatio(3, 150, 10) - 0.2) < 0.001).toBe(true);
+  expect(seekTimeFromRatio(trackXFromPointer({ pageX: 700, locationX: 2 }, origin), 150, 10)).toBe(10);
+  expect(trackXFromPointer({ pageX: 430, locationX: 2 }, origin)).toBe(-20);
+
+  // Graceful fallback only when the host does not expose pageX.
+  expect(captureTrackOriginPageX({ locationX: 42 })).toBeNull();
+  expect(trackXFromPointer({ locationX: 42 }, null)).toBe(42);
+  expect(trackXFromPointer({}, origin)).toBe(0);
+
+  // Editor timeline: thumbnails must be hit-transparent so locationX stays
+  // track-local; even if a move reports thumbnail-local x=12, page-space
+  // mapping lands at 6.0s and snaps to the nearby 5.92 keyframe, not 0.
+  const timelineOrigin = captureTrackOriginPageX({ pageX: 400, locationX: 200 });
+  const timelineX = trackXFromPointer({ pageX: 540, locationX: 12 }, timelineOrigin);
+  expect(timelineX).toBe(340);
+  const rawSec = (timelineX / 680) * 12;
+  expect(Math.abs(rawSec - 6) < 0.001).toBe(true);
+  expect(resolveEditorSnapTime(rawSec, true, [0, 5.92, 8.2], 12, 0.35)).toBe(5.9);
+  const staleLocalRawSec = (12 / 680) * 12;
+  expect(resolveEditorSnapTime(staleLocalRawSec, true, [0, 5.92, 8.2], 12, 0.35)).toBe(0);
+});
+
+test("gallery refresh remaps selection to the displayed path and reloads when it disappears", () => {
+  const taskCard = "C:\\PixWit\\task-card.png";
+  const newCapture = "C:\\PixWit\\20261220_114143_070.png";
+  const refreshed = [
+    { path: newCapture },
+    { path: taskCard },
+    { path: "C:\\PixWit\\a.png" },
+  ];
+  // New capture inserted at the head shifts task-card from index 0 to 1.
+  const resolved = resolveGallerySelectionAfterUpdate(refreshed, taskCard, 0);
+  expect(resolved).toEqual({ index: 1, matched: true });
+  expect(normalizeMediaPathKey(refreshed[resolved.index].path)).toBe("c:\\pixwit\\task-card.png");
+  // Path comparison tolerates slash/case differences.
+  expect(resolveGallerySelectionAfterUpdate(refreshed, "C:/PixWit/Task-Card.PNG", 0).index).toBe(1);
+  expect(findMediaIndexByPath(refreshed, "c:/pixwit/20261220_114143_070.png")).toBe(0);
+  expect(findMediaIndexByPath(refreshed, "")).toBe(-1);
+  // Displayed item vanished because of a filter/search: fallback index is clamped
+  // and matched=false signals the caller to reload the displayed media.
+  expect(resolveGallerySelectionAfterUpdate([{ path: "C:\\PixWit\\a.png" }], taskCard, 9)).toEqual({
+    index: 0,
+    matched: false,
+  });
+  expect(resolveGallerySelectionAfterUpdate([], taskCard, 3)).toEqual({ index: 0, matched: false });
+  expect(resolveGallerySelectionAfterUpdate(refreshed, "D:\\other\\x.png", 2)).toEqual({
+    index: 2,
+    matched: false,
+  });
+});
+
+test("viewer OCR targets the displayed image and drops stale or mismatched results", () => {
+  const taskCard = "C:/PixWit/task-card.png";
+  const tinyCapture = "C:/PixWit/20261220_114143_070.png";
+  const displayedTaskCard = { path: "C:\\PixWit\\task-card.png", ok: true, dataUrl: "data:image/png;base64,AAA" };
+
+  // Displayed image + metadata agree: OCR targets the displayed path.
+  expect(resolveViewerOcrTargetPath({
+    currentItemPath: taskCard,
+    currentItemKind: "image",
+    displayedImage: displayedTaskCard,
+  })).toBe(taskCard);
+
+  // Incident state: metadata shifted to a new tiny screenshot (enhancement)
+  // while the viewer still renders the task card -> never OCR the wrong file.
+  expect(resolveViewerOcrTargetPath({
+    currentItemPath: tinyCapture,
+    currentItemKind: "image",
+    displayedImage: displayedTaskCard,
+  })).toBeNull();
+  expect(resolveViewerOcrTargetPath({
+    currentItemPath: taskCard,
+    currentItemKind: "image",
+    displayedImage: { ...displayedTaskCard, ok: false },
+  })).toBeNull();
+  expect(resolveViewerOcrTargetPath({
+    currentItemPath: taskCard,
+    currentItemKind: "image",
+    displayedImage: { ...displayedTaskCard, dataUrl: "" },
+  })).toBeNull();
+  expect(resolveViewerOcrTargetPath({
+    currentItemPath: taskCard,
+    currentItemKind: "video",
+    displayedImage: displayedTaskCard,
+  })).toBeNull();
+
+  const gate = {
+    activeRequestId: 7,
+    responseRequestId: 7,
+    requestPath: taskCard,
+    displayedPath: "c:\\pixwit\\task-card.png",
+    selectedPath: taskCard,
+  };
+  expect(canApplyViewerOcrResult(gate)).toBe(true);
+  // Request A -> switch to B -> A returns (new request id, different displayed path).
+  expect(canApplyViewerOcrResult({ ...gate, activeRequestId: 8 })).toBe(false);
+  expect(canApplyViewerOcrResult({
+    ...gate,
+    displayedPath: "C:/PixWit/B.png",
+    selectedPath: "C:/PixWit/B.png",
+  })).toBe(false);
+  // Displayed image and selected metadata differ: drop the result.
+  expect(canApplyViewerOcrResult({ ...gate, selectedPath: tinyCapture })).toBe(false);
+  expect(canApplyViewerOcrResult({ ...gate, requestPath: "C:/PixWit/B.png" })).toBe(false);
+  expect(canApplyViewerOcrResult({ ...gate, activeRequestId: 0, responseRequestId: 0 })).toBe(false);
+
+  // Export must use the same OCR session path and only when it still matches.
+  expect(canExportViewerOcrSession({
+    sessionPath: taskCard,
+    displayedPath: "c:\\pixwit\\task-card.png",
+    selectedPath: taskCard,
+  })).toBe(true);
+  expect(canExportViewerOcrSession({
+    sessionPath: taskCard,
+    displayedPath: "C:/PixWit/B.png",
+    selectedPath: taskCard,
+  })).toBe(false);
+  expect(canExportViewerOcrSession({
+    sessionPath: taskCard,
+    displayedPath: taskCard,
+    selectedPath: tinyCapture,
+  })).toBe(false);
+  expect(canExportViewerOcrSession({
+    sessionPath: "",
+    displayedPath: taskCard,
+    selectedPath: taskCard,
+  })).toBe(false);
+});
+
 test("mergeFolderMediaItems keeps SQLite images, filters/sorts videos, and dedupes", () => {
   const image = (path: string, modifiedTs: number, favorite = false): GalleryItem => ({
     path,
@@ -973,6 +1124,65 @@ test("overlay badges keep light foreground on dark surfaces in both dark and lig
   }
 });
 
+test("disabled HUD button colors keep readable contrast across all dark and light themes", () => {
+  const parseRgb = (color: string) => {
+    if (color.startsWith("#")) {
+      const hex = color.slice(1);
+      const full = hex.length === 3 ? hex.split("").map((c) => c + c).join("") : hex;
+      return {
+        r: parseInt(full.slice(0, 2), 16),
+        g: parseInt(full.slice(2, 4), 16),
+        b: parseInt(full.slice(4, 6), 16),
+        a: 1,
+      };
+    }
+    const match = color.match(/rgba?\(([^)]+)\)/);
+    if (!match) throw new Error(`unsupported color: ${color}`);
+    const [r, g, b, a] = match[1].split(",").map((part) => Number(part.trim()));
+    return { r, g, b, a: a ?? 1 };
+  };
+  const composite = (
+    fg: { r: number; g: number; b: number; a: number },
+    bg: { r: number; g: number; b: number },
+  ) => ({
+    r: fg.r * fg.a + bg.r * (1 - fg.a),
+    g: fg.g * fg.a + bg.g * (1 - fg.a),
+    b: fg.b * fg.a + bg.b * (1 - fg.a),
+  });
+  const relativeLuminance = (r: number, g: number, b: number) => {
+    const channels = [r, g, b].map((v) => {
+      const s = v / 255;
+      return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+    });
+    return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2];
+  };
+  const contrast = (
+    foreground: { r: number; g: number; b: number },
+    background: { r: number; g: number; b: number },
+  ) => {
+    const fgL = relativeLuminance(foreground.r, foreground.g, foreground.b);
+    const bgL = relativeLuminance(background.r, background.g, background.b);
+    return (Math.max(fgL, bgL) + 0.05) / (Math.min(fgL, bgL) + 0.05);
+  };
+
+  const palettes = [
+    ...THEME_LIST.map((item) => THEMES[item.id]),
+    ...THEME_LIST.map((item) => LIGHT_THEMES[item.id]),
+  ];
+  for (const theme of palettes) {
+    const colors = resolveDisabledControlColors(theme);
+    expect(colors.backgroundColor).toBe(theme.bgSubtle);
+    expect(colors.foreground).toBe(theme.textSecondary);
+    // Never reuse the saturated accent foreground on a light disabled fill.
+    expect(colors.foreground).not.toBe(theme.textOnAccent);
+    // HUD sits on bgElevated over bgCanvas; disabled fill is bgSubtle over HUD.
+    const hudSurface = composite(parseRgb(theme.bgElevated), parseRgb(theme.bgCanvas));
+    const disabledSurface = composite(parseRgb(colors.backgroundColor), hudSurface);
+    const ratio = contrast(composite(parseRgb(colors.foreground), disabledSurface), disabledSurface);
+    expect(ratio).toBeGreaterThan(4.5);
+  }
+});
+
 test("localized catalog switches between zh-CN and en-US and normalizes locale input", () => {
   expect(normalizeLocale("en")).toBe("en-US");
   expect(normalizeLocale("English")).toBe("en-US");
@@ -1013,6 +1223,14 @@ test("multi-cut validation derives kept segments, rejects overlap/out-of-bounds,
   expect(snapToKeyframe(5.5, [0, 5.2, 9], 0.35, 10)).toBe(5.2);
   expect(snapToKeyframe(5.9, [0, 5.2, 9], 0.35, 10)).toBe(5.9);
   expect(snapToKeyframe(12, [0, 5.2, 9], 0.5, 10)).toBe(10);
+
+  // Same snap policy for drag updates and I/O set-point actions.
+  expect(resolveEditorSnapTime(4.0, true, [0, 3.8, 8.2], 12, 0.35)).toBe(3.8);
+  expect(resolveEditorSnapTime(8.1, true, [0, 3.8, 8.2], 12, 0.35)).toBe(8.2);
+  expect(resolveEditorSnapTime(6.0, true, [0, 3.8, 8.2], 12, 0.35)).toBe(6);
+  expect(resolveEditorSnapTime(4.04, false, [0, 3.8, 8.2], 12, 0.35)).toBe(4);
+  expect(resolveEditorSnapTime(4.0, true, [], 12, 0.35)).toBe(4);
+  expect(resolveEditorSnapTime(-2, true, [0, 3.8], 12, 0.35)).toBe(0);
 
   expect(normalizeEditorSpeed(0.1)).toBe(0.25);
   expect(normalizeEditorSpeed(9)).toBe(4);

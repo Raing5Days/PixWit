@@ -12,7 +12,7 @@ import {
   estimateExportMetrics,
   formatMediaTime,
   normalizeEditorSpeed,
-  snapToKeyframe,
+  resolveEditorSnapTime,
   splitFilePath,
   validateClipRange,
   validateMultiCutRanges,
@@ -22,6 +22,7 @@ import {
   type ExportFormat,
 } from "./mediaStudioLogic";
 import { activeLocale, normalizeLocale, t, tr } from "./i18n";
+import { captureTrackOriginPageX, trackXFromPointer } from "./pointerTrackLogic";
 import { getTheme } from "./theme";
 import { openVideoPicker } from "./VideoPickerWindow";
 
@@ -212,6 +213,7 @@ let activePreviewReqId = 0;
 let activeFilmstripReqId = 0;
 let activeTimelineToken = 0;
 let activeTimelineReqId = 0;
+let timelineTrackOriginPageX: number | null = null;
 let previewBusy = false;
 let lastLoopSeekTs = 0;
 let pendingNativeSeekSec: number | null = null;
@@ -683,8 +685,19 @@ function handleNativeError(e: { message: string; code?: string }) {
   requestPreviewFrameNow(playheadSec());
 }
 
+function snapPlayheadForKeyframe(): number {
+  const total = probeInfo()?.durationSec ?? 0;
+  return resolveEditorSnapTime(
+    playheadSec(),
+    snapKeyframes(),
+    timelineKeyframes(),
+    total,
+    0.35,
+  );
+}
+
 function setInPointFromPlayhead() {
-  const t = playheadSec().toFixed(1);
+  const t = snapPlayheadForKeyframe().toFixed(1);
   pushUndoSnapshot();
   if (clipMode() === "keep") startSecText.set(t);
   else cutStartText.set(t);
@@ -692,7 +705,7 @@ function setInPointFromPlayhead() {
 }
 
 function setOutPointFromPlayhead() {
-  const t = playheadSec().toFixed(1);
+  const t = snapPlayheadForKeyframe().toFixed(1);
   pushUndoSnapshot();
   if (clipMode() === "keep") endSecText.set(t);
   else cutEndText.set(t);
@@ -703,6 +716,7 @@ function stopAllEditorWorkers() {
   stopExportPolling();
   stopMediaBackgroundPollers();
   stopPlayback();
+  timelineTrackOriginPageX = null;
   editorVideoRef = null;
   pendingNativeSeekSec = null;
   videoLoaded.set(false);
@@ -1143,9 +1157,7 @@ export function MediaEditorPanel() {
   };
 
   const snapSec = (rawSec: number, total: number) =>
-    snapKeyframes()
-      ? Number(snapToKeyframe(rawSec, timelineKeyframes(), 0.35, total).toFixed(1))
-      : Number(rawSec.toFixed(1));
+    resolveEditorSnapTime(rawSec, snapKeyframes(), timelineKeyframes(), total, 0.35);
 
   const updateBoundaryFromX = (x: number) => {
     const total = dur();
@@ -1210,6 +1222,8 @@ export function MediaEditorPanel() {
     onPanResponderGrant: (e) => {
       const total = dur();
       if (total <= 0) return;
+      timelineTrackOriginPageX = captureTrackOriginPageX(e);
+      const pointerX = trackXFromPointer(e, timelineTrackOriginPageX);
       const w = Math.max(120, timelineWidth());
       const inX = (activeStartSec() / total) * w;
       const outX = (activeEndSec() / total) * w;
@@ -1220,11 +1234,11 @@ export function MediaEditorPanel() {
           const cs = Number.parseFloat(cut.startText);
           const ce = Number.parseFloat(cut.endText);
           if (Number.isFinite(cs)) {
-            const d = Math.abs(e.locationX - (Math.max(0, Math.min(total, cs)) / total) * w);
+            const d = Math.abs(pointerX - (Math.max(0, Math.min(total, cs)) / total) * w);
             if (d <= 12 && (!picked || d < picked.dist)) picked = { idx, field: "start", dist: d };
           }
           if (Number.isFinite(ce)) {
-            const d = Math.abs(e.locationX - (Math.max(0, Math.min(total, ce)) / total) * w);
+            const d = Math.abs(pointerX - (Math.max(0, Math.min(total, ce)) / total) * w);
             if (d <= 12 && (!picked || d < picked.dist)) picked = { idx, field: "end", dist: d };
           }
         }
@@ -1234,25 +1248,30 @@ export function MediaEditorPanel() {
         } else {
           activeDragTarget = "playhead";
         }
-        updateBoundaryFromX(e.locationX);
+        updateBoundaryFromX(pointerX);
         return;
       }
-      if (Math.abs(e.locationX - inX) <= 12) {
+      if (Math.abs(pointerX - inX) <= 12) {
         pushUndoSnapshot();
         activeDragTarget = "in";
-      } else if (Math.abs(e.locationX - outX) <= 12) {
+      } else if (Math.abs(pointerX - outX) <= 12) {
         pushUndoSnapshot();
         activeDragTarget = "out";
       } else {
         activeDragTarget = "playhead";
       }
-      updateBoundaryFromX(e.locationX);
+      updateBoundaryFromX(pointerX);
     },
     onPanResponderMove: (e) => {
-      updateBoundaryFromX(e.locationX);
+      updateBoundaryFromX(trackXFromPointer(e, timelineTrackOriginPageX));
     },
     onPanResponderRelease: () => {
+      timelineTrackOriginPageX = null;
       flushEditorSeek(playheadSec());
+      activeDragTarget = "playhead";
+    },
+    onPanResponderTerminate: () => {
+      timelineTrackOriginPageX = null;
       activeDragTarget = "playhead";
     },
   });
@@ -1806,12 +1825,27 @@ export function MediaEditorPanel() {
               overflow: "hidden",
               position: "relative",
               cursor: dur() > 0 ? "pointer" : "default",
+              // Keep the track as the stable gesture target; visuals below are hit-transparent.
+              pointerEvents: "box-only",
             }}
           >
             {/* 缩略图胶片条 */}
-            <View style={{ position: "absolute", left: 0, right: 0, top: 0, bottom: 28, flexDirection: "row" }}>
+            <View
+              style={{
+                position: "absolute",
+                left: 0,
+                right: 0,
+                top: 0,
+                bottom: 28,
+                flexDirection: "row",
+                pointerEvents: "none",
+              }}
+            >
               {filmstripFrames().map((frame) => (
-                <Image src={frame.dataUrl} style={{ flex: 1, height: "100%", objectFit: "cover" }} />
+                <Image
+                  src={frame.dataUrl}
+                  style={{ flex: 1, height: "100%", objectFit: "cover", pointerEvents: "none" }}
+                />
               ))}
             </View>
 

@@ -17,10 +17,10 @@
 
 ## B. 前端（NSH TSX）约束
 
-- **C-06 手势坐标**：凡拖拽内容带 `translate/scale/rotate`，必须用 `pageX/pageY` 等 surface 坐标或按下瞬间不可变快照计算；禁止使用相对于被变换子视图的 `locationX/Y`，禁止对实时窗口 bounds 累加局部 delta。参考 KB-01。
-- **C-07 命中与指针穿透**：随变换移动的视觉子层设 `pointerEvents: "none"`；手势舞台保持稳定目标；外层轨道/遮罩需要 `pointerEvents: "box-only"`；按钮与拖拽抓手必须是兄弟节点。参考 KB-02。
+- **C-06 手势坐标**：凡拖拽内容带 `translate/scale/rotate`，必须用 `pageX/pageY` 等 surface 坐标或按下瞬间不可变快照计算；禁止使用相对于被变换子视图的 `locationX/Y`，禁止对实时窗口 bounds 累加局部 delta。进度条/时间线/滑块的拖动必须在按下时快照轨道左缘 `pageX - locationX`，后续移动与松手统一按 `pageX - origin` 映射轨道坐标。参考 KB-01。
+- **C-07 命中与指针穿透**：随变换移动的视觉子层设 `pointerEvents: "none"`；手势舞台保持稳定目标；外层轨道/遮罩需要 `pointerEvents: "box-only"`；按钮与拖拽抓手必须是兄弟节点；时间线胶片条/缩略图不能成为拖动命中目标。参考 KB-02。
 - **C-08 主题响应式**：不得在 NSH 组件顶层写 `const T = getTheme()` 并长期缓存；窗口根节点内每次渲染读取当前主题，保证已打开窗口切换主题即时刷新。
-- **C-09 成对语义颜色**：缩略图徽标、时长角标、工具条、HUD 等浮层必须成对定义底/前景 token；禁止只把前景色反转为深色而保留深色底。浅色模式需保持文字/图标可读对比度与主题色低饱和 tinted 层次。参考 KB-06。
+- **C-09 成对语义颜色**：缩略图徽标、时长角标、工具条、HUD 等浮层必须成对定义底/前景 token；禁止只把前景色反转为深色而保留深色底。禁用态按钮同样必须成对切换底色与前景（如 `bgSubtle` + `textSecondary`），禁止在浅色禁用底上继续使用白色 `textOnAccent`。浅色模式需保持文字/图标可读对比度与主题色低饱和 tinted 层次。参考 KB-06。
 - **C-10 窗口选项显式优先**：依赖 `WindowOptions` 纯模块（`windowOptions.ts`）并写契约测试；overlay 显式声明 `pointerEvents/focusable/activate/closeOnEscape`；带子模式的窗口不得依赖宿主 `closeOnEscape: true`，由组件层分层处理 Esc。参考 KB-07。
 - **C-11 稳定媒体源**：`<Video>` 的 `src` 与视频/图片分支必须由独立稳定信号驱动，不得依赖频繁变化的画廊数组/选中索引/加载回调回写；`onLoad` 幂等，非必要不 `seek(0)`。参考 KB-05。
 - **C-12 列表布局与缓存**：网格 padding/gap 使用 `List.contentStyle` 并与 `computeGridColumns` 共用间距常量；异步封面缓存键包含路径+mtime+尺寸，失败必须回报，不在查看主链路提前抽帧。参考 KB-12。
@@ -33,7 +33,7 @@
 - **C-16 录制时钟与收尾**：音视频共用 QPC 活动时钟与 StartGate，暂停不计时，停止先冻结同一时间戳再 flush；`stop_recording` 立即返回，收尾在后台；退出有同步等待路径；优化性能前先分段测量并记录基线。参考 KB-08。
 - **C-17 Windows 坐标/DPI/窗口**：多屏使用虚拟桌面原点（允许负坐标）；冻结预览严格 1:1 物理像素不降采样；DWM 可见框用 `DWMWA_EXTENDED_FRAME_BOUNDS`；UIA 缓存设 TTL 滑动续期与硬上限，负结果退避。参考 KB-11。
 - **C-18 文件关联与实例**：开发宿主不写入 HKCU 关联命令，走 `dev-open-bridge.vbs` + `open_queue`；正式版注册 `PixWit.exe "%1"` 并保留单实例转发；队列兼容 UTF-8 与 UTF-16LE/BE，过期条目跳过。参考 KB-09。
-- **C-19 OCR/媒体输入可信边界**：OCR 只按请求传入的路径解码，不读剪贴板；结果应用前校验路径/requestId；导出同一会话数据；不引入网络请求或云模型。参考 KB-10。
+- **C-19 OCR/媒体输入可信边界**：OCR 只按请求传入的路径解码，不读剪贴板；异步画廊刷新/直开合并后必须按当前显示路径重映射选中索引，缺项时重载或退出，禁止保留旧数字索引指向新文件；OCR 发起前确认显示图片与选中项一致，结果应用前校验路径/requestId，导出同一会话数据；不引入网络请求或云模型。参考 KB-10。
 
 ## D. 验证、流程与文档约束
 
