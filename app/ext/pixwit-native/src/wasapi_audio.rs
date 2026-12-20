@@ -259,11 +259,21 @@ pub struct AudioSession {
 }
 
 impl AudioSession {
+    fn stop_inner(&mut self) -> Option<PathBuf> {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.handle.take().and_then(|h| h.join().ok()).flatten()
+    }
+
     /// Signals the capture thread to stop and returns the mixed WAV path if any
     /// audio frames were written.
     pub fn stop(mut self) -> Option<PathBuf> {
-        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        self.handle.take().and_then(|h| h.join().ok()).flatten()
+        self.stop_inner()
+    }
+}
+
+impl Drop for AudioSession {
+    fn drop(&mut self) {
+        let _ = self.stop_inner();
     }
 }
 

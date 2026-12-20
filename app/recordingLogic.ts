@@ -95,3 +95,62 @@ export function formatRecordingMeta(captureMode: string, encoder: string, audio:
   const audioText = formatRecordingAudio(audio);
   return [mode, formatRecordingEncoder(encoder), audioText].filter((part) => part.length > 0).join(" · ");
 }
+
+export interface RecordingFinalizeTimings {
+  totalMs?: number;
+  queueMs?: number;
+  workerJoinMs?: number;
+  audioFlushMs?: number;
+  muxingMs?: number;
+  validatingMs?: number;
+  savingMs?: number;
+  cleanupMs?: number;
+  cleanupDeferred?: boolean;
+}
+
+export interface RecordingFinalizeUiLogInput {
+  outcome: "success" | "failure";
+  requestAt?: number;
+  responseAt?: number;
+  uiDoneAt?: number;
+  timings?: RecordingFinalizeTimings | null;
+  nativeError?: string | null;
+  nativeResult?: string | null;
+}
+
+function formatElapsedMs(startAt: number | undefined, endAt: number | undefined): string {
+  if (startAt === undefined || endAt === undefined || !Number.isFinite(startAt) || !Number.isFinite(endAt)) {
+    return "na";
+  }
+  return `${Math.max(0, endAt - startAt).toFixed(1)}ms`;
+}
+
+function formatTimingMs(value: number | undefined): string {
+  return Number.isFinite(value) ? `${Math.max(0, value as number).toFixed(1)}ms` : "na";
+}
+
+function formatLogText(value: string | null | undefined): string {
+  return value ? JSON.stringify(value) : "na";
+}
+
+export function formatRecordingFinalizeUiLog(input: RecordingFinalizeUiLogInput): string {
+  const timings = input.timings ?? {};
+  return [
+    `record_finalize_ui outcome=${input.outcome}`,
+    `request_to_response=${formatElapsedMs(input.requestAt, input.responseAt)}`,
+    `request_to_ui_done=${formatElapsedMs(input.requestAt, input.uiDoneAt)}`,
+    `response_to_ui_done=${formatElapsedMs(input.responseAt, input.uiDoneAt)}`,
+    `total=${formatTimingMs(timings.totalMs)}`,
+    `queue=${formatTimingMs(timings.queueMs)}`,
+    `workerJoin=${formatTimingMs(timings.workerJoinMs)}`,
+    `audioFlush=${formatTimingMs(timings.audioFlushMs)}`,
+    `muxing=${formatTimingMs(timings.muxingMs)}`,
+    `validating=${formatTimingMs(timings.validatingMs)}`,
+    `saving=${formatTimingMs(timings.savingMs)}`,
+    `cleanup=${formatTimingMs(timings.cleanupMs)}`,
+    `cleanupDeferred=${timings.cleanupDeferred === undefined ? "na" : String(timings.cleanupDeferred)}`,
+    ...(input.outcome === "failure"
+      ? [`native_error=${formatLogText(input.nativeError)}`, `native_result=${formatLogText(input.nativeResult)}`]
+      : []),
+  ].join(" ");
+}
