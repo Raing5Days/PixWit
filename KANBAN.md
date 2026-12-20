@@ -14,8 +14,8 @@
 
 ## P1 — 下一阶段功能与体验优化（不含扫码）
 
-- [/] **查看器内图片拖拽剧烈抖动并可能飞出窗口（2026-12-20 实机反馈）**：拖动查看器内图片时发生剧烈高频抖动，有概率瞬间把图片甩出当前窗口/视口。（Issue [#24](https://github.com/Raing5Days/PixWit/issues/24)）
-  - 已实现（无头自验通过，待实机验收，PR [#25](https://github.com/Raing5Days/PixWit/pull/25)）：根因是 `viewerPan` 使用相对于命中子视图的 `locationX/Y`，被拖拽图片容器本身带 translate/scale/rotate 变换且参与命中测试，位移被反馈进下一次坐标差形成振荡；改为使用 surface 坐标 `pageX/Y` 计算拖拽偏移、图片变换容器设置 `pointerEvents: "none"` 保持舞台为稳定命中目标，并修复双击缩放后拖拽起点快照刷新；`nsh check` 通过，`nsh test` 125/125 通过（含 surface 坐标回归测试）；待实机复测拖拽稳定性。
+- [x] **查看器内图片拖拽剧烈抖动并可能飞出窗口（2026-12-20 实机反馈）**：拖动查看器内图片时发生剧烈高频抖动，有概率瞬间把图片甩出当前窗口/视口。（Issue [#24](https://github.com/Raing5Days/PixWit/issues/24)）
+  - 已实现并实机验收（PR [#25](https://github.com/Raing5Days/PixWit/pull/25) / merge `e06fd4c`）：根因是 `viewerPan` 使用相对于命中子视图的 `locationX/Y`，被拖拽图片容器本身带 translate/scale/rotate 变换且参与命中测试，位移被反馈进下一次坐标差形成振荡；改为使用 surface 坐标 `pageX/Y` 计算拖拽偏移、图片变换容器设置 `pointerEvents: "none"` 保持舞台为稳定命中目标，并修复双击缩放后拖拽起点快照刷新；`nsh check` 通过，`nsh test` 125/125 通过（含 surface 坐标回归测试）；用户实机确认普通/缩放/切项后拖拽均流畅、无抖动且不再飞出窗口，条目收口。
 - [ ] **看图 OCR 结果与当前图片不一致（2026-12-20 实机反馈）**：查看 `20261220_114143_070.png`（第 2/188 项）点击 OCR 时显示 `64ms` 输出 `enhancement`，与当前中文任务卡片截图内容完全不符；用户怀疑读取了剪贴板或旧图。（Issue [#27](https://github.com/Raing5Days/PixWit/issues/27)）
   - 初步排查：`handleViewerOcr` 调用 `requestOcrImageAsync(cur.path, true)`，Rust 按该路径解码、不读取剪贴板；切项/直开路径会清理状态并作废旧轮询；需在保留原图条件下复现异步/选择状态错位或模型输入异常。
 - [ ] **录屏停止后的封装/落盘速度变慢（2026-12-20 实机反馈）**：#3 临时文件与原子落盘已验收，但用户反馈停止录制后的收尾速度反而比旧流程慢。（Issue [#26](https://github.com/Raing5Days/PixWit/issues/26)）
