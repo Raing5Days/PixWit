@@ -70,6 +70,12 @@ export interface ThemePalette {
   warningBorder: string;
   /** Foreground/thumbs drawn on saturated accent fills. */
   textOnAccent: string;
+  /** Paired overlay tokens for badges/HUDs drawn over media or screenshots:
+   * the surface stays dark and the foreground stays light in both modes. */
+  overlaySurface: string;
+  overlaySurfaceStrong: string;
+  overlayForeground: string;
+  overlayDangerForeground: string;
 }
 
 const SHARED_GLASS = {
@@ -99,6 +105,10 @@ const SHARED_GLASS = {
   warningBg: "rgba(245, 158, 11, 0.10)",
   warningBorder: "rgba(245, 158, 11, 0.28)",
   textOnAccent: "#FFFFFF",
+  overlaySurface: "rgba(0, 0, 0, 0.64)",
+  overlaySurfaceStrong: "rgba(0, 0, 0, 0.74)",
+  overlayForeground: "#F4F4F5",
+  overlayDangerForeground: "#FDA4AF",
 } as const;
 
 export const THEMES: Record<ThemeId, ThemePalette> = {
@@ -348,7 +358,151 @@ const SHARED_LIGHT = {
   warningBg: "rgba(245, 158, 11, 0.14)",
   warningBorder: "rgba(180, 83, 9, 0.35)",
   textOnAccent: "#FFFFFF",
+  overlaySurface: "rgba(15, 23, 42, 0.76)",
+  overlaySurfaceStrong: "rgba(15, 23, 42, 0.84)",
+  overlayForeground: "#FFFFFF",
+  overlayDangerForeground: "#FFB4C0",
 } as const;
+
+type LightSurfaceTokens = Pick<
+  ThemePalette,
+  | "bgCanvas"
+  | "bgSurface"
+  | "bgElevated"
+  | "bgWell"
+  | "bgFooter"
+  | "bgDialog"
+  | "bgBar"
+  | "bgSidebar"
+  | "bgList"
+  | "glassSurface"
+  | "glassToolbar"
+  | "glassSubBar"
+  | "canvasBacking"
+  | "bgCard"
+  | "borderHairline"
+  | "borderCard"
+  | "borderDivider"
+>;
+
+/** Per-preset light surfaces keep the same subtle hue tint as dark themes
+ * instead of collapsing every preset into one neutral white palette. */
+const LIGHT_SURFACES: Record<ThemeId, LightSurfaceTokens> = {
+  violet: {
+    bgCanvas: "#F6F5FA",
+    bgSurface: "#FDFCFF",
+    bgElevated: "rgba(253, 252, 255, 0.96)",
+    bgWell: "#EEEBF3",
+    bgFooter: "#F1EFF6",
+    bgDialog: "#FDFCFF",
+    bgBar: "#F8F6FC",
+    bgSidebar: "#F3F0F9",
+    bgList: "#FAF8FE",
+    glassSurface: "rgba(253, 252, 255, 0.90)",
+    glassToolbar: "rgba(252, 250, 255, 0.95)",
+    glassSubBar: "rgba(246, 244, 252, 0.96)",
+    canvasBacking: "rgba(236, 233, 242, 0.96)",
+    bgCard: "rgba(255, 253, 255, 0.86)",
+    borderHairline: "rgba(76, 57, 140, 0.14)",
+    borderCard: "rgba(76, 57, 140, 0.18)",
+    borderDivider: "rgba(76, 57, 140, 0.09)",
+  },
+  cobalt: {
+    bgCanvas: "#F3F7FD",
+    bgSurface: "#FBFDFF",
+    bgElevated: "rgba(251, 253, 255, 0.96)",
+    bgWell: "#E9EFF8",
+    bgFooter: "#ECF1F9",
+    bgDialog: "#FBFDFF",
+    bgBar: "#F5F9FE",
+    bgSidebar: "#EEF3FB",
+    bgList: "#F8FBFF",
+    glassSurface: "rgba(251, 253, 255, 0.90)",
+    glassToolbar: "rgba(248, 252, 255, 0.95)",
+    glassSubBar: "rgba(238, 244, 253, 0.96)",
+    canvasBacking: "rgba(228, 237, 248, 0.96)",
+    bgCard: "rgba(249, 252, 255, 0.86)",
+    borderHairline: "rgba(17, 55, 105, 0.14)",
+    borderCard: "rgba(17, 55, 105, 0.18)",
+    borderDivider: "rgba(17, 55, 105, 0.09)",
+  },
+  emerald: {
+    bgCanvas: "#F2F8F5",
+    bgSurface: "#FAFEFC",
+    bgElevated: "rgba(250, 254, 252, 0.96)",
+    bgWell: "#E6F1EC",
+    bgFooter: "#EAF3EF",
+    bgDialog: "#FAFEFC",
+    bgBar: "#F4FAF7",
+    bgSidebar: "#ECF5F1",
+    bgList: "#F7FCFA",
+    glassSurface: "rgba(250, 254, 252, 0.90)",
+    glassToolbar: "rgba(246, 252, 249, 0.95)",
+    glassSubBar: "rgba(235, 246, 241, 0.96)",
+    canvasBacking: "rgba(224, 240, 234, 0.96)",
+    bgCard: "rgba(248, 254, 251, 0.86)",
+    borderHairline: "rgba(8, 68, 50, 0.14)",
+    borderCard: "rgba(8, 68, 50, 0.18)",
+    borderDivider: "rgba(8, 68, 50, 0.09)",
+  },
+  amber: {
+    bgCanvas: "#FAF6EE",
+    bgSurface: "#FFFDF9",
+    bgElevated: "rgba(255, 253, 249, 0.96)",
+    bgWell: "#F3ECDF",
+    bgFooter: "#F5F0E6",
+    bgDialog: "#FFFDF9",
+    bgBar: "#FBF8F2",
+    bgSidebar: "#F5F1E8",
+    bgList: "#FCF9F3",
+    glassSurface: "rgba(255, 253, 249, 0.90)",
+    glassToolbar: "rgba(255, 252, 245, 0.95)",
+    glassSubBar: "rgba(249, 242, 230, 0.96)",
+    canvasBacking: "rgba(241, 233, 218, 0.96)",
+    bgCard: "rgba(255, 252, 246, 0.86)",
+    borderHairline: "rgba(105, 65, 5, 0.14)",
+    borderCard: "rgba(105, 65, 5, 0.18)",
+    borderDivider: "rgba(105, 65, 5, 0.09)",
+  },
+  rose: {
+    bgCanvas: "#FAF3F5",
+    bgSurface: "#FFFBFC",
+    bgElevated: "rgba(255, 251, 252, 0.96)",
+    bgWell: "#F5E8EC",
+    bgFooter: "#F6EBEF",
+    bgDialog: "#FFFBFC",
+    bgBar: "#FCF6F8",
+    bgSidebar: "#F7EDF0",
+    bgList: "#FDF7F9",
+    glassSurface: "rgba(255, 251, 252, 0.90)",
+    glassToolbar: "rgba(255, 249, 251, 0.95)",
+    glassSubBar: "rgba(251, 238, 243, 0.96)",
+    canvasBacking: "rgba(244, 228, 234, 0.96)",
+    bgCard: "rgba(255, 250, 252, 0.86)",
+    borderHairline: "rgba(110, 20, 48, 0.14)",
+    borderCard: "rgba(110, 20, 48, 0.18)",
+    borderDivider: "rgba(110, 20, 48, 0.09)",
+  },
+  slate: {
+    bgCanvas: "#F4F4F5",
+    bgSurface: "#FCFCFD",
+    bgElevated: "rgba(252, 252, 253, 0.96)",
+    bgWell: "#ECECEE",
+    bgFooter: "#F0F0F1",
+    bgDialog: "#FCFCFD",
+    bgBar: "#F7F7F8",
+    bgSidebar: "#F1F1F3",
+    bgList: "#FAFAFB",
+    glassSurface: "rgba(252, 252, 253, 0.90)",
+    glassToolbar: "rgba(250, 250, 252, 0.95)",
+    glassSubBar: "rgba(243, 243, 246, 0.96)",
+    canvasBacking: "rgba(233, 233, 236, 0.96)",
+    bgCard: "rgba(251, 251, 252, 0.86)",
+    borderHairline: "rgba(24, 24, 27, 0.14)",
+    borderCard: "rgba(24, 24, 27, 0.18)",
+    borderDivider: "rgba(24, 24, 27, 0.09)",
+  },
+};
 
 const LIGHT_ACCENTS: Record<
   ThemeId,
@@ -454,12 +608,12 @@ const LIGHT_ACCENTS: Record<
 };
 
 export const LIGHT_THEMES: Record<ThemeId, ThemePalette> = {
-  violet: { ...THEMES.violet, ...SHARED_LIGHT, ...LIGHT_ACCENTS.violet },
-  cobalt: { ...THEMES.cobalt, ...SHARED_LIGHT, ...LIGHT_ACCENTS.cobalt },
-  emerald: { ...THEMES.emerald, ...SHARED_LIGHT, ...LIGHT_ACCENTS.emerald },
-  amber: { ...THEMES.amber, ...SHARED_LIGHT, ...LIGHT_ACCENTS.amber },
-  rose: { ...THEMES.rose, ...SHARED_LIGHT, ...LIGHT_ACCENTS.rose },
-  slate: { ...THEMES.slate, ...SHARED_LIGHT, ...LIGHT_ACCENTS.slate },
+  violet: { ...THEMES.violet, ...SHARED_LIGHT, ...LIGHT_SURFACES.violet, ...LIGHT_ACCENTS.violet },
+  cobalt: { ...THEMES.cobalt, ...SHARED_LIGHT, ...LIGHT_SURFACES.cobalt, ...LIGHT_ACCENTS.cobalt },
+  emerald: { ...THEMES.emerald, ...SHARED_LIGHT, ...LIGHT_SURFACES.emerald, ...LIGHT_ACCENTS.emerald },
+  amber: { ...THEMES.amber, ...SHARED_LIGHT, ...LIGHT_SURFACES.amber, ...LIGHT_ACCENTS.amber },
+  rose: { ...THEMES.rose, ...SHARED_LIGHT, ...LIGHT_SURFACES.rose, ...LIGHT_ACCENTS.rose },
+  slate: { ...THEMES.slate, ...SHARED_LIGHT, ...LIGHT_SURFACES.slate, ...LIGHT_ACCENTS.slate },
 };
 
 export const activeThemeId = signal<ThemeId>("violet");

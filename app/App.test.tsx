@@ -884,10 +884,29 @@ test("theme modes support dark, light, system-follow and a light palette for eve
   expect(normalizeThemeMode("LIGHT")).toBe("light");
   expect(normalizeThemeMode(" system ")).toBe("system");
   expect(normalizeThemeMode("neon")).toBe("dark");
+  const canvasTints = new Set<string>();
+  const surfaceTints = new Set<string>();
+  const wellTints = new Set<string>();
+  const glassTints = new Set<string>();
+  const borderTints = new Set<string>();
+  const cardTints = new Set<string>();
   for (const item of THEME_LIST) {
-    expect(LIGHT_THEMES[item.id].bgCanvas).not.toBe(THEMES[item.id].bgCanvas);
-    expect(LIGHT_THEMES[item.id].accentSolid.length > 0).toBe(true);
+    const light = LIGHT_THEMES[item.id];
+    expect(light.bgCanvas).not.toBe(THEMES[item.id].bgCanvas);
+    expect(light.accentSolid.length > 0).toBe(true);
+    canvasTints.add(light.bgCanvas);
+    surfaceTints.add(light.bgSurface);
+    wellTints.add(light.bgWell);
+    glassTints.add(light.glassToolbar);
+    borderTints.add(light.borderHairline);
+    cardTints.add(light.bgCard);
   }
+  expect(canvasTints.size).toBe(THEME_LIST.length);
+  expect(surfaceTints.size).toBe(THEME_LIST.length);
+  expect(wellTints.size).toBe(THEME_LIST.length);
+  expect(glassTints.size).toBe(THEME_LIST.length);
+  expect(borderTints.size).toBe(THEME_LIST.length);
+  expect(cardTints.size).toBe(THEME_LIST.length);
 
   applyAppTheme("amber", { syncNative: false });
   activeThemeMode.set("light");
@@ -905,6 +924,53 @@ test("theme modes support dark, light, system-follow and a light palette for eve
 
   activeThemeMode.set("dark");
   applyAppTheme("violet", { syncNative: false });
+});
+
+test("overlay badges keep light foreground on dark surfaces in both dark and light themes", () => {
+  const parseRgb = (color: string) => {
+    if (color.startsWith("#")) {
+      const hex = color.slice(1);
+      const full = hex.length === 3 ? hex.split("").map((c) => c + c).join("") : hex;
+      return {
+        r: parseInt(full.slice(0, 2), 16),
+        g: parseInt(full.slice(2, 4), 16),
+        b: parseInt(full.slice(4, 6), 16),
+        a: 1,
+      };
+    }
+    const match = color.match(/rgba?\(([^)]+)\)/);
+    if (!match) throw new Error(`unsupported color: ${color}`);
+    const [r, g, b, a] = match[1].split(",").map((part) => Number(part.trim()));
+    return { r, g, b, a: a ?? 1 };
+  };
+  const relativeLuminance = (r: number, g: number, b: number) => {
+    const channels = [r, g, b].map((v) => {
+      const s = v / 255;
+      return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+    });
+    return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2];
+  };
+  const compositeOverWhite = (color: string) => {
+    const c = parseRgb(color);
+    return {
+      r: c.r * c.a + 255 * (1 - c.a),
+      g: c.g * c.a + 255 * (1 - c.a),
+      b: c.b * c.a + 255 * (1 - c.a),
+    };
+  };
+  const contrast = (foreground: string, background: { r: number; g: number; b: number }) => {
+    const fg = parseRgb(foreground);
+    const fgL = relativeLuminance(fg.r, fg.g, fg.b);
+    const bgL = relativeLuminance(background.r, background.g, background.b);
+    return (Math.max(fgL, bgL) + 0.05) / (Math.min(fgL, bgL) + 0.05);
+  };
+
+  for (const theme of [...THEME_LIST.map((item) => THEMES[item.id]), ...THEME_LIST.map((item) => LIGHT_THEMES[item.id])]) {
+    const strongSurface = compositeOverWhite(theme.overlaySurfaceStrong);
+    expect(relativeLuminance(strongSurface.r, strongSurface.g, strongSurface.b)).toBeLessThan(0.25);
+    expect(contrast(theme.overlayForeground, strongSurface)).toBeGreaterThan(4.5);
+    expect(contrast(theme.overlayDangerForeground, strongSurface)).toBeGreaterThan(4.5);
+  }
 });
 
 test("localized catalog switches between zh-CN and en-US and normalizes locale input", () => {

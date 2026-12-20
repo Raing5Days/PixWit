@@ -2211,11 +2211,11 @@ export function ViewerWindow() {
                                     paddingTop: 3,
                                     paddingBottom: 3,
                                     borderRadius: 10,
-                                    backgroundColor: "rgba(0, 0, 0, 0.64)",
+                                    backgroundColor: V.overlaySurface,
                                   }}
                                 >
-                                  <Text style={{ color: V.violetTint, fontSize: 9, marginLeft: 1 }}>▶</Text>
-                                  <Text style={{ color: V.textPrimary, fontSize: 10, fontWeight: "600" }}>
+                                  <Text style={{ color: V.overlayForeground, fontSize: 9, marginLeft: 1 }}>▶</Text>
+                                  <Text style={{ color: V.overlayForeground, fontSize: 10, fontWeight: "600" }}>
                                     {extLabel}
                                   </Text>
                                 </View>
@@ -2230,12 +2230,12 @@ export function ViewerWindow() {
                                       paddingTop: 3,
                                       paddingBottom: 3,
                                       borderRadius: 6,
-                                      backgroundColor: "rgba(0, 0, 0, 0.64)",
+                                      backgroundColor: V.overlaySurface,
                                     }}
                                   >
                                     <Text
                                       style={{
-                                        color: V.textPrimary,
+                                        color: V.overlayForeground,
                                         fontSize: 10,
                                         fontVariant: ["tabular-nums"],
                                       }}
@@ -2451,10 +2451,10 @@ export function ViewerWindow() {
                     paddingTop: 6,
                     paddingBottom: 6,
                     borderRadius: 8,
-                    backgroundColor: "rgba(0, 0, 0, 0.62)",
+                    backgroundColor: V.overlaySurface,
                   }}
                 >
-                  <Text style={{ color: V.textPrimary, fontSize: 12 }}>{t("viewer.videoLoading")}</Text>
+                  <Text style={{ color: V.overlayForeground, fontSize: 12 }}>{t("viewer.videoLoading")}</Text>
                 </View>
               ) : null}
               {!viewerVideoError() && viewerVideoLoaded() && viewerVideoBuffering() ? (
@@ -2468,10 +2468,10 @@ export function ViewerWindow() {
                     paddingTop: 4,
                     paddingBottom: 4,
                     borderRadius: 6,
-                    backgroundColor: "rgba(0, 0, 0, 0.66)",
+                    backgroundColor: V.overlaySurfaceStrong,
                   }}
                 >
-                  <Text style={{ color: V.textPrimary, fontSize: 11 }}>{t("viewer.buffering")}</Text>
+                  <Text style={{ color: V.overlayForeground, fontSize: 11 }}>{t("viewer.buffering")}</Text>
                 </View>
               ) : null}
             </View>
@@ -2587,8 +2587,8 @@ export function ViewerWindow() {
                       <View
                         style={{ position: "absolute", top: 14, left: 0, right: 0, alignItems: "center", pointerEvents: "none" }}
                       >
-                        <View style={{ paddingLeft: 12, paddingRight: 12, paddingTop: 6, paddingBottom: 6, borderRadius: 8, backgroundColor: "rgba(0,0,0,0.72)" }}>
-                          <Text style={{ color: perspectiveError() ? V.dangerText : V.textPrimary, fontSize: 11.5 }}>
+                        <View style={{ paddingLeft: 12, paddingRight: 12, paddingTop: 6, paddingBottom: 6, borderRadius: 8, backgroundColor: V.overlaySurfaceStrong }}>
+                          <Text style={{ color: perspectiveError() ? V.overlayDangerForeground : V.overlayForeground, fontSize: 11.5 }}>
                             {perspectiveError()
                               ? perspectiveError()
                               : perspectiveBusy()
@@ -3062,7 +3062,7 @@ export function ViewerWindow() {
                     <Text style={{ color: V.textPrimary, fontSize: 10.5 }}>{`${mw}px`}</Text>
                   </Button>
                 ))}
-                <View style={{ width: 1, height: 14, backgroundColor: "rgba(255, 255, 255, 0.14)" }} />
+                <View style={{ width: 1, height: 14, backgroundColor: V.borderDivider }} />
                 <Text style={{ color: V.textMuted, fontSize: 10.5 }}>{tr("快速裁剪:", "Quick crop:")}</Text>
                 <Button
                   onPress={() => handleQuickCrop(0.0, 0.21875, 1.0, 0.5625)}
@@ -3145,7 +3145,7 @@ export function ViewerWindow() {
                   <Text style={{ color: V.textPrimary, fontSize: 11 }}>{tr("下一项", "Next")}</Text>
                 </Button>
 
-                <View style={{ width: 1, height: 16, backgroundColor: "rgba(255, 255, 255, 0.14)" }} />
+                <View style={{ width: 1, height: 16, backgroundColor: V.borderDivider }} />
 
                 <Text
                   style={{
@@ -3230,7 +3230,7 @@ export function ViewerWindow() {
                   </Text>
                 </Button>
 
-                <View style={{ width: 1, height: 16, backgroundColor: "rgba(255, 255, 255, 0.14)" }} />
+                <View style={{ width: 1, height: 16, backgroundColor: V.borderDivider }} />
 
                 <Button
                   onPress={handleEnterViewerEditor}
@@ -3313,7 +3313,7 @@ export function ViewerWindow() {
                 <Text style={{ color: V.textPrimary, fontSize: 12 }}>{tr("下一张", "Next")}</Text>
               </Button>
 
-              <View style={{ width: 1, height: 16, backgroundColor: "rgba(255, 255, 255, 0.14)" }} />
+              <View style={{ width: 1, height: 16, backgroundColor: V.borderDivider }} />
 
               <Button
                 onPress={() => {
@@ -3349,7 +3349,7 @@ export function ViewerWindow() {
                 <Text style={{ color: V.textPrimary, fontSize: 11 }}>{t("viewer.rotate")}</Text>
               </Button>
 
-              <View style={{ width: 1, height: 16, backgroundColor: "rgba(255, 255, 255, 0.14)" }} />
+              <View style={{ width: 1, height: 16, backgroundColor: V.borderDivider }} />
 
               <Button
                 onPress={handleViewerPin}
@@ -3483,7 +3483,7 @@ export function ViewerWindow() {
                 </Text>
               </Button>
 
-              <View style={{ width: 1, height: 16, backgroundColor: "rgba(255, 255, 255, 0.14)" }} />
+              <View style={{ width: 1, height: 16, backgroundColor: V.borderDivider }} />
 
               <Button
                 onPress={() => viewMode.set("grid")}
