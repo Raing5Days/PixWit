@@ -1,0 +1,88 @@
+name: PR Checks
+
+on:
+  pull_request:
+    branches:
+      - perf/optimization
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  docs:
+    name: Docs build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check patch whitespace
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: git diff --check "$BASE_SHA...$HEAD_SHA"
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
+      - name: Build VitePress site
+        run: npm run build
+
+  app:
+    name: Windows headless checks
+    runs-on: windows-latest
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.1
+      - name: Cache Rust builds
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            app/ext/pixwit-native
+            app/.nsh/rust
+            app/.nsh/rust-describe
+      - name: Install NSH 0.10.0
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'nsh-windows-x86_64.zip'
+          $destination = Join-Path $env:RUNNER_TEMP 'nsh-cli'
+          Invoke-WebRequest 'https://github.com/longbridge/nsh/releases/download/v0.10.0/nsh-windows-x86_64.zip' -OutFile $archive
+          $expectedHash = '2afa06c3d2514c062a7b02d7acec1a3ff6bdd8a3187b9dc40cc804e23681c8d2'
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expectedHash) {
+            throw 'NSH archive checksum mismatch'
+          }
+          Expand-Archive $archive -DestinationPath $destination
+          Join-Path $destination 'nsh/bin' | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Check NSH types and contracts
+        working-directory: app
+        run: nsh check
+      - name: Run NSH and native tests
+        working-directory: app
+        run: nsh test --junit ../test-results/nsh.xml
+      - name: Run native crate tests directly
+        run: cargo +1.100.1 test --locked --manifest-path app/ext/pixwit-native/Cargo.toml
+      - name: Upload test report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-headless-test-results
+          path: test-results/nsh.xml
+          if-no-files-found: ignore

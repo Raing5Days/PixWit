@@ -36,14 +36,53 @@ pub struct RecordStatusResult {
 #[serde(rename_all = "camelCase")]
 pub struct RecordFinalizeTiming {
     pub queue_ms: f64,
-    pub worker_join_ms: f64,
-    pub audio_flush_ms: f64,
-    pub muxing_ms: f64,
-    pub validating_ms: f64,
-    pub saving_ms: f64,
+    // null means a stage was interrupted before a complete measurement.
+    pub worker_join_ms: Option<f64>,
+    pub audio_flush_ms: Option<f64>,
+    pub muxing_ms: Option<f64>,
+    pub validating_ms: Option<f64>,
+    pub saving_ms: Option<f64>,
     pub cleanup_ms: f64,
     pub cleanup_deferred: bool,
     pub total_ms: f64,
+}
+
+impl RecordFinalizeTiming {
+    fn started(requested_at: Instant) -> Self {
+        Self {
+            queue_ms: requested_at.elapsed().as_secs_f64() * 1000.0,
+            worker_join_ms: Some(0.0),
+            audio_flush_ms: Some(0.0),
+            muxing_ms: Some(0.0),
+            validating_ms: Some(0.0),
+            saving_ms: Some(0.0),
+            cleanup_ms: 0.0,
+            cleanup_deferred: false,
+            total_ms: 0.0,
+        }
+    }
+}
+
+fn measure_finalize_stage<T>(slot: &mut Option<f64>, operation: impl FnOnce() -> T) -> T {
+    *slot = None;
+    let started = Instant::now();
+    let result = operation();
+    *slot = Some(started.elapsed().as_secs_f64() * 1000.0);
+    result
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordCleanupWarning {
+    pub file_path: String,
+    pub message: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecordCleanupStatus {
+    pub pending: bool,
+    pub warnings: Vec<RecordCleanupWarning>,
 }
 
 #[derive(Clone, Serialize)]
@@ -408,19 +447,18 @@ impl Drop for ActiveRecorder {
     }
 }
 
-struct FinalizePanicGuard(Option<ActiveRecorder>);
-
 struct AudioJoinGuard {
     holder: Arc<Mutex<Option<crate::wasapi_audio::AudioSession>>>,
     handle: Option<JoinHandle<(Option<PathBuf>, f64)>>,
 }
 
 impl AudioJoinGuard {
-    fn join(mut self) -> (Option<PathBuf>, f64) {
+    fn join(mut self) -> (Option<PathBuf>, Option<f64>) {
         self.handle
             .take()
             .and_then(|handle| handle.join().ok())
-            .unwrap_or((None, 0.0))
+            .map(|(wav, ms)| (wav, Some(ms)))
+            .unwrap_or((None, None))
     }
 }
 
@@ -436,20 +474,6 @@ impl Drop for AudioJoinGuard {
     }
 }
 
-impl Drop for FinalizePanicGuard {
-    fn drop(&mut self) {
-        let Some(mut rec) = self.0.take() else { return; };
-        rec.stop_flag.store(true, Ordering::Relaxed);
-        if let Some(worker) = rec.worker.take() {
-            let _ = worker.join();
-        }
-        if let Some(audio) = rec.audio.take() {
-            let _ = audio.stop();
-        }
-        let _ = cleanup_recording_stage(&rec.stage_dir);
-    }
-}
-
 pub const RECORD_STAGING_DIR_NAME: &str = ".pixwit-tmp";
 
 pub fn recording_staging_root() -> PathBuf {
@@ -458,6 +482,42 @@ pub fn recording_staging_root() -> PathBuf {
 
 static RECORDER: OnceLock<Mutex<Option<ActiveRecorder>>> = OnceLock::new();
 static RECORD_FINALIZE: OnceLock<(Mutex<FinalizeState>, Condvar)> = OnceLock::new();
+static RECORD_CLEANUP_WARNINGS: OnceLock<Mutex<VecDeque<RecordCleanupWarning>>> = OnceLock::new();
+
+fn cleanup_warnings() -> &'static Mutex<VecDeque<RecordCleanupWarning>> {
+    RECORD_CLEANUP_WARNINGS.get_or_init(|| Mutex::new(VecDeque::new()))
+}
+
+/// Warning delivery is independent of the latest recording result, which a
+/// subsequent start resets. Draining the queue delivers every warning once.
+pub fn poll_recording_cleanup() -> RecordCleanupStatus {
+    let state = finalize_slot().0.lock().unwrap_or_else(|e| e.into_inner());
+    let warnings = cleanup_warnings().lock().unwrap_or_else(|e| e.into_inner())
+        .drain(..).collect();
+    RecordCleanupStatus { pending: finalize_in_flight(&state), warnings }
+}
+
+fn apply_finalize_cleanup(
+    state: &mut FinalizeState,
+    stage_dir: &Path,
+    cleanup_result: Result<(), String>,
+    cleanup_ms: f64,
+    deferred: bool,
+) -> Option<RecordCleanupWarning> {
+    state.pending_cleanup = state.pending_cleanup.saturating_sub(1);
+    if let Some(timings) = state.timings.as_mut() {
+        timings.cleanup_ms = cleanup_ms;
+        timings.cleanup_deferred = deferred;
+    }
+    if let Err(err) = cleanup_result {
+        state.stage = "done_cleanup_failed".to_owned();
+        return state.result.as_ref().filter(|result| result.ok).map(|result| RecordCleanupWarning {
+            file_path: result.file_path.clone(),
+            message: format!("视频已保存至 {}，暂存清理失败（残留目录 {}）：{err}", result.file_path, stage_dir.display()),
+        });
+    }
+    None
+}
 
 fn recorder_slot() -> &'static Mutex<Option<ActiveRecorder>> {
     RECORDER.get_or_init(|| Mutex::new(None))
@@ -2103,31 +2163,19 @@ fn set_finalize_stage(stage: &str) {
     }
 }
 
-fn finalize_failure(rec: &ActiveRecorder, elapsed_sec: u64, msg: String, mut timings: RecordFinalizeTiming) -> FinalizeOutcome {
+fn finalize_failure(rec: &mut ActiveRecorder, elapsed_sec: u64, msg: String, mut timings: RecordFinalizeTiming) -> FinalizeOutcome {
     let cleanup_started = Instant::now();
-    if let Err(cleanup_err) = cleanup_recording_stage(&rec.stage_dir) {
-        timings.cleanup_deferred = false;
-        timings.cleanup_ms = cleanup_started.elapsed().as_secs_f64() * 1000.0;
-        timings.total_ms += timings.cleanup_ms;
-        return FinalizeOutcome {
-            result: RecordStatusResult {
-                ok: false,
-                recording: false,
-                paused: false,
-                elapsed_sec,
-                file_path: String::new(),
-                capture_mode: rec.capture_mode.clone(),
-                encoder: rec.encoder.clone(),
-                audio: rec.audio_label.clone(),
-                message: format!("{msg}；{cleanup_err}"),
-            },
-            timings,
-            cleanup_stage: None,
-        };
-    }
+    let cleanup_result = cleanup_recording_stage(&rec.stage_dir);
     timings.cleanup_ms = cleanup_started.elapsed().as_secs_f64() * 1000.0;
     timings.cleanup_deferred = false;
     timings.total_ms += timings.cleanup_ms;
+    // The attempt above is authoritative, including failure. Drop must not
+    // silently retry and make the reported cleanup duration inaccurate.
+    rec.cleanup_on_drop = false;
+    let message = match cleanup_result {
+        Ok(()) => format!("{msg}，已清理临时文件"),
+        Err(err) => format!("{msg}；暂存清理失败（{}）：{err}", rec.stage_dir.display()),
+    };
     FinalizeOutcome {
         result: RecordStatusResult {
             ok: false,
@@ -2138,31 +2186,31 @@ fn finalize_failure(rec: &ActiveRecorder, elapsed_sec: u64, msg: String, mut tim
             capture_mode: rec.capture_mode.clone(),
             encoder: rec.encoder.clone(),
             audio: rec.audio_label.clone(),
-            message: msg,
+            message,
         },
         timings,
         cleanup_stage: None,
     }
 }
 
+fn reap_failed_recorder(rec: &mut ActiveRecorder, timings: &mut RecordFinalizeTiming) {
+    rec.stop_flag.store(true, Ordering::Relaxed);
+    if let Some(worker) = rec.worker.take() {
+        measure_finalize_stage(&mut timings.worker_join_ms, || { let _ = worker.join(); });
+    }
+    if let Some(audio) = rec.audio.take() {
+        measure_finalize_stage(&mut timings.audio_flush_ms, || { let _ = audio.stop(); });
+    }
+}
+
 fn finalize_active_recorder(
-    mut rec: ActiveRecorder,
+    rec: &mut ActiveRecorder,
     elapsed_sec: u64,
     requested_at: Instant,
+    timings: &mut RecordFinalizeTiming,
 ) -> FinalizeOutcome {
-    let mut timings = RecordFinalizeTiming {
-        queue_ms: requested_at.elapsed().as_secs_f64() * 1000.0,
-        worker_join_ms: 0.0,
-        audio_flush_ms: 0.0,
-        muxing_ms: 0.0,
-        validating_ms: 0.0,
-        saving_ms: 0.0,
-        cleanup_ms: 0.0,
-        cleanup_deferred: false,
-        total_ms: 0.0,
-    };
-
     rec.stop_flag.store(true, Ordering::Relaxed);
+    timings.audio_flush_ms = None;
     let audio_holder = Arc::new(Mutex::new(rec.audio.take()));
     let audio_for_join = Arc::clone(&audio_holder);
     let audio_join = thread::Builder::new()
@@ -2180,13 +2228,9 @@ fn finalize_active_recorder(
         holder: Arc::clone(&audio_holder),
         handle: Some(handle),
     });
-    let worker_started = Instant::now();
-    let worker_ok = rec
-        .worker
-        .take()
-        .map(|worker| worker.join().unwrap_or(false))
-        .unwrap_or(false);
-    timings.worker_join_ms = worker_started.elapsed().as_secs_f64() * 1000.0;
+    let worker_ok = measure_finalize_stage(&mut timings.worker_join_ms, || {
+        rec.worker.take().map(|worker| worker.join().unwrap_or(false)).unwrap_or(false)
+    });
     let audio_started = Instant::now();
     let audio_wav = match audio_guard.take() {
         Some(guard) => {
@@ -2200,13 +2244,13 @@ fn finalize_active_recorder(
                 .ok()
                 .and_then(|mut slot| slot.take())
                 .and_then(|audio| audio.stop());
-            timings.audio_flush_ms = audio_started.elapsed().as_secs_f64() * 1000.0;
+            timings.audio_flush_ms = Some(audio_started.elapsed().as_secs_f64() * 1000.0);
             wav
         }
     };
     if !worker_ok {
         timings.total_ms = requested_at.elapsed().as_secs_f64() * 1000.0;
-        return finalize_failure(&rec, elapsed_sec, "录屏编码器未正常完成，已清理临时文件".to_owned(), timings);
+        return finalize_failure(rec, elapsed_sec, "录屏编码器未正常完成".to_owned(), timings.clone());
     }
 
     let mut message = "录屏已保存".to_owned();
@@ -2219,6 +2263,7 @@ fn finalize_active_recorder(
             set_finalize_stage("muxing");
             let muxed = rec.stage_dir.join("muxed.mp4");
             let mux_started = Instant::now();
+            timings.muxing_ms = None;
             match mux_audio_to_file(&rec.work_path, &wav, &muxed) {
                 Ok(true) => {
                     staged_video = muxed;
@@ -2233,7 +2278,7 @@ fn finalize_active_recorder(
                     message = "录屏已保存（音频合并失败，保留纯视频）".to_owned();
                 }
             }
-            timings.muxing_ms = mux_started.elapsed().as_secs_f64() * 1000.0;
+            timings.muxing_ms = Some(mux_started.elapsed().as_secs_f64() * 1000.0);
         } else {
             message = "录屏已保存（未捕获到音频）".to_owned();
         }
@@ -2242,15 +2287,17 @@ fn finalize_active_recorder(
 
     set_finalize_stage("validating");
     let validating_started = Instant::now();
+    timings.validating_ms = None;
     if let Err(err) = validate_mp4_container(&staged_video) {
-        timings.validating_ms = validating_started.elapsed().as_secs_f64() * 1000.0;
+        timings.validating_ms = Some(validating_started.elapsed().as_secs_f64() * 1000.0);
         timings.total_ms = requested_at.elapsed().as_secs_f64() * 1000.0;
-        return finalize_failure(&rec, elapsed_sec, format!("录屏校验失败，已清理临时文件：{err}"), timings);
+        return finalize_failure(rec, elapsed_sec, format!("录屏校验失败（{err}）"), timings.clone());
     }
-    timings.validating_ms = validating_started.elapsed().as_secs_f64() * 1000.0;
+    timings.validating_ms = Some(validating_started.elapsed().as_secs_f64() * 1000.0);
 
     set_finalize_stage("saving");
     let saving_started = Instant::now();
+    timings.saving_ms = None;
     let desired = PathBuf::from(&rec.file_path);
     let parent = desired
         .parent()
@@ -2266,11 +2313,11 @@ fn finalize_active_recorder(
         desired
     };
     if let Err(e) = promote_staged_file(&staged_video, &final_path) {
-        timings.saving_ms = saving_started.elapsed().as_secs_f64() * 1000.0;
+        timings.saving_ms = Some(saving_started.elapsed().as_secs_f64() * 1000.0);
         timings.total_ms = requested_at.elapsed().as_secs_f64() * 1000.0;
-        return finalize_failure(&rec, elapsed_sec, format!("录屏落盘失败（{e}），已清理临时文件"), timings);
+        return finalize_failure(rec, elapsed_sec, format!("录屏落盘失败（{e}）"), timings.clone());
     }
-    timings.saving_ms = saving_started.elapsed().as_secs_f64() * 1000.0;
+    timings.saving_ms = Some(saving_started.elapsed().as_secs_f64() * 1000.0);
     let final_str = final_path.to_string_lossy().into_owned();
     if mux_failed {
         message = "录屏已保存（音频合并失败，保留纯视频）".to_owned();
@@ -2291,68 +2338,59 @@ fn finalize_active_recorder(
             audio: rec.audio_label.clone(),
             message,
         },
-        timings,
+        timings: timings.clone(),
         cleanup_stage: Some(rec.stage_dir.clone()),
     }
 }
 
-fn finalize_guarded(rec: ActiveRecorder, elapsed_sec: u64, requested_at: Instant) -> FinalizeOutcome {
-    use std::panic::AssertUnwindSafe;
-    let stage_dir = rec.stage_dir.clone();
-    let capture_mode = rec.capture_mode.clone();
-    let encoder = rec.encoder.clone();
-    let audio = rec.audio_label.clone();
-    let mut guard = FinalizePanicGuard(Some(rec));
-    match std::panic::catch_unwind(AssertUnwindSafe(|| {
-        let rec = guard.0.take().expect("finalize recorder guard");
-        finalize_active_recorder(rec, elapsed_sec, requested_at)
+fn finalize_guarded_with(
+    mut rec: ActiveRecorder,
+    elapsed_sec: u64,
+    requested_at: Instant,
+    operation: impl FnOnce(&mut ActiveRecorder, u64, Instant, &mut RecordFinalizeTiming) -> FinalizeOutcome,
+) -> FinalizeOutcome {
+    // Keep ownership outside the unwind boundary. Reaping and cleanup now run
+    // once here on panic, so their real timings survive instead of measuring
+    // an empty second cleanup after ActiveRecorder::drop.
+    let mut timings = RecordFinalizeTiming::started(requested_at);
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        operation(&mut rec, elapsed_sec, requested_at, &mut timings)
     })) {
         Ok(outcome) => outcome,
         Err(_) => {
-            let cleanup_started = Instant::now();
-            let cleanup_result = cleanup_recording_stage(&stage_dir);
-            let cleanup_ms = cleanup_started.elapsed().as_secs_f64() * 1000.0;
-            let cleanup_message = cleanup_result.err().map(|e| format!("；{e}")).unwrap_or_default();
-            FinalizeOutcome {
-                result: RecordStatusResult {
-                    ok: false,
-                    recording: false,
-                    paused: false,
-                    elapsed_sec,
-                    file_path: String::new(),
-                    capture_mode,
-                    encoder,
-                    audio,
-                    message: format!("录屏封装异常中止，已清理临时文件{cleanup_message}"),
-                },
-                timings: RecordFinalizeTiming {
-                    queue_ms: requested_at.elapsed().as_secs_f64() * 1000.0,
-                    worker_join_ms: 0.0,
-                    audio_flush_ms: 0.0,
-                    muxing_ms: 0.0,
-                    validating_ms: 0.0,
-                    saving_ms: 0.0,
-                    cleanup_ms,
-                    cleanup_deferred: false,
-                    total_ms: requested_at.elapsed().as_secs_f64() * 1000.0,
-                },
-                cleanup_stage: None,
-            }
+            reap_failed_recorder(&mut rec, &mut timings);
+            timings.total_ms = requested_at.elapsed().as_secs_f64() * 1000.0;
+            finalize_failure(&mut rec, elapsed_sec, "录屏封装异常中止".to_owned(), timings)
         }
     }
 }
 
+fn finalize_guarded(rec: ActiveRecorder, elapsed_sec: u64, requested_at: Instant) -> FinalizeOutcome {
+    finalize_guarded_with(rec, elapsed_sec, requested_at, finalize_active_recorder)
+}
+
+fn finalize_spawn_failure(mut rec: ActiveRecorder, elapsed_sec: u64, requested_at: Instant, error: String) -> FinalizeOutcome {
+    let mut timings = RecordFinalizeTiming::started(requested_at);
+    reap_failed_recorder(&mut rec, &mut timings);
+    timings.total_ms = requested_at.elapsed().as_secs_f64() * 1000.0;
+    finalize_failure(&mut rec, elapsed_sec, format!("启动后台保存线程失败（{error}）"), timings)
+}
+
+fn format_finalize_stage_ms(value: Option<f64>) -> String {
+    value.map(|ms| format!("{ms:.1}ms")).unwrap_or_else(|| "na".to_owned())
+}
+
 fn emit_finalize_log(result: &RecordStatusResult, timings: &RecordFinalizeTiming) {
     let log_message = format!(
-        "record_finalize ok={} total={:.1}ms queue={:.1}ms worker_join={:.1}ms audio_flush={:.1}ms muxing={:.1}ms validating={:.1}ms saving={:.1}ms cleanup={:.1}ms cleanup_deferred={} path={} message={:?}",
+        "record_finalize ok={} total={:.1}ms queue={:.1}ms worker_join={} audio_flush={} muxing={} validating={} saving={} cleanup={:.1}ms cleanup_deferred={} path={} message={:?}",
         result.ok,
         timings.total_ms,
         timings.queue_ms,
-        timings.worker_join_ms,
-        timings.audio_flush_ms,
-        timings.muxing_ms,
-        timings.validating_ms,
-        timings.saving_ms,
+        format_finalize_stage_ms(timings.worker_join_ms),
+        format_finalize_stage_ms(timings.audio_flush_ms),
+        format_finalize_stage_ms(timings.muxing_ms),
+        format_finalize_stage_ms(timings.validating_ms),
+        format_finalize_stage_ms(timings.saving_ms),
         timings.cleanup_ms,
         timings.cleanup_deferred,
         result.file_path,
@@ -2378,21 +2416,19 @@ fn finish_finalize(outcome: FinalizeOutcome) {
     }
 
     let complete_cleanup = |mu: &'static Mutex<FinalizeState>, cv: &'static Condvar,
-                            cleanup_result: Result<(), String>, cleanup_ms: f64, deferred: bool| {
+                            stage_dir: &Path, cleanup_result: Result<(), String>, cleanup_ms: f64, deferred: bool| {
         let mut terminal_log = None;
         if let Ok(mut state) = mu.lock() {
-            state.pending_cleanup = state.pending_cleanup.saturating_sub(1);
-            if let Some(timings) = state.timings.as_mut() {
-                timings.cleanup_ms = cleanup_ms;
-                timings.cleanup_deferred = deferred && cleanup_result.is_ok();
+            let warning = apply_finalize_cleanup(&mut state, stage_dir, cleanup_result, cleanup_ms, deferred);
+            if let Some(warning) = warning.as_ref() {
+                cleanup_warnings().lock().unwrap_or_else(|e| e.into_inner()).push_back(warning.clone());
             }
-            if let Err(err) = cleanup_result {
-                state.stage = "done_cleanup_failed".to_owned();
-                if let Some(result) = state.result.as_mut() {
-                    result.message.push_str(&format!("；暂存清理失败: {err}"));
+            if let (Some(mut result), Some(timings)) = (state.result.clone(), state.timings.clone()) {
+                // Preserve the saved result's success message. The independent
+                // warning queue owns UI delivery, while the log keeps details.
+                if let Some(warning) = warning {
+                    result.message.push_str(&format!("；{}", warning.message));
                 }
-            }
-            if let (Some(result), Some(timings)) = (state.result.clone(), state.timings.clone()) {
                 terminal_log = Some((result, timings));
             }
         }
@@ -2417,6 +2453,7 @@ fn finish_finalize(outcome: FinalizeOutcome) {
                 complete_cleanup(
                     cleanup_state,
                     cleanup_cv,
+                    &stage_for_thread,
                     cleanup_result,
                     cleanup_started.elapsed().as_secs_f64() * 1000.0,
                     true,
@@ -2427,6 +2464,7 @@ fn finish_finalize(outcome: FinalizeOutcome) {
             complete_cleanup(
                 mu,
                 cv,
+                &stage_dir,
                 cleanup_result,
                 cleanup_started.elapsed().as_secs_f64() * 1000.0,
                 false,
@@ -2500,7 +2538,6 @@ pub fn stop_recording() -> RecordStatusResult {
     let encoder = active.encoder.clone();
     let audio = active.audio_label.clone();
 
-    let stage_dir_for_err = active.stage_dir.clone();
     let requested_at = Instant::now();
     let retained = Arc::new(Mutex::new(Some(active)));
     let retained_for_worker = Arc::clone(&retained);
@@ -2515,50 +2552,11 @@ pub fn stop_recording() -> RecordStatusResult {
         });
 
     if let Err(spawn_err) = spawn_res {
-        let active = retained.lock().ok().and_then(|mut slot| slot.take());
-        if let Some(mut active) = active {
-            active.stop_flag.store(true, Ordering::Relaxed);
-            if let Some(worker) = active.worker.take() {
-                let _ = worker.join();
-            }
-            if let Some(audio) = active.audio.take() {
-                let _ = audio.stop();
-            }
-        }
-        let cleanup_result = cleanup_recording_stage(&stage_dir_for_err);
-        let failure = RecordStatusResult {
-            ok: false,
-            recording: false,
-            paused: false,
-            elapsed_sec,
-            file_path: String::new(),
-            capture_mode: capture_mode.clone(),
-            encoder: encoder.clone(),
-            audio: audio.clone(),
-            message: format!(
-                "启动后台保存线程失败，已清理临时文件: {spawn_err}{}",
-                cleanup_result
-                    .err()
-                    .map(|e| format!("；{e}"))
-                    .unwrap_or_default()
-            ),
-        };
-        let failure_timing = RecordFinalizeTiming {
-            queue_ms: requested_at.elapsed().as_secs_f64() * 1000.0,
-            worker_join_ms: 0.0,
-            audio_flush_ms: 0.0,
-            muxing_ms: 0.0,
-            validating_ms: 0.0,
-            saving_ms: 0.0,
-            cleanup_ms: 0.0,
-            cleanup_deferred: false,
-            total_ms: requested_at.elapsed().as_secs_f64() * 1000.0,
-        };
-        finish_finalize(FinalizeOutcome {
-            result: failure.clone(),
-            timings: failure_timing,
-            cleanup_stage: None,
-        });
+        let active = retained.lock().unwrap_or_else(|e| e.into_inner())
+            .take().expect("recorder retained after finalize spawn failure");
+        let outcome = finalize_spawn_failure(active, elapsed_sec, requested_at, spawn_err.to_string());
+        let failure = outcome.result.clone();
+        finish_finalize(outcome);
         return failure;
     }
 
@@ -4902,6 +4900,170 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
+    fn finalize_test_dir(name: &str) -> PathBuf {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!("pixwit-finalize-{name}-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    fn finalize_test_recorder(stage_dir: PathBuf) -> ActiveRecorder {
+        ActiveRecorder {
+            file_path: stage_dir.parent().unwrap().join("final.mp4").to_string_lossy().into_owned(),
+            work_path: stage_dir.join("recording.mp4"),
+            stage_dir,
+            stop_flag: Arc::new(AtomicBool::new(false)),
+            clock: Arc::new(crate::recording_clock::RecordingClock::new(0, 1)),
+            worker: None,
+            audio: None,
+            capture_mode: "test".to_owned(),
+            encoder: "test".to_owned(),
+            audio_label: "off".to_owned(),
+            cleanup_on_drop: true,
+        }
+    }
+
+    #[test]
+    fn test_finalize_panic_preserves_queue_and_measures_resource_reaping() {
+        let base = finalize_test_dir("panic");
+        let stage = base.join("stage");
+        fs::create_dir(&stage).unwrap();
+        fs::write(stage.join("temporary"), b"temp").unwrap();
+        let mut rec = finalize_test_recorder(stage.clone());
+        let (worker_tx, worker_rx) = std::sync::mpsc::channel();
+        let (audio_tx, audio_rx) = std::sync::mpsc::channel();
+        rec.worker = Some(thread::spawn(move || { worker_rx.recv().unwrap(); true }));
+        rec.audio = Some(crate::wasapi_audio::AudioSession::from_test_worker(thread::spawn(move || {
+            audio_rx.recv().unwrap();
+            None
+        })));
+        let request = Instant::now() - Duration::from_millis(5);
+        let mut queue_at_entry = 0.0;
+        let outcome = finalize_guarded_with(rec, 1, request, |_, _, _, timings| {
+            queue_at_entry = timings.queue_ms;
+            // Release both resources after entry. A busy test runner may let
+            // either resource finish before its join starts, so only total
+            // elapsed time has a lower bound. Each join must still be measured.
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(30));
+                worker_tx.send(()).unwrap();
+                thread::sleep(Duration::from_millis(30));
+                audio_tx.send(()).unwrap();
+            });
+            panic!("injected finalize panic");
+        });
+        assert!(!outcome.result.ok);
+        assert_eq!(outcome.timings.queue_ms, queue_at_entry);
+        assert!(outcome.timings.worker_join_ms.unwrap() > 0.0);
+        assert!(outcome.timings.audio_flush_ms.unwrap() > 0.0);
+        assert!(outcome.timings.cleanup_ms > 0.0);
+        assert!(outcome.timings.total_ms > outcome.timings.queue_ms + 40.0);
+        assert!(!stage.exists());
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn test_finalize_panic_during_stage_serializes_unmeasured_as_null() {
+        let stage = finalize_test_dir("interrupted");
+        let outcome = finalize_guarded_with(finalize_test_recorder(stage.clone()), 1, Instant::now(), |_, _, _, timings| {
+            measure_finalize_stage(&mut timings.muxing_ms, || panic!("injected mux panic"))
+        });
+        assert!(!outcome.result.ok);
+        assert_eq!(outcome.timings.muxing_ms, None);
+        assert_eq!(outcome.timings.worker_join_ms, Some(0.0));
+        let value = serde_json::to_value(&outcome.timings).unwrap();
+        assert!(value["muxingMs"].is_null());
+        assert_eq!(format_finalize_stage_ms(outcome.timings.muxing_ms), "na");
+        assert!(!stage.exists());
+    }
+
+    #[test]
+    fn test_finalize_spawn_failure_measures_worker_audio_and_single_cleanup() {
+        let base = finalize_test_dir("spawn");
+        let stage = base.join("stage");
+        fs::create_dir(&stage).unwrap();
+        let mut rec = finalize_test_recorder(stage.clone());
+        let (tx, rx) = std::sync::mpsc::channel();
+        rec.worker = Some(thread::spawn(move || { rx.recv().unwrap(); true }));
+        rec.audio = Some(crate::wasapi_audio::AudioSession::from_test_worker(thread::spawn(|| {
+            thread::sleep(Duration::from_millis(70));
+            None
+        })));
+        thread::spawn(move || { thread::sleep(Duration::from_millis(30)); tx.send(()).unwrap(); });
+        let outcome = finalize_spawn_failure(rec, 2, Instant::now(), "injected spawn failure".to_owned());
+        assert!(!outcome.result.ok);
+        assert!(outcome.result.message.contains("injected spawn failure"));
+        assert!(outcome.timings.worker_join_ms.unwrap() > 0.0);
+        assert!(outcome.timings.audio_flush_ms.unwrap() > 0.0);
+        assert!(outcome.timings.cleanup_ms > 0.0);
+        assert!(!outcome.timings.cleanup_deferred);
+        assert!(outcome.timings.total_ms >= outcome.timings.queue_ms + outcome.timings.worker_join_ms.unwrap() + outcome.timings.audio_flush_ms.unwrap());
+        assert_eq!(outcome.timings.muxing_ms, Some(0.0));
+        assert!(!stage.exists());
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn test_finalize_cleanup_warning_is_once_only_and_survives_next_recording() {
+        let base = finalize_test_dir("warning");
+        let stage = base.join("stage");
+        fs::create_dir(&stage).unwrap();
+        let final_path = base.join("saved.mp4");
+        fs::write(&final_path, b"already promoted video").unwrap();
+        let saved_bytes = fs::read(&final_path).unwrap();
+        let mut state = FinalizeState {
+            active: false,
+            stage: "done".to_owned(),
+            result: Some(RecordStatusResult {
+                ok: true, recording: false, paused: false, elapsed_sec: 1,
+                file_path: final_path.to_string_lossy().into_owned(),
+                capture_mode: String::new(), encoder: String::new(), audio: String::new(),
+                message: "录屏已保存".to_owned(),
+            }),
+            timings: Some(RecordFinalizeTiming::started(Instant::now())),
+            pending_cleanup: 1,
+            final_log_pending: true,
+        };
+        assert!(finalize_published(&state));
+        assert!(final_path.is_file());
+        assert!(!finalize_drained(&state));
+        let warning = apply_finalize_cleanup(&mut state, &stage, Err("injected access denied".to_owned()), 17.0, true).unwrap();
+        assert!(state.result.as_ref().unwrap().ok);
+        assert_eq!(state.result.as_ref().unwrap().message, "录屏已保存");
+        assert_eq!(state.timings.as_ref().unwrap().cleanup_ms, 17.0);
+        assert!(warning.message.contains("视频已保存"));
+        assert!(warning.message.contains("暂存清理失败"));
+        assert!(warning.message.contains(&stage.display().to_string()));
+        cleanup_warnings().lock().unwrap().push_back(warning);
+        // A fresh recording clears the finalize result but never the queue.
+        state.result = None;
+        state.stage = "idle".to_owned();
+        state.final_log_pending = false;
+        let status = poll_recording_cleanup();
+        assert_eq!(status.warnings.len(), 1);
+        assert_eq!(status.warnings[0].file_path, final_path.to_string_lossy());
+        assert!(poll_recording_cleanup().warnings.is_empty());
+        assert_eq!(fs::read(&final_path).unwrap(), saved_bytes);
+        state.pending_cleanup = 1;
+        assert!(apply_finalize_cleanup(&mut state, &stage, Ok(()), 2.0, true).is_none());
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn test_finalize_failed_cleanup_keeps_residual_and_does_not_claim_removed() {
+        let base = finalize_test_dir("cleanup-error");
+        // remove_dir_all on a file fails deterministically on supported targets.
+        let residual = base.join("stage-file");
+        fs::write(&residual, b"must remain").unwrap();
+        let outcome = finalize_spawn_failure(finalize_test_recorder(residual.clone()), 1, Instant::now(), "injected".to_owned());
+        assert!(!outcome.result.ok);
+        assert!(outcome.result.message.contains("暂存清理失败"));
+        assert!(!outcome.result.message.contains("已清理临时文件"));
+        assert!(outcome.timings.cleanup_ms > 0.0);
+        assert!(residual.exists());
+        fs::remove_dir_all(base).unwrap();
+    }
+
     #[test]
     fn test_finalize_idle_allows_startup_stale_cleanup_without_result() {
         let state = FinalizeState {
@@ -4993,11 +5155,11 @@ mod tests {
     fn test_record_finalize_timing_serializes_camel_case_fields() {
         let timing = RecordFinalizeTiming {
             queue_ms: 1.0,
-            worker_join_ms: 2.0,
-            audio_flush_ms: 3.0,
-            muxing_ms: 4.0,
-            validating_ms: 5.0,
-            saving_ms: 6.0,
+            worker_join_ms: Some(2.0),
+            audio_flush_ms: Some(3.0),
+            muxing_ms: Some(4.0),
+            validating_ms: Some(5.0),
+            saving_ms: Some(6.0),
             cleanup_ms: 7.0,
             cleanup_deferred: true,
             total_ms: 28.0,

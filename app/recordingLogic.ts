@@ -96,15 +96,34 @@ export function formatRecordingMeta(captureMode: string, encoder: string, audio:
   return [mode, formatRecordingEncoder(encoder), audioText].filter((part) => part.length > 0).join(" · ");
 }
 
+export interface RecordingCleanupWarning {
+  filePath: string;
+  message: string;
+}
+
+export interface RecordingCleanupStatus {
+  pending: boolean;
+  warnings: RecordingCleanupWarning[];
+}
+
+/** No idle polling. Continue only while a published recording still has cleanup. */
+export function consumeRecordingCleanupStatus(
+  status: RecordingCleanupStatus,
+  notify: (warning: RecordingCleanupWarning) => void,
+): boolean {
+  for (const warning of status.warnings) notify(warning);
+  return status.pending;
+}
+
 export interface RecordingFinalizeTimings {
-  totalMs?: number;
-  queueMs?: number;
-  workerJoinMs?: number;
-  audioFlushMs?: number;
-  muxingMs?: number;
-  validatingMs?: number;
-  savingMs?: number;
-  cleanupMs?: number;
+  totalMs?: number | null;
+  queueMs?: number | null;
+  workerJoinMs?: number | null;
+  audioFlushMs?: number | null;
+  muxingMs?: number | null;
+  validatingMs?: number | null;
+  savingMs?: number | null;
+  cleanupMs?: number | null;
   cleanupDeferred?: boolean;
 }
 
@@ -125,7 +144,7 @@ function formatElapsedMs(startAt: number | undefined, endAt: number | undefined)
   return `${Math.max(0, endAt - startAt).toFixed(1)}ms`;
 }
 
-function formatTimingMs(value: number | undefined): string {
+function formatTimingMs(value: number | null | undefined): string {
   return Number.isFinite(value) ? `${Math.max(0, value as number).toFixed(1)}ms` : "na";
 }
 
