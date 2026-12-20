@@ -742,6 +742,8 @@ test("video progress track keeps the track as the only hit target", () => {
     trackPointerEvents: "box-only",
     visualPointerEvents: "none",
     captureResponder: true,
+    stableTrackHost: true,
+    mouseFallbackOnAncestor: true,
   });
 });
 

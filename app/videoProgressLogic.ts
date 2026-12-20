@@ -6,5 +6,7 @@ export function createVideoProgressInteractionPolicy() {
     trackPointerEvents: VIDEO_PROGRESS_TRACK_POINTER_EVENTS,
     visualPointerEvents: VIDEO_PROGRESS_VISUAL_POINTER_EVENTS,
     captureResponder: true,
+    stableTrackHost: true,
+    mouseFallbackOnAncestor: true,
   } as const;
 }
