@@ -26,6 +26,7 @@ import {
 } from "./perspectiveLogic";
 import { t, tr } from "./i18n";
 import { captureTrackOriginPageX, trackXFromPointer } from "./pointerTrackLogic";
+import { createVideoProgressInteractionPolicy } from "./videoProgressLogic";
 import { getTheme, resolveDisabledControlColors } from "./theme";
 import {
   canApplyViewerOcrResult,
@@ -1748,9 +1749,14 @@ export function ViewerWindow() {
     },
   });
 
+  const canScrubViewerVideo = () => viewerVideoDuration() > 0 && !viewerVideoError();
+  const videoProgressPolicy = createVideoProgressInteractionPolicy();
   const videoProgressPan = PanResponder.create({
-    onStartShouldSetPanResponder: () => viewerVideoDuration() > 0 && !viewerVideoError(),
-    onMoveShouldSetPanResponder: () => viewerVideoDuration() > 0 && !viewerVideoError(),
+    // Capture at the track surface so a drag cannot be re-targeted to the knob/fill visual.
+    onStartShouldSetPanResponderCapture: canScrubViewerVideo,
+    onMoveShouldSetPanResponderCapture: canScrubViewerVideo,
+    onStartShouldSetPanResponder: canScrubViewerVideo,
+    onMoveShouldSetPanResponder: canScrubViewerVideo,
     onPanResponderGrant: (e) => {
       viewerVideoDragging = true;
       viewerVideoTrackOriginPageX = captureTrackOriginPageX(e);
@@ -1774,6 +1780,7 @@ export function ViewerWindow() {
       viewerVideoDragging = false;
       viewerVideoTrackOriginPageX = null;
     },
+    onPanResponderTerminationRequest: () => !viewerVideoDragging,
   });
 
   const rows = () => groupItemsIntoRows(galleryItems(), gridCols());
@@ -3287,7 +3294,7 @@ export function ViewerWindow() {
                         justifyContent: "center",
                         cursor: "pointer",
                         // NSH reports locationX relative to the hit target; keep visuals out of hit testing.
-                        pointerEvents: "box-only",
+                        pointerEvents: videoProgressPolicy.trackPointerEvents,
                       }}
                     >
                       <View
@@ -3296,9 +3303,10 @@ export function ViewerWindow() {
                           borderRadius: 2,
                           backgroundColor: V.borderHairline,
                           overflow: "hidden",
+                          pointerEvents: videoProgressPolicy.visualPointerEvents,
                         }}
                       >
-                        <View style={{ width: fillWidth, height: 4, backgroundColor: V.violetTint }} />
+                        <View style={{ width: fillWidth, height: 4, backgroundColor: V.violetTint, pointerEvents: videoProgressPolicy.visualPointerEvents }} />
                       </View>
                       <View
                         style={{
@@ -3308,6 +3316,7 @@ export function ViewerWindow() {
                           height: 10,
                           borderRadius: 5,
                           backgroundColor: V.textOnAccent,
+                          pointerEvents: videoProgressPolicy.visualPointerEvents,
                         }}
                       />
                     </View>

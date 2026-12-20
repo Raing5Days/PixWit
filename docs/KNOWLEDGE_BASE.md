@@ -56,10 +56,11 @@
 - **必须遵守**：
   - 拖拽舞台应保持为稳定命中目标，内部随变换移动的视觉层设 `pointerEvents: "none"`；
   - 可点击控件与 `PanResponder` 抓手必须拆成兄弟节点，不能嵌套在同一个手势响应者内；
-  - 进度条/选区等外层交互层需要 `pointerEvents: "box-only"`，统一按轨道/舞台坐标映射；
+  - 进度条/选区等外层交互层需要 `pointerEvents: "box-only"`，统一按轨道/舞台坐标映射；轨道、填充、滑块等所有视觉子层都必须显式 `pointerEvents: "none"`，不能只依赖父级 `box-only`；
+  - 关键拖拽轨道应在 capture 阶段接管开始/移动事件，避免 NSH 把手势重新分派给视觉子层或相邻控件；
   - overlay 需显式声明 `pointerEvents`、`focusable`、`activate`、`closeOnEscape`，不能依赖默认值。
-- **回归防护**：窗口配置纯模块断言；进度条轨道坐标映射测试；拖拽 surface 坐标回归测试；时间线胶片条命中穿透与轨道 `box-only` 检查。
-- **证据**：Issue #1（进度条），Issue #24（查看器拖拽），知识库 §1.2 选区遮罩；Issue #20/#21（PR #32，轨道外层 `pointerEvents: "box-only"` + 胶片条/缩略图 `pointerEvents: "none"`，避免拖动中命中缩略图导致坐标退化），`nsh test` 130/130，待实机验收。
+- **回归防护**：窗口配置纯模块断言；进度条轨道坐标映射测试；拖拽 surface 坐标回归测试；时间线胶片条命中穿透与轨道 `box-only` 检查；进度条父层/视觉层 pointer policy 契约测试。
+- **证据**：Issue #1（进度条），Issue #24（查看器拖拽），知识库 §1.2 选区遮罩；Issue #20/#21（PR #32，轨道外层 `pointerEvents: "box-only"` + 胶片条/缩略图 `pointerEvents: "none"`，避免拖动中命中缩略图导致坐标退化）。PR #32 对视频进度条只补了父层 `box-only`，用户实机仍反馈无法拖动；后续补齐视频轨道/填充/滑块 `pointerEvents: "none"` 与 capture responder，并新增 `videoProgressLogic` 契约测试，`nsh test` 131/131，待实机验收。
 
 ### KB-03 UI 线程禁止同步执行跨进程或重计算任务
 
