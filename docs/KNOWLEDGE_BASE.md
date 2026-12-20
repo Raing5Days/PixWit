@@ -134,9 +134,10 @@
   - 输出先写 `.pixwit-tmp/<stamp>/recording.mp4`，封装后做容器校验，再同卷原子 rename 为最终 `rec_*.mp4`；失败/取消清理 staging，启动清理残留；
   - `stop_recording` 先冻结时钟并置停止标志立即返回，封装/校验/保存全部后台线程 + 前端轮询；
   - 退出路径有同步等待收尾；任何优化不得回退原子落盘与失败清理语义；
-  - 性能回归必须分段记录 `muxing → validating → saving → done` 耗时后再判断瓶颈。
-- **回归防护**：共享时钟/帧音对齐单测、临时命名/原子替换/失败清理单测、退出同步测试；实机录屏与停止响应验收。
-- **证据**：#3（实机通过），#26（停止后收尾变慢，待分段测量）。
+  - 性能回归必须分段记录 `worker_join/audio_flush → muxing → validating → saving → done` 耗时后再判断瓶颈；阶段耗时通过 `RecordFinalizeStatus.timings` 和 `%LOCALAPPDATA%\PixWit\viewer_launch.log` 留存。
+  - 停止已通过同一个 stop flag 唤醒音视频线程后，视频 worker join 与 WASAPI flush 应并行完成；不要再新建仅用于等待的顺序线程，`audio_flush_ms` 只能计 WASAPI flush/join 自身。成功原子提升后可以让 UI 先确认有效最终路径，再异步清理该次 staging；以 pending-cleanup 屏障保护下一次录制、启动残留清理与进程退出，且绝不删除共享 `.pixwit-tmp` 根目录。启动残留清理判断空闲状态时不得要求本进程曾有 finalize result。清理失败要保留已保存文件的成功状态并明确报告残留；失败封装仍同步 join/flush 后清理 staging。
+- **回归防护**：共享时钟/帧音对齐单测、临时命名/原子替换/失败清理单测、启动残留清理空闲门槛、退出同步等待、finalize timing 序列化测试；实机录屏与停止响应验收。
+- **证据**：#3（实机通过）；#26（阶段计时、并行尾部等待、结构化 MP4 校验和成功后延迟清理已实现，`nsh check` 通过，`nsh test` 138/138；容器校验单项有本机基准，完整停录阶段仍待实机录制对比并回填）。
 
 ### KB-09 文件关联在开发宿主与正式版走不同路径
 

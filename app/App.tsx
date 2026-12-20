@@ -72,7 +72,11 @@ import {
   createStickyWindowOptions,
   createViewerWindowOptions,
 } from "./windowOptions";
-import { formatRecordingMeta, physicalRectToLogicalRect } from "./recordingLogic";
+import {
+  formatRecordingFinalizeUiLog,
+  formatRecordingMeta,
+  physicalRectToLogicalRect,
+} from "./recordingLogic";
 import { cleanupEditorSession } from "./MediaEditor";
 import {
   focusSettingsRoot,
@@ -197,12 +201,25 @@ interface RecordStatusResult {
   message: string;
 }
 
+interface RecordFinalizeTiming {
+  queueMs?: number;
+  workerJoinMs?: number;
+  audioFlushMs?: number;
+  muxingMs?: number;
+  validatingMs?: number;
+  savingMs?: number;
+  cleanupMs?: number;
+  cleanupDeferred?: boolean;
+  totalMs?: number;
+}
+
 interface RecordFinalizeStatus {
   active: boolean;
   done: boolean;
   stage?: string;
   error?: string | null;
   result: RecordStatusResult | null;
+  timings?: RecordFinalizeTiming | null;
 }
 
 interface UiProbeResult {
@@ -376,6 +393,8 @@ const toastMessage = signal<string | null>(null);
 let recPollTimer: number | undefined;
 let recFinalizeTimer: number | undefined;
 let recFinalizeHideTimer: number | undefined;
+let recFinalizeRequestAt: number | undefined;
+let recFinalizeResponseAt: number | undefined;
 let recWindowLogicalRect: { x: number; y: number; width: number; height: number } | null = null;
 let recFrameBlinkTimer: number | undefined;
 let scrollStatusPollTimer: number | undefined;
@@ -1090,6 +1109,8 @@ function stopRecordFinalizePoll() {
   recFinalizeActive.set(false);
   recFinalizeStage.set("");
   recFinalizeMessage.set("");
+  recFinalizeRequestAt = undefined;
+  recFinalizeResponseAt = undefined;
 }
 
 function ensureFinalizeBarVisible() {
@@ -1109,12 +1130,16 @@ function closeFinalizeBarLater(delayMs: number) {
       Window.get("recording-bar")?.close();
       recFinalizeActive.set(false);
       recFinalizeMessage.set("");
+      recFinalizeRequestAt = undefined;
+      recFinalizeResponseAt = undefined;
     }
   }, delayMs);
 }
 
-function startRecordFinalizePoll(fallbackPath: string) {
+function startRecordFinalizePoll(fallbackPath: string, requestAt: number, responseAt: number) {
   stopRecordFinalizePoll();
+  recFinalizeRequestAt = requestAt;
+  recFinalizeResponseAt = responseAt;
   recFinalizeActive.set(true);
   recFinalizeStage.set("正在处理录屏…");
   recFinalizeMessage.set("");
@@ -1142,13 +1167,27 @@ function startRecordFinalizePoll(fallbackPath: string) {
                   : "正在处理录屏…";
       recFinalizeStage.set(stageLabel);
       statusHint.set(stageLabel);
-      ensureFinalizeBarVisible();
-      recFinalizeTimer = setTimeout(tick, 100);
+      recFinalizeTimer = setTimeout(tick, 80);
       return;
     }
     recFinalizeTimer = undefined;
     if (poll.done && poll.result) {
+      const uiDoneAt = performance.now();
       const path = poll.result.filePath || fallbackPath;
+      const outcome = poll.result.ok && Boolean(path) ? "success" : "failure";
+      PixWitCore.logViewerEvent(
+        formatRecordingFinalizeUiLog({
+          outcome,
+          requestAt: recFinalizeRequestAt,
+          responseAt: recFinalizeResponseAt,
+          uiDoneAt,
+          timings: poll.timings,
+          nativeError: poll.error,
+          nativeResult: poll.result.message,
+        }),
+      );
+      recFinalizeRequestAt = undefined;
+      recFinalizeResponseAt = undefined;
       if (poll.result.ok && path) {
         const msg = poll.result.message || "录屏已保存";
         lastRecordedVideoPath.set(path);
@@ -1157,9 +1196,11 @@ function startRecordFinalizePoll(fallbackPath: string) {
         recFinalizeMessage.set(msg);
         ensureFinalizeBarVisible();
         notifyRecordingDone("PixWit 录屏已保存", msg);
-        PixWitCore.revealImageFile(path);
-        syncTrayMenu();
-        closeFinalizeBarLater(1800);
+        closeFinalizeBarLater(900);
+        setTimeout(() => {
+          PixWitCore.revealImageFile(path);
+          syncTrayMenu();
+        }, 0);
       } else {
         const msg = poll.result.message || "录屏保存失败，已清理临时文件";
         statusHint.set(msg);
@@ -1179,9 +1220,11 @@ function startRecordFinalizePoll(fallbackPath: string) {
     recFinalizeStage.set("录屏保存状态未知");
     recFinalizeMessage.set(errMsg);
     notifyRecordingDone("PixWit 录屏状态未知", errMsg);
+    recFinalizeRequestAt = undefined;
+    recFinalizeResponseAt = undefined;
     closeFinalizeBarLater(2200);
   };
-  recFinalizeTimer = setTimeout(tick, 60);
+  recFinalizeTimer = setTimeout(tick, 20);
 }
 
 function startRecordingTimer() {
@@ -1777,15 +1820,12 @@ function initDesktopIntegrations() {
 
   Application.on("quit", () => {
     cleanupEditorSession(true);
-    const hasPendingRecording = recState().recording || recFinalizeTimer !== undefined;
     stopRecordFinalizePoll();
     if (recPollTimer !== undefined) {
       clearInterval(recPollTimer);
       recPollTimer = undefined;
     }
-    if (hasPendingRecording) {
-      PixWitCore.stopRecordingBlocking();
-    }
+    PixWitCore.stopRecordingBlocking();
     stopScrollStatusPoller();
     PixWitCore.cancelScrollCapture();
     if (pendingOpenTimer !== undefined) {
@@ -4113,6 +4153,7 @@ function RecordingBarView() {
                     clearInterval(recPollTimer);
                     recPollTimer = undefined;
                   }
+                  const requestAt = performance.now();
                   const res = parseJson<RecordStatusResult>(PixWitCore.stopRecording(), {
                     ok: false,
                     recording: false,
@@ -4129,9 +4170,18 @@ function RecordingBarView() {
                   showCapsule();
                   if (res.ok) {
                     statusHint.set(res.message || tr("正在保存录屏…", "Saving recording..."));
-                    startRecordFinalizePoll(res.filePath || "");
+                    startRecordFinalizePoll(res.filePath || "", requestAt, performance.now());
                   } else {
                     statusHint.set(res.message);
+                    PixWitCore.logViewerEvent(
+                      formatRecordingFinalizeUiLog({
+                        outcome: "failure",
+                        requestAt,
+                        responseAt: performance.now(),
+                        uiDoneAt: performance.now(),
+                        nativeResult: res.message,
+                      }),
+                    );
                     closeRecordingWindows(false);
                     notifyRecordingDone(tr("PixWit 录屏停止失败", "PixWit recording stop failed"), res.message || tr("停止录屏失败", "Failed to stop recording"));
                   }

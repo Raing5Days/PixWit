@@ -34,12 +34,27 @@ pub struct RecordStatusResult {
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct RecordFinalizeTiming {
+    pub queue_ms: f64,
+    pub worker_join_ms: f64,
+    pub audio_flush_ms: f64,
+    pub muxing_ms: f64,
+    pub validating_ms: f64,
+    pub saving_ms: f64,
+    pub cleanup_ms: f64,
+    pub cleanup_deferred: bool,
+    pub total_ms: f64,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RecordFinalizeStatus {
     pub active: bool,
     pub done: bool,
     pub stage: String,
     pub error: Option<String>,
     pub result: Option<RecordStatusResult>,
+    pub timings: Option<RecordFinalizeTiming>,
 }
 
 #[derive(Clone, Serialize)]
@@ -338,17 +353,101 @@ struct ActiveRecorder {
     work_path: PathBuf,
     stop_flag: Arc<AtomicBool>,
     clock: Arc<crate::recording_clock::RecordingClock>,
-    worker: Option<JoinHandle<()>>,
+    worker: Option<JoinHandle<bool>>,
     audio: Option<crate::wasapi_audio::AudioSession>,
     capture_mode: String,
     encoder: String,
     audio_label: String,
+    cleanup_on_drop: bool,
 }
 
 struct FinalizeState {
     active: bool,
     stage: String,
     result: Option<RecordStatusResult>,
+    timings: Option<RecordFinalizeTiming>,
+    pending_cleanup: usize,
+    final_log_pending: bool,
+}
+
+struct FinalizeOutcome {
+    result: RecordStatusResult,
+    timings: RecordFinalizeTiming,
+    cleanup_stage: Option<PathBuf>,
+}
+
+fn finalize_published(state: &FinalizeState) -> bool {
+    !state.active && state.result.is_some()
+}
+
+fn finalize_drained(state: &FinalizeState) -> bool {
+    finalize_published(state) && state.pending_cleanup == 0 && !state.final_log_pending
+}
+
+fn finalize_idle(state: &FinalizeState) -> bool {
+    !state.active && state.pending_cleanup == 0 && !state.final_log_pending
+}
+
+fn finalize_in_flight(state: &FinalizeState) -> bool {
+    state.active || state.pending_cleanup != 0 || state.final_log_pending
+}
+
+impl Drop for ActiveRecorder {
+    fn drop(&mut self) {
+        if !self.cleanup_on_drop {
+            return;
+        }
+        self.stop_flag.store(true, Ordering::Relaxed);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+        if let Some(audio) = self.audio.take() {
+            let _ = audio.stop();
+        }
+        let _ = cleanup_recording_stage(&self.stage_dir);
+    }
+}
+
+struct FinalizePanicGuard(Option<ActiveRecorder>);
+
+struct AudioJoinGuard {
+    holder: Arc<Mutex<Option<crate::wasapi_audio::AudioSession>>>,
+    handle: Option<JoinHandle<(Option<PathBuf>, f64)>>,
+}
+
+impl AudioJoinGuard {
+    fn join(mut self) -> (Option<PathBuf>, f64) {
+        self.handle
+            .take()
+            .and_then(|handle| handle.join().ok())
+            .unwrap_or((None, 0.0))
+    }
+}
+
+impl Drop for AudioJoinGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        } else if let Ok(mut slot) = self.holder.lock() {
+            if let Some(audio) = slot.take() {
+                let _ = audio.stop();
+            }
+        }
+    }
+}
+
+impl Drop for FinalizePanicGuard {
+    fn drop(&mut self) {
+        let Some(mut rec) = self.0.take() else { return; };
+        rec.stop_flag.store(true, Ordering::Relaxed);
+        if let Some(worker) = rec.worker.take() {
+            let _ = worker.join();
+        }
+        if let Some(audio) = rec.audio.take() {
+            let _ = audio.stop();
+        }
+        let _ = cleanup_recording_stage(&rec.stage_dir);
+    }
 }
 
 pub const RECORD_STAGING_DIR_NAME: &str = ".pixwit-tmp";
@@ -371,6 +470,9 @@ fn finalize_slot() -> &'static (Mutex<FinalizeState>, Condvar) {
                 active: false,
                 stage: "idle".to_owned(),
                 result: None,
+                timings: None,
+                pending_cleanup: 0,
+                final_log_pending: false,
             }),
             Condvar::new(),
         )
@@ -409,58 +511,96 @@ fn create_recording_stage_dir(out_dir: &Path, stamp: &str) -> Result<PathBuf, St
     Err("录屏暂存目录冲突过多".to_owned())
 }
 
-/// Streaming integrity check for an ffmpeg MP4: non-trivial size plus an
-/// `ftyp` box header near the start and a `moov` marker somewhere in the
-/// container. Scans 64 KiB windows with a 3-byte overlap so large recordings
-/// are validated without loading the whole file into memory.
+/// Validates the top-level MP4 boxes without scanning media payloads. Every
+/// header and boundary is checked, including boxes after an early `moov`.
 pub fn validate_mp4_container(path: &Path) -> Result<u64, String> {
     use std::io::{Read, Seek, SeekFrom};
-    let meta = fs::metadata(path).map_err(|e| format!("录屏临时文件不存在: {e}"))?;
-    let len = meta.len();
-    if len < 64 {
+    let len = fs::metadata(path).map_err(|e| format!("录屏临时文件不存在: {e}"))?.len();
+    if len < 32 {
         return Err(format!("录屏临时文件过小（{len} B），判定为未完成"));
     }
     let mut file = fs::File::open(path).map_err(|e| format!("读取录屏临时文件失败: {e}"))?;
-    let mut head = [0u8; 64];
-    file.read_exact(&mut head)
-        .map_err(|e| format!("读取录屏文件头失败: {e}"))?;
-    let head_ok = head.windows(4).any(|w| w == b"ftyp");
-    if !head_ok {
-        return Err("录屏临时文件缺少 MP4 ftyp 头".to_owned());
-    }
-    file.seek(SeekFrom::Start(0))
-        .map_err(|e| format!("定位录屏临时文件失败: {e}"))?;
+    let mut header = [0u8; 16];
+    let mut offset = 0u64;
+    let mut box_index = 0usize;
+    let mut has_mdat = false;
+    let mut has_moov = false;
+    let mut moov_has_mvhd = false;
+    let mut moov_has_trak = false;
 
-    const WINDOW: usize = 64 * 1024;
-    let mut buf = vec![0u8; WINDOW];
-    let mut carry = [0u8; 3];
-    let mut carry_len = 0usize;
-    let mut moov_ok = false;
-    loop {
-        let n = file
-            .read(&mut buf)
-            .map_err(|e| format!("扫描录屏临时文件失败: {e}"))?;
-        if n == 0 {
-            break;
+    while offset < len {
+        if len - offset < 8 {
+            return Err("录屏 MP4 尾部不足一个 box 头".to_owned());
         }
-        // Check carry + current window for the `moov` box marker.
-        let mut probe = Vec::with_capacity(carry_len + n);
-        probe.extend_from_slice(&carry[..carry_len]);
-        probe.extend_from_slice(&buf[..n]);
-        if probe.windows(4).any(|w| w == b"moov") {
-            moov_ok = true;
-            break;
-        }
-        if probe.len() >= 3 {
-            carry.copy_from_slice(&probe[probe.len() - 3..]);
-            carry_len = 3;
+        file.seek(SeekFrom::Start(offset)).map_err(|e| format!("定位录屏 box 失败: {e}"))?;
+        file.read_exact(&mut header[..8]).map_err(|e| format!("读取录屏 box 头失败: {e}"))?;
+        let size32 = u32::from_be_bytes(header[..4].try_into().unwrap()) as u64;
+        let kind = header[4..8].to_owned();
+        let (header_size, box_size) = if size32 == 1 {
+            if len - offset < 16 {
+                return Err("录屏 MP4 扩展 box 头被截断".to_owned());
+            }
+            file.read_exact(&mut header[8..16]).map_err(|e| format!("读取录屏扩展 box 头失败: {e}"))?;
+            (16u64, u64::from_be_bytes(header[8..16].try_into().unwrap()))
+        } else if size32 == 0 {
+            (8u64, len - offset)
         } else {
-            carry[..probe.len()].copy_from_slice(&probe);
-            carry_len = probe.len();
+            (8u64, size32)
+        };
+        if box_size < header_size || box_size > len - offset {
+            return Err(format!("录屏 MP4 box 边界无效（索引 {box_index}）"));
         }
+        let payload_size = box_size - header_size;
+        if box_index == 0 {
+            if kind != b"ftyp" || payload_size < 8 || (payload_size - 8) % 4 != 0 {
+                return Err("录屏临时文件缺少有效的 MP4 ftyp 头".to_owned());
+            }
+            // major_brand plus minor_version must be present; this rejects an
+            // empty marker while avoiding a scan of compatible brands.
+            file.seek(SeekFrom::Start(offset + header_size)).map_err(|e| format!("定位 ftyp 失败: {e}"))?;
+            file.read_exact(&mut header[..8]).map_err(|e| format!("读取 ftyp 内容失败: {e}"))?;
+            if !header[..4].iter().any(|b| b.is_ascii_alphanumeric()) {
+                return Err("录屏临时文件的 ftyp brand 无效".to_owned());
+            }
+        }
+        if kind == b"mdat" && payload_size > 0 {
+            has_mdat = true;
+        } else if kind == b"moov" && payload_size > 0 {
+            has_moov = true;
+            let end = offset + box_size;
+            let mut child = offset + header_size;
+            while child < end {
+                if end - child < 8 {
+                    return Err("录屏 MP4 moov 子 box 被截断".to_owned());
+                }
+                file.seek(SeekFrom::Start(child)).map_err(|e| format!("定位 moov 子 box 失败: {e}"))?;
+                file.read_exact(&mut header[..8]).map_err(|e| format!("读取 moov 子 box 失败: {e}"))?;
+                let child_size32 = u32::from_be_bytes(header[..4].try_into().unwrap()) as u64;
+                let (child_header, child_len) = if child_size32 == 1 {
+                    if end - child < 16 {
+                        return Err("录屏 MP4 扩展 moov 子 box 被截断".to_owned());
+                    }
+                    file.read_exact(&mut header[8..16])
+                        .map_err(|e| format!("读取 moov 扩展头失败: {e}"))?;
+                    (16u64, u64::from_be_bytes(header[8..16].try_into().unwrap()))
+                } else if child_size32 == 0 {
+                    // A child size=0 is legal only as the final child of moov.
+                    (8u64, end - child)
+                } else {
+                    (8u64, child_size32)
+                };
+                if child_len < child_header || child_len > end - child { return Err("录屏 MP4 moov 子 box 边界无效".to_owned()); }
+                if &header[4..8] == b"mvhd" && child_len > child_header { moov_has_mvhd = true; }
+                if &header[4..8] == b"trak" && child_len > child_header { moov_has_trak = true; }
+                child += child_len;
+            }
+        }
+        offset += box_size;
+        box_index += 1;
     }
-    if !moov_ok {
-        return Err("录屏临时文件缺少 MP4 moov 索引（可能未完成封装）".to_owned());
+    if !has_mdat { return Err("录屏临时文件缺少非空 mdat".to_owned()); }
+    if !has_moov || !moov_has_mvhd || !moov_has_trak {
+        return Err("录屏临时文件缺少有效 moov（需要 mvhd 和 trak）".to_owned());
     }
     Ok(len)
 }
@@ -524,12 +664,13 @@ pub fn promote_staged_file(staged: &Path, final_path: &Path) -> Result<(), Strin
     }
 }
 
-/// Removes a recording staging directory and prunes the staging root when it
-/// becomes empty. Never touches final user recordings.
-pub fn cleanup_recording_stage(stage_dir: &Path) {
-    let _ = fs::remove_dir_all(stage_dir);
-    if let Some(root) = stage_dir.parent() {
-        let _ = fs::remove_dir(root);
+/// Removes only this recording's staging directory. The shared staging root is
+/// intentionally never pruned because another recording may be creating a child.
+pub fn cleanup_recording_stage(stage_dir: &Path) -> Result<(), String> {
+    match fs::remove_dir_all(stage_dir) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("删除录屏暂存目录失败: {e}")),
     }
 }
 
@@ -577,12 +718,17 @@ pub fn format_disk_bytes(bytes: u64) -> String {
 /// the dedicated `.pixwit-tmp` directory is touched; user-visible recordings
 /// in `Videos/PixWit` are never deleted.
 pub fn cleanup_stale_recording_temps() -> usize {
-    if recorder_slot().lock().map(|g| g.is_some()).unwrap_or(true) {
-        return 0;
-    }
-    if finalize_slot().0.lock().map(|s| s.active).unwrap_or(true) {
-        return 0;
-    }
+    let recorder_guard = match recorder_slot().lock() {
+        Ok(guard) if guard.is_none() => guard,
+        _ => return 0,
+    };
+    let finalize_guard = match finalize_slot().0.lock() {
+        Ok(guard) if finalize_idle(&guard) => guard,
+        _ => return 0,
+    };
+    // Keep both guards through cleanup. start_recording takes them in the same
+    // order, so a new staging directory cannot be created after the idle check
+    // and then removed as if it were stale.
     let root = recording_staging_root();
     let mut removed = 0usize;
     if let Ok(entries) = fs::read_dir(&root) {
@@ -598,6 +744,8 @@ pub fn cleanup_stale_recording_temps() -> usize {
             }
         }
     }
+    drop(finalize_guard);
+    drop(recorder_guard);
     removed
 }
 
@@ -1549,12 +1697,14 @@ pub fn start_recording(
     {
         let (fmu, _) = finalize_slot();
         if let Ok(mut state) = fmu.lock() {
-            if state.active {
+            if state.active || state.pending_cleanup != 0 || state.final_log_pending {
                 return empty_status(false, "上一段录屏正在保存，请稍候".to_owned());
             }
             state.active = false;
             state.stage = "idle".to_owned();
             state.result = None;
+            state.timings = None;
+            state.final_log_pending = false;
         }
     }
 
@@ -1784,12 +1934,12 @@ pub fn start_recording(
                 }
             }
         }
-        let _ = pipe_ok;
         if let Some(h) = fx_thread {
             let _ = h.join();
         }
         drop(stdin);
-        let _ = child.wait();
+        let encoder_ok = child.wait().map(|status| status.success()).unwrap_or(false);
+        pipe_ok && encoder_ok
     });
 
     let capture_mode = mode_rx
@@ -1809,6 +1959,7 @@ pub fn start_recording(
         capture_mode: capture_mode.clone(),
         encoder: encoder.clone(),
         audio_label: audio_label.clone(),
+        cleanup_on_drop: true,
     });
 
     RecordStatusResult {
@@ -1923,6 +2074,7 @@ pub fn poll_recording_finalize() -> RecordFinalizeStatus {
             stage: "failed".to_owned(),
             error: Some("录屏保存状态锁异常".to_owned()),
             result: None,
+            timings: None,
         };
     };
     let result = if state.active {
@@ -1936,10 +2088,11 @@ pub fn poll_recording_finalize() -> RecordFinalizeStatus {
         .map(|r| r.message.clone());
     RecordFinalizeStatus {
         active: state.active,
-        done: !state.active && result.is_some(),
+        done: finalize_published(&state) && result.is_some(),
         stage: state.stage.clone(),
         error,
         result,
+        timings: state.timings.clone(),
     }
 }
 
@@ -1950,10 +2103,33 @@ fn set_finalize_stage(stage: &str) {
     }
 }
 
-fn finalize_active_recorder(mut rec: ActiveRecorder, elapsed_sec: u64) -> RecordStatusResult {
-    let fail = |rec: &ActiveRecorder, msg: String| {
-        cleanup_recording_stage(&rec.stage_dir);
-        RecordStatusResult {
+fn finalize_failure(rec: &ActiveRecorder, elapsed_sec: u64, msg: String, mut timings: RecordFinalizeTiming) -> FinalizeOutcome {
+    let cleanup_started = Instant::now();
+    if let Err(cleanup_err) = cleanup_recording_stage(&rec.stage_dir) {
+        timings.cleanup_deferred = false;
+        timings.cleanup_ms = cleanup_started.elapsed().as_secs_f64() * 1000.0;
+        timings.total_ms += timings.cleanup_ms;
+        return FinalizeOutcome {
+            result: RecordStatusResult {
+                ok: false,
+                recording: false,
+                paused: false,
+                elapsed_sec,
+                file_path: String::new(),
+                capture_mode: rec.capture_mode.clone(),
+                encoder: rec.encoder.clone(),
+                audio: rec.audio_label.clone(),
+                message: format!("{msg}；{cleanup_err}"),
+            },
+            timings,
+            cleanup_stage: None,
+        };
+    }
+    timings.cleanup_ms = cleanup_started.elapsed().as_secs_f64() * 1000.0;
+    timings.cleanup_deferred = false;
+    timings.total_ms += timings.cleanup_ms;
+    FinalizeOutcome {
+        result: RecordStatusResult {
             ok: false,
             recording: false,
             paused: false,
@@ -1963,14 +2139,75 @@ fn finalize_active_recorder(mut rec: ActiveRecorder, elapsed_sec: u64) -> Record
             encoder: rec.encoder.clone(),
             audio: rec.audio_label.clone(),
             message: msg,
-        }
+        },
+        timings,
+        cleanup_stage: None,
+    }
+}
+
+fn finalize_active_recorder(
+    mut rec: ActiveRecorder,
+    elapsed_sec: u64,
+    requested_at: Instant,
+) -> FinalizeOutcome {
+    let mut timings = RecordFinalizeTiming {
+        queue_ms: requested_at.elapsed().as_secs_f64() * 1000.0,
+        worker_join_ms: 0.0,
+        audio_flush_ms: 0.0,
+        muxing_ms: 0.0,
+        validating_ms: 0.0,
+        saving_ms: 0.0,
+        cleanup_ms: 0.0,
+        cleanup_deferred: false,
+        total_ms: 0.0,
     };
 
     rec.stop_flag.store(true, Ordering::Relaxed);
-    if let Some(worker) = rec.worker.take() {
-        let _ = worker.join();
+    let audio_holder = Arc::new(Mutex::new(rec.audio.take()));
+    let audio_for_join = Arc::clone(&audio_holder);
+    let audio_join = thread::Builder::new()
+        .name("pixwit-audio-flush".to_owned())
+        .spawn(move || {
+            let started = Instant::now();
+            let wav = audio_for_join
+                .lock()
+                .ok()
+                .and_then(|mut slot| slot.take())
+                .and_then(|audio| audio.stop());
+            (wav, started.elapsed().as_secs_f64() * 1000.0)
+        });
+    let mut audio_guard = audio_join.ok().map(|handle| AudioJoinGuard {
+        holder: Arc::clone(&audio_holder),
+        handle: Some(handle),
+    });
+    let worker_started = Instant::now();
+    let worker_ok = rec
+        .worker
+        .take()
+        .map(|worker| worker.join().unwrap_or(false))
+        .unwrap_or(false);
+    timings.worker_join_ms = worker_started.elapsed().as_secs_f64() * 1000.0;
+    let audio_started = Instant::now();
+    let audio_wav = match audio_guard.take() {
+        Some(guard) => {
+            let (wav, flush_ms) = guard.join();
+            timings.audio_flush_ms = flush_ms;
+            wav
+        }
+        None => {
+            let wav = audio_holder
+                .lock()
+                .ok()
+                .and_then(|mut slot| slot.take())
+                .and_then(|audio| audio.stop());
+            timings.audio_flush_ms = audio_started.elapsed().as_secs_f64() * 1000.0;
+            wav
+        }
+    };
+    if !worker_ok {
+        timings.total_ms = requested_at.elapsed().as_secs_f64() * 1000.0;
+        return finalize_failure(&rec, elapsed_sec, "录屏编码器未正常完成，已清理临时文件".to_owned(), timings);
     }
-    let audio_wav = rec.audio.take().and_then(|s| s.stop());
 
     let mut message = "录屏已保存".to_owned();
     let mut staged_video = rec.work_path.clone();
@@ -1981,17 +2218,22 @@ fn finalize_active_recorder(mut rec: ActiveRecorder, elapsed_sec: u64) -> Record
         if wav_has_data {
             set_finalize_stage("muxing");
             let muxed = rec.stage_dir.join("muxed.mp4");
+            let mux_started = Instant::now();
             match mux_audio_to_file(&rec.work_path, &wav, &muxed) {
                 Ok(true) => {
                     staged_video = muxed;
                     message = "录屏已保存（已合并音频）".to_owned();
                 }
-                Ok(false) => message = "录屏已保存（未捕获到有效音频）".to_owned(),
+                Ok(false) => {
+                    mux_failed = true;
+                    message = "录屏已保存（音频合并失败，保留纯视频）".to_owned();
+                }
                 Err(_) => {
                     mux_failed = true;
                     message = "录屏已保存（音频合并失败，保留纯视频）".to_owned();
                 }
             }
+            timings.muxing_ms = mux_started.elapsed().as_secs_f64() * 1000.0;
         } else {
             message = "录屏已保存（未捕获到音频）".to_owned();
         }
@@ -1999,11 +2241,16 @@ fn finalize_active_recorder(mut rec: ActiveRecorder, elapsed_sec: u64) -> Record
     }
 
     set_finalize_stage("validating");
+    let validating_started = Instant::now();
     if let Err(err) = validate_mp4_container(&staged_video) {
-        return fail(&rec, format!("录屏校验失败，已清理临时文件：{err}"));
+        timings.validating_ms = validating_started.elapsed().as_secs_f64() * 1000.0;
+        timings.total_ms = requested_at.elapsed().as_secs_f64() * 1000.0;
+        return finalize_failure(&rec, elapsed_sec, format!("录屏校验失败，已清理临时文件：{err}"), timings);
     }
+    timings.validating_ms = validating_started.elapsed().as_secs_f64() * 1000.0;
 
     set_finalize_stage("saving");
+    let saving_started = Instant::now();
     let desired = PathBuf::from(&rec.file_path);
     let parent = desired
         .parent()
@@ -2013,69 +2260,189 @@ fn finalize_active_recorder(mut rec: ActiveRecorder, elapsed_sec: u64) -> Record
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("rec");
-    // Re-check collisions right before atomic promotion so an existing final
-    // recording is never overwritten by a concurrent/previous session.
     let final_path = if desired.exists() {
         next_unique_recording_path(&parent, stem)
     } else {
         desired
     };
     if let Err(e) = promote_staged_file(&staged_video, &final_path) {
-        return fail(&rec, format!("录屏落盘失败（{e}），已清理临时文件"));
+        timings.saving_ms = saving_started.elapsed().as_secs_f64() * 1000.0;
+        timings.total_ms = requested_at.elapsed().as_secs_f64() * 1000.0;
+        return finalize_failure(&rec, elapsed_sec, format!("录屏落盘失败（{e}），已清理临时文件"), timings);
     }
+    timings.saving_ms = saving_started.elapsed().as_secs_f64() * 1000.0;
     let final_str = final_path.to_string_lossy().into_owned();
-    cleanup_recording_stage(&rec.stage_dir);
     if mux_failed {
         message = "录屏已保存（音频合并失败，保留纯视频）".to_owned();
     }
+    timings.cleanup_deferred = true;
+    timings.total_ms = requested_at.elapsed().as_secs_f64() * 1000.0;
+    rec.cleanup_on_drop = false;
 
-    RecordStatusResult {
-        ok: true,
-        recording: false,
-        paused: false,
-        elapsed_sec,
-        file_path: final_str,
-        capture_mode: rec.capture_mode,
-        encoder: rec.encoder,
-        audio: rec.audio_label,
-        message,
+    FinalizeOutcome {
+        result: RecordStatusResult {
+            ok: true,
+            recording: false,
+            paused: false,
+            elapsed_sec,
+            file_path: final_str,
+            capture_mode: rec.capture_mode.clone(),
+            encoder: rec.encoder.clone(),
+            audio: rec.audio_label.clone(),
+            message,
+        },
+        timings,
+        cleanup_stage: Some(rec.stage_dir.clone()),
     }
 }
 
-fn finalize_guarded(rec: ActiveRecorder, elapsed_sec: u64) -> RecordStatusResult {
+fn finalize_guarded(rec: ActiveRecorder, elapsed_sec: u64, requested_at: Instant) -> FinalizeOutcome {
     use std::panic::AssertUnwindSafe;
     let stage_dir = rec.stage_dir.clone();
     let capture_mode = rec.capture_mode.clone();
     let encoder = rec.encoder.clone();
     let audio = rec.audio_label.clone();
+    let mut guard = FinalizePanicGuard(Some(rec));
     match std::panic::catch_unwind(AssertUnwindSafe(|| {
-        finalize_active_recorder(rec, elapsed_sec)
+        let rec = guard.0.take().expect("finalize recorder guard");
+        finalize_active_recorder(rec, elapsed_sec, requested_at)
     })) {
-        Ok(result) => result,
+        Ok(outcome) => outcome,
         Err(_) => {
-            cleanup_recording_stage(&stage_dir);
-            RecordStatusResult {
-                ok: false,
-                recording: false,
-                paused: false,
-                elapsed_sec,
-                file_path: String::new(),
-                capture_mode,
-                encoder,
-                audio,
-                message: "录屏封装异常中止，已清理临时文件".to_owned(),
+            let cleanup_started = Instant::now();
+            let cleanup_result = cleanup_recording_stage(&stage_dir);
+            let cleanup_ms = cleanup_started.elapsed().as_secs_f64() * 1000.0;
+            let cleanup_message = cleanup_result.err().map(|e| format!("；{e}")).unwrap_or_default();
+            FinalizeOutcome {
+                result: RecordStatusResult {
+                    ok: false,
+                    recording: false,
+                    paused: false,
+                    elapsed_sec,
+                    file_path: String::new(),
+                    capture_mode,
+                    encoder,
+                    audio,
+                    message: format!("录屏封装异常中止，已清理临时文件{cleanup_message}"),
+                },
+                timings: RecordFinalizeTiming {
+                    queue_ms: requested_at.elapsed().as_secs_f64() * 1000.0,
+                    worker_join_ms: 0.0,
+                    audio_flush_ms: 0.0,
+                    muxing_ms: 0.0,
+                    validating_ms: 0.0,
+                    saving_ms: 0.0,
+                    cleanup_ms,
+                    cleanup_deferred: false,
+                    total_ms: requested_at.elapsed().as_secs_f64() * 1000.0,
+                },
+                cleanup_stage: None,
             }
         }
     }
 }
 
-fn finish_finalize(result: RecordStatusResult) {
+fn emit_finalize_log(result: &RecordStatusResult, timings: &RecordFinalizeTiming) {
+    let log_message = format!(
+        "record_finalize ok={} total={:.1}ms queue={:.1}ms worker_join={:.1}ms audio_flush={:.1}ms muxing={:.1}ms validating={:.1}ms saving={:.1}ms cleanup={:.1}ms cleanup_deferred={} path={} message={:?}",
+        result.ok,
+        timings.total_ms,
+        timings.queue_ms,
+        timings.worker_join_ms,
+        timings.audio_flush_ms,
+        timings.muxing_ms,
+        timings.validating_ms,
+        timings.saving_ms,
+        timings.cleanup_ms,
+        timings.cleanup_deferred,
+        result.file_path,
+        result.message
+    );
+    let _ = super::PixWitCore::log_viewer_event(log_message);
+}
+
+fn finish_finalize(outcome: FinalizeOutcome) {
+    let FinalizeOutcome { result, timings, cleanup_stage } = outcome;
     let (mu, cv) = finalize_slot();
+    if cleanup_stage.is_some() {
+        if let Ok(mut state) = mu.lock() {
+            state.pending_cleanup += 1;
+        }
+    }
     if let Ok(mut state) = mu.lock() {
         state.active = false;
         state.stage = if result.ok { "done" } else { "failed" }.to_owned();
         state.result = Some(result);
-        cv.notify_all();
+        state.timings = Some(timings);
+        state.final_log_pending = true;
+    }
+
+    let complete_cleanup = |mu: &'static Mutex<FinalizeState>, cv: &'static Condvar,
+                            cleanup_result: Result<(), String>, cleanup_ms: f64, deferred: bool| {
+        let mut terminal_log = None;
+        if let Ok(mut state) = mu.lock() {
+            state.pending_cleanup = state.pending_cleanup.saturating_sub(1);
+            if let Some(timings) = state.timings.as_mut() {
+                timings.cleanup_ms = cleanup_ms;
+                timings.cleanup_deferred = deferred && cleanup_result.is_ok();
+            }
+            if let Err(err) = cleanup_result {
+                state.stage = "done_cleanup_failed".to_owned();
+                if let Some(result) = state.result.as_mut() {
+                    result.message.push_str(&format!("；暂存清理失败: {err}"));
+                }
+            }
+            if let (Some(result), Some(timings)) = (state.result.clone(), state.timings.clone()) {
+                terminal_log = Some((result, timings));
+            }
+        }
+        if let Some((result, timings)) = terminal_log {
+            emit_finalize_log(&result, &timings);
+        }
+        if let Ok(mut state) = mu.lock() {
+            state.final_log_pending = false;
+            cv.notify_all();
+        }
+    };
+
+    if let Some(stage_dir) = cleanup_stage {
+        let cleanup_started = Instant::now();
+        let cleanup_state = mu;
+        let cleanup_cv = cv;
+        let stage_for_thread = stage_dir.clone();
+        let cleanup_job = thread::Builder::new()
+            .name("pixwit-record-cleanup".to_owned())
+            .spawn(move || {
+                let cleanup_result = cleanup_recording_stage(&stage_for_thread);
+                complete_cleanup(
+                    cleanup_state,
+                    cleanup_cv,
+                    cleanup_result,
+                    cleanup_started.elapsed().as_secs_f64() * 1000.0,
+                    true,
+                );
+            });
+        if cleanup_job.is_err() {
+            let cleanup_result = cleanup_recording_stage(&stage_dir);
+            complete_cleanup(
+                mu,
+                cv,
+                cleanup_result,
+                cleanup_started.elapsed().as_secs_f64() * 1000.0,
+                false,
+            );
+        }
+    } else {
+        let terminal_log = mu.lock().ok().and_then(|state| {
+            state.result.clone().zip(state.timings.clone())
+        });
+        if let Some((result, timings)) = terminal_log {
+            emit_finalize_log(&result, &timings);
+        }
+        if let Ok(mut state) = mu.lock() {
+            state.final_log_pending = false;
+            cv.notify_all();
+        }
     }
 }
 
@@ -2119,6 +2486,7 @@ pub fn stop_recording() -> RecordStatusResult {
             state.active = true;
             state.stage = "finalizing".to_owned();
             state.result = None;
+            state.timings = None;
         }
         rec
     };
@@ -2133,15 +2501,31 @@ pub fn stop_recording() -> RecordStatusResult {
     let audio = active.audio_label.clone();
 
     let stage_dir_for_err = active.stage_dir.clone();
+    let requested_at = Instant::now();
+    let retained = Arc::new(Mutex::new(Some(active)));
+    let retained_for_worker = Arc::clone(&retained);
     let spawn_res = thread::Builder::new()
         .name("pixwit-record-finalize".to_owned())
         .spawn(move || {
-            let result = finalize_guarded(active, elapsed_sec);
+            let Some(active) = retained_for_worker.lock().ok().and_then(|mut slot| slot.take()) else {
+                return;
+            };
+            let result = finalize_guarded(active, elapsed_sec, requested_at);
             finish_finalize(result);
         });
 
     if let Err(spawn_err) = spawn_res {
-        cleanup_recording_stage(&stage_dir_for_err);
+        let active = retained.lock().ok().and_then(|mut slot| slot.take());
+        if let Some(mut active) = active {
+            active.stop_flag.store(true, Ordering::Relaxed);
+            if let Some(worker) = active.worker.take() {
+                let _ = worker.join();
+            }
+            if let Some(audio) = active.audio.take() {
+                let _ = audio.stop();
+            }
+        }
+        let cleanup_result = cleanup_recording_stage(&stage_dir_for_err);
         let failure = RecordStatusResult {
             ok: false,
             recording: false,
@@ -2151,9 +2535,30 @@ pub fn stop_recording() -> RecordStatusResult {
             capture_mode: capture_mode.clone(),
             encoder: encoder.clone(),
             audio: audio.clone(),
-            message: format!("启动后台保存线程失败，已清理临时文件: {spawn_err}"),
+            message: format!(
+                "启动后台保存线程失败，已清理临时文件: {spawn_err}{}",
+                cleanup_result
+                    .err()
+                    .map(|e| format!("；{e}"))
+                    .unwrap_or_default()
+            ),
         };
-        finish_finalize(failure.clone());
+        let failure_timing = RecordFinalizeTiming {
+            queue_ms: requested_at.elapsed().as_secs_f64() * 1000.0,
+            worker_join_ms: 0.0,
+            audio_flush_ms: 0.0,
+            muxing_ms: 0.0,
+            validating_ms: 0.0,
+            saving_ms: 0.0,
+            cleanup_ms: 0.0,
+            cleanup_deferred: false,
+            total_ms: requested_at.elapsed().as_secs_f64() * 1000.0,
+        };
+        finish_finalize(FinalizeOutcome {
+            result: failure.clone(),
+            timings: failure_timing,
+            cleanup_stage: None,
+        });
         return failure;
     }
 
@@ -2199,7 +2604,20 @@ pub fn stop_recording_blocking() -> RecordStatusResult {
             };
         }
     };
-    while state.active {
+    if stop_response.is_none() && !finalize_in_flight(&state) {
+        return RecordStatusResult {
+            ok: true,
+            recording: false,
+            paused: false,
+            elapsed_sec: 0,
+            file_path: String::new(),
+            capture_mode: String::new(),
+            encoder: String::new(),
+            audio: String::new(),
+            message: "当前没有待完成的录屏".to_owned(),
+        };
+    }
+    while !finalize_drained(&state) {
         state = match cv.wait(state) {
             Ok(s) => s,
             Err(poisoned) => poisoned.into_inner(),
@@ -4485,6 +4903,114 @@ mod tests {
     }
 
     #[test]
+    fn test_finalize_idle_allows_startup_stale_cleanup_without_result() {
+        let state = FinalizeState {
+            active: false,
+            stage: "idle".to_owned(),
+            result: None,
+            timings: None,
+            pending_cleanup: 0,
+            final_log_pending: false,
+        };
+        assert!(finalize_idle(&state));
+        assert!(!finalize_in_flight(&state));
+    }
+
+    #[test]
+    fn test_finalize_idle_rejects_active_cleanup_or_log() {
+        let mut state = FinalizeState {
+            active: true,
+            stage: "finalizing".to_owned(),
+            result: None,
+            timings: None,
+            pending_cleanup: 0,
+            final_log_pending: false,
+        };
+        assert!(!finalize_idle(&state));
+        assert!(finalize_in_flight(&state));
+        state.active = false;
+        state.pending_cleanup = 1;
+        assert!(!finalize_idle(&state));
+        assert!(finalize_in_flight(&state));
+        state.pending_cleanup = 0;
+        state.final_log_pending = true;
+        assert!(!finalize_idle(&state));
+        assert!(finalize_in_flight(&state));
+    }
+
+    #[test]
+    fn test_finalize_published_before_cleanup_drains() {
+        let state = FinalizeState {
+            active: false,
+            stage: "done".to_owned(),
+            result: Some(RecordStatusResult {
+                ok: true,
+                recording: false,
+                paused: false,
+                elapsed_sec: 1,
+                file_path: "final.mp4".to_owned(),
+                capture_mode: String::new(),
+                encoder: String::new(),
+                audio: String::new(),
+                message: String::new(),
+            }),
+            timings: None,
+            pending_cleanup: 1,
+            final_log_pending: true,
+        };
+        assert!(finalize_published(&state));
+        assert!(!finalize_drained(&state));
+    }
+
+    #[test]
+    fn test_finalize_drained_waits_for_cleanup_and_log() {
+        let mut state = FinalizeState {
+            active: false,
+            stage: "done".to_owned(),
+            result: Some(RecordStatusResult {
+                ok: true,
+                recording: false,
+                paused: false,
+                elapsed_sec: 1,
+                file_path: "final.mp4".to_owned(),
+                capture_mode: String::new(),
+                encoder: String::new(),
+                audio: String::new(),
+                message: String::new(),
+            }),
+            timings: None,
+            pending_cleanup: 1,
+            final_log_pending: true,
+        };
+        assert!(!finalize_drained(&state));
+        state.pending_cleanup = 0;
+        assert!(!finalize_drained(&state));
+        state.final_log_pending = false;
+        assert!(finalize_drained(&state));
+    }
+
+    #[test]
+    fn test_record_finalize_timing_serializes_camel_case_fields() {
+        let timing = RecordFinalizeTiming {
+            queue_ms: 1.0,
+            worker_join_ms: 2.0,
+            audio_flush_ms: 3.0,
+            muxing_ms: 4.0,
+            validating_ms: 5.0,
+            saving_ms: 6.0,
+            cleanup_ms: 7.0,
+            cleanup_deferred: true,
+            total_ms: 28.0,
+        };
+        let value = serde_json::to_value(&timing).expect("serialize finalize timing");
+        assert_eq!(value["queueMs"], 1.0);
+        assert_eq!(value["workerJoinMs"], 2.0);
+        assert_eq!(value["audioFlushMs"], 3.0);
+        assert_eq!(value["cleanupDeferred"], true);
+        assert_eq!(value["totalMs"], 28.0);
+    }
+
+    #[test]
     fn test_recording_staging_validation_and_atomic_helpers() {
         let base = std::env::temp_dir().join("pixwit_recording_stage_unit_test");
         let _ = fs::remove_dir_all(&base);
@@ -4506,20 +5032,112 @@ mod tests {
         fs::write(base.join(format!("{stem}_2.mp4")), b"old").unwrap();
         assert!(next_unique_recording_path(&base, stem).ends_with("rec_20261220_010203_3.mp4"));
 
-        // Streaming validation accepts a tail moov marker in a large file.
+        // Structural validation accepts a large mdat payload without scanning it.
         let good = base.join("good.mp4");
-        let mut data = vec![0u8; 200 * 1024];
-        data[4..8].copy_from_slice(b"ftyp");
-        let tail = data.len() - 12;
-        data[tail..tail + 4].copy_from_slice(b"moov");
+        let mut data = Vec::new();
+        data.extend_from_slice(&(16u32).to_be_bytes());
+        data.extend_from_slice(b"ftyp");
+        data.extend_from_slice(b"isom");
+        data.extend_from_slice(&0u32.to_be_bytes());
+        data.extend_from_slice(&(200 * 1024u32 + 8).to_be_bytes());
+        data.extend_from_slice(b"mdat");
+        data.extend(std::iter::repeat_n(0u8, 200 * 1024));
+        data.extend_from_slice(&(32u32).to_be_bytes());
+        data.extend_from_slice(b"moov");
+        data.extend_from_slice(&(12u32).to_be_bytes());
+        data.extend_from_slice(b"mvhd");
+        data.extend_from_slice(&[0u8; 4]);
+        data.extend_from_slice(&(12u32).to_be_bytes());
+        data.extend_from_slice(b"trak");
+        data.extend_from_slice(&[0u8; 4]);
         fs::write(&good, &data).unwrap();
         assert_eq!(validate_mp4_container(&good).unwrap(), data.len() as u64);
 
         let no_moov = base.join("no_moov.mp4");
-        let mut bad = vec![0u8; 1024];
-        bad[4..8].copy_from_slice(b"ftyp");
+        let mut bad = Vec::new();
+        bad.extend_from_slice(&(8u32).to_be_bytes());
+        bad.extend_from_slice(b"ftyp");
+        bad.extend_from_slice(&(1024u32 + 8).to_be_bytes());
+        bad.extend_from_slice(b"mdat");
+        bad.extend(std::iter::repeat_n(0u8, 1024));
         fs::write(&no_moov, &bad).unwrap();
         assert!(validate_mp4_container(&no_moov).is_err());
+
+        // A truncated moov header must not pass merely because its type is present.
+        let truncated_moov = base.join("truncated_moov.mp4");
+        let mut truncated = Vec::new();
+        truncated.extend_from_slice(&(8u32).to_be_bytes());
+        truncated.extend_from_slice(b"ftyp");
+        truncated.extend_from_slice(&(48u32).to_be_bytes());
+        truncated.extend_from_slice(b"mdat");
+        truncated.extend(std::iter::repeat_n(0u8, 40));
+        truncated.extend_from_slice(&(32u32).to_be_bytes());
+        truncated.extend_from_slice(b"moov");
+        assert_eq!(truncated.len(), 64);
+        fs::write(&truncated_moov, &truncated).unwrap();
+        assert!(validate_mp4_container(&truncated_moov).is_err());
+
+        // Extended moov child sizes use the parsed 64-bit length, not size32=1.
+        let extended_child = base.join("extended_child.mp4");
+        let mut extended_data = data[..16 + 8 + 200 * 1024].to_vec();
+        extended_data.extend_from_slice(&(44u32).to_be_bytes());
+        extended_data.extend_from_slice(b"moov");
+        extended_data.extend_from_slice(&(1u32).to_be_bytes());
+        extended_data.extend_from_slice(b"mvhd");
+        extended_data.extend_from_slice(&(24u64).to_be_bytes());
+        extended_data.extend_from_slice(&[0u8; 8]);
+        extended_data.extend_from_slice(&(12u32).to_be_bytes());
+        extended_data.extend_from_slice(b"trak");
+        extended_data.extend_from_slice(&[0u8; 4]);
+        fs::write(&extended_child, &extended_data).unwrap();
+        assert!(validate_mp4_container(&extended_child).is_ok());
+
+        // Extended 64-bit sizes are accepted only when their full box fits.
+        let invalid_extended = base.join("invalid_extended.mp4");
+        let mut extended = Vec::new();
+        extended.extend_from_slice(&(8u32).to_be_bytes());
+        extended.extend_from_slice(b"ftyp");
+        extended.extend_from_slice(&(1u32).to_be_bytes());
+        extended.extend_from_slice(b"mdat");
+        extended.extend_from_slice(&(128u64).to_be_bytes());
+        extended.extend(std::iter::repeat_n(0u8, 48));
+        fs::write(&invalid_extended, &extended).unwrap();
+        assert!(validate_mp4_container(&invalid_extended).is_err());
+
+        // A size-zero mdat consumes EOF, including a terminal moov container.
+        let zero_sized = base.join("zero_sized.mp4");
+        let mut zero = Vec::new();
+        zero.extend_from_slice(&(16u32).to_be_bytes());
+        zero.extend_from_slice(b"ftyp");
+        zero.extend_from_slice(b"isom");
+        zero.extend_from_slice(&0u32.to_be_bytes());
+        zero.extend_from_slice(&0u32.to_be_bytes());
+        zero.extend_from_slice(b"mdat");
+        zero.extend(std::iter::repeat_n(0u8, 48));
+        fs::write(&zero_sized, &zero).unwrap();
+        assert!(validate_mp4_container(&zero_sized).is_err());
+
+        // A terminal size-zero moov is legal and must consume the rest of EOF.
+        let zero_moov = base.join("zero_moov.mp4");
+        let mut terminal = data[..16 + 8 + 200 * 1024].to_vec();
+        terminal.extend_from_slice(&0u32.to_be_bytes());
+        terminal.extend_from_slice(b"moov");
+        terminal.extend_from_slice(&(12u32).to_be_bytes());
+        terminal.extend_from_slice(b"mvhd");
+        terminal.extend_from_slice(&[0u8; 4]);
+        terminal.extend_from_slice(&(12u32).to_be_bytes());
+        terminal.extend_from_slice(b"trak");
+        terminal.extend_from_slice(&[0u8; 4]);
+        // size-zero moov must be terminal, so its declared payload includes children.
+        fs::write(&zero_moov, &terminal).unwrap();
+        assert!(validate_mp4_container(&zero_moov).is_ok());
+
+        let trailing_garbage = base.join("trailing_garbage.mp4");
+        let mut garbage = data.clone();
+        garbage.extend_from_slice(&[1, 2, 3]);
+        fs::write(&trailing_garbage, garbage).unwrap();
+        assert!(validate_mp4_container(&trailing_garbage).is_err());
+
         let too_small = base.join("small.mp4");
         fs::write(&too_small, b"ftyp").unwrap();
         assert!(validate_mp4_container(&too_small).is_err());
@@ -4553,8 +5171,8 @@ mod tests {
             .flatten()
             .all(|e| !e.file_name().to_string_lossy().contains(".pixwit-part-")));
 
-        cleanup_recording_stage(&s1);
-        cleanup_recording_stage(&s2);
+        let _ = cleanup_recording_stage(&s1);
+        let _ = cleanup_recording_stage(&s2);
         assert!(!s1.exists() && !s2.exists());
         let _ = fs::remove_dir_all(&base);
     }

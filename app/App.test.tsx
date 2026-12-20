@@ -35,7 +35,11 @@ import {
   createViewerWindowOptions,
   REGION_OVERLAY_WINDOW_OPTIONS,
 } from "./windowOptions";
-import { formatRecordingMeta, physicalRectToLogicalRect } from "./recordingLogic";
+import {
+  formatRecordingFinalizeUiLog,
+  formatRecordingMeta,
+  physicalRectToLogicalRect,
+} from "./recordingLogic";
 import { resolveSettingsEscapeAction } from "./settingsWindowLogic";
 import {
   computeGridColumns,
@@ -688,6 +692,48 @@ test("recording helpers convert physical regions across DPI and format tech meta
   expect(formatRecordingMeta("gdi", "libx264", "off")).toBe("GDI · x264 · 无声");
   expect(formatRecordingMeta("wgc", "h264_nvenc", "mic")).toBe("WGC · NVENC · 麦克风");
   expect(formatRecordingMeta("wgc", "h264_qsv", "system")).toBe("WGC · QSV · 系统声");
+});
+
+test("recording finalize UI log separates request response and UI completion elapsed fields", () => {
+  const log = formatRecordingFinalizeUiLog({
+    outcome: "success",
+    requestAt: 100,
+    responseAt: 135.25,
+    uiDoneAt: 180.75,
+    timings: {
+      totalMs: 40,
+      queueMs: 1,
+      workerJoinMs: 2,
+      audioFlushMs: 3,
+      muxingMs: 4,
+      validatingMs: 5,
+      savingMs: 6,
+      cleanupMs: 7,
+      cleanupDeferred: true,
+    },
+  });
+  expect(log).toContain("outcome=success");
+  expect(log).toContain("request_to_response=35.3ms");
+  expect(log).toContain("request_to_ui_done=80.8ms");
+  expect(log).toContain("response_to_ui_done=45.5ms");
+  expect(log).toContain("total=40.0ms queue=1.0ms workerJoin=2.0ms audioFlush=3.0ms muxing=4.0ms validating=5.0ms saving=6.0ms cleanup=7.0ms cleanupDeferred=true");
+  expect(log).not.toContain("native_error=");
+});
+
+test("recording finalize UI log serializes failure result and all missing timing fields factually", () => {
+  const log = formatRecordingFinalizeUiLog({
+    outcome: "failure",
+    requestAt: 10,
+    responseAt: 20,
+    uiDoneAt: 35,
+    timings: { queueMs: 1, cleanupMs: 9, cleanupDeferred: false },
+    nativeError: "worker exited",
+    nativeResult: "录屏校验失败",
+  });
+  expect(log).toContain("outcome=failure");
+  expect(log).toContain("request_to_response=10.0ms request_to_ui_done=25.0ms");
+  expect(log).toContain("total=na queue=1.0ms workerJoin=na audioFlush=na muxing=na validating=na saving=na cleanup=9.0ms cleanupDeferred=false");
+  expect(log).toContain('native_error="worker exited" native_result="录屏校验失败"');
 });
 
 test("mediaKinds classifies images/videos, extracts launch/drop args, and rejects lookalikes", () => {
