@@ -300,6 +300,21 @@ export function snapToKeyframe(
   return bestDist <= toleranceSec ? Number(best.toFixed(2)) : base;
 }
 
+export function resolveEditorSnapTime(
+  rawSec: number,
+  snapEnabled: boolean,
+  keyframesSec: readonly number[],
+  durationSec = 0,
+  toleranceSec = 0.35,
+): number {
+  const safeRaw = Number.isFinite(rawSec) ? rawSec : 0;
+  const clamped = durationSec > 0
+    ? Math.max(0, Math.min(durationSec, safeRaw))
+    : Math.max(0, safeRaw);
+  if (!snapEnabled) return Number(clamped.toFixed(1));
+  return Number(snapToKeyframe(clamped, keyframesSec, toleranceSec, durationSec).toFixed(1));
+}
+
 export const EDITOR_SPEED_OPTIONS = [0.25, 0.5, 1, 1.25, 1.5, 2, 3, 4] as const;
 
 export interface WaveformBar {

@@ -25,7 +25,16 @@ import {
   type PerspectivePoint,
 } from "./perspectiveLogic";
 import { t, tr } from "./i18n";
-import { getTheme } from "./theme";
+import { captureTrackOriginPageX, trackXFromPointer } from "./pointerTrackLogic";
+import { getTheme, resolveDisabledControlColors } from "./theme";
+import {
+  canApplyViewerOcrResult,
+  canExportViewerOcrSession,
+  findMediaIndexByPath,
+  normalizeMediaPathKey as normalizePathKey,
+  resolveGallerySelectionAfterUpdate,
+  resolveViewerOcrTargetPath,
+} from "./viewerLogic";
 import { openVideoPicker } from "./VideoPickerWindow";
 import {
   clampPlaybackTime,
@@ -305,8 +314,10 @@ let activeGalleryRequestId = 0;
 let deleteConfirmTimer: number | undefined;
 let viewerVideoSeekTimer: number | undefined;
 let viewerVideoDragging = false;
+let viewerVideoTrackOriginPageX: number | null = null;
 let viewerVideoPendingSeek: number | null = null;
 let viewerVideoSeekGate: VideoSeekGate | null = null;
+let viewerOcrTargetPath = "";
 let viewerVideoRef: { seek(seconds: number): void } | null = null;
 let viewerCloseUnsubscribe: (() => void) | null = null;
 let viewerBoundWindow: object | null = null;
@@ -335,6 +346,7 @@ function clearViewerPollTimer(timer: number | undefined): undefined {
 function clearViewerOcrState() {
   viewerOcrRequestId += 1;
   viewerOcrPollTimer = clearViewerPollTimer(viewerOcrPollTimer);
+  viewerOcrTargetPath = "";
   viewerOcrBusy.set(false);
   viewerOcrError.set(null);
   viewerOcrText.set(null);
@@ -382,10 +394,6 @@ function resetViewerToolsState() {
 
 export function setPinImageHandler(handler: (path: string) => void) {
   pinImageHandler = handler;
-}
-
-function normalizePathKey(p: string): string {
-  return p.trim().replace(/\//g, "\\").toLowerCase();
 }
 
 export const GALLERY_GRID_PADDING = 16;
@@ -665,6 +673,48 @@ function requestGalleryAsync(spec: GalleryAsyncRequestSpec) {
   galleryPollTimer = setTimeout(poll, 24);
 }
 
+function currentDisplayedGalleryPath(): string {
+  if (viewMode() === "viewer") {
+    if (viewerShowsVideo()) {
+      const videoPath = viewerVideoSrc().trim();
+      if (videoPath) return videoPath;
+    }
+    const imagePath = (viewerImage()?.path ?? "").trim();
+    if (imagePath) return imagePath;
+  }
+  return (galleryItems()[selectedIndex()]?.path ?? "").trim();
+}
+
+/**
+ * Replaces the gallery snapshot while keeping selection/display anchored to
+ * the same media path when items are inserted or reordered by an async refresh.
+ */
+function applyGalleryItemsPreservingViewer(
+  items: GalleryItem[],
+  total: number,
+  fallbackIndex = selectedIndex(),
+): number {
+  const mode = viewMode();
+  const preferredPath = currentDisplayedGalleryPath();
+  const resolution = resolveGallerySelectionAfterUpdate(items, preferredPath, fallbackIndex);
+  galleryItems.set(items);
+  galleryTotal.set(total);
+  selectedIndex.set(resolution.index);
+  if (mode === "viewer") {
+    if (items.length === 0) {
+      viewerImage.set(null);
+      viewerVideoSrc.set("");
+      viewerShowsVideo.set(false);
+      handleLeaveViewerToList();
+    } else if (!resolution.matched) {
+      // The displayed file disappeared (filter/delete/favorites): reload the
+      // nearest selected item so footer metadata and rendered media stay in sync.
+      openImageInViewer(resolution.index);
+    }
+  }
+  return resolution.index;
+}
+
 export function refreshGallery(
   folder = currentFolder(),
   query = searchQuery(),
@@ -697,8 +747,7 @@ export function refreshGallery(
         items = imageItems;
       }
 
-      galleryItems.set(items);
-      galleryTotal.set(total);
+      applyGalleryItemsPreservingViewer(items, total, selectedIndex());
       galleryStatus.set(
         videoCount > 0
           ? `SQLite 索引耗时 ${res.elapsedMs.toFixed(1)} ms · 视频 ${videoCount} 项`
@@ -886,16 +935,12 @@ export function openDirectMediaFile(rawPath: string, startSec = 0) {
         items = [fallbackItem, ...merged];
         idx = 0;
       }
-      const current = galleryItems()[selectedIndex()];
-      const currentKey = current ? normalizePathKey(current.path) : "";
-      if (currentKey && currentKey !== targetKey) {
-        const currentIdx = items.findIndex((it) => normalizePathKey(it.path) === currentKey);
-        if (currentIdx >= 0) idx = currentIdx;
-      }
-      galleryItems.set(items);
-      galleryTotal.set(Math.max(imgRes.total, items.length));
-      selectedIndex.set(idx);
-      prefetchImageNeighbors(items, idx, [1, -1, 2]);
+      const resolvedIdx = applyGalleryItemsPreservingViewer(
+        items,
+        Math.max(imgRes.total, items.length),
+        idx,
+      );
+      prefetchImageNeighbors(items, resolvedIdx, [1, -1, 2]);
     },
   });
 }
@@ -915,6 +960,7 @@ function stopViewerVideoPlayback() {
   viewerPlaying.set(false);
   clearViewerVideoSeekTimer();
   viewerVideoDragging = false;
+  viewerVideoTrackOriginPageX = null;
   viewerVideoPendingSeek = null;
   viewerVideoSeekGate = null;
 }
@@ -1140,16 +1186,44 @@ function parseRequestToken(raw: string): number {
 }
 
 function handleViewerOcr() {
-  const cur = galleryItems()[selectedIndex()];
-  if (!cur || itemMediaKind(cur) !== "image") return;
   clearViewerInsightState();
   cancelPerspectiveWork();
   perspectiveMode.set(false);
   clearViewerOcrState();
+
+  const shown = viewerImage();
+  if (!shown?.ok || !shown.dataUrl || !shown.path.trim()) {
+    const msg = tr("当前图片尚未加载完成，无法识别", "Current image is not ready for OCR");
+    viewerOcrError.set(msg);
+    galleryStatus.set(msg);
+    return;
+  }
+
+  const items = galleryItems();
+  let cur = items[selectedIndex()];
+  if (!cur || normalizePathKey(cur.path) !== normalizePathKey(shown.path)) {
+    const shownIdx = findMediaIndexByPath(items, shown.path);
+    if (shownIdx >= 0) {
+      selectedIndex.set(shownIdx);
+      cur = items[shownIdx];
+    }
+  }
+  const requestPath = resolveViewerOcrTargetPath({
+    currentItemPath: cur?.path ?? null,
+    currentItemKind: cur ? itemMediaKind(cur) : null,
+    displayedImage: shown,
+  });
+  if (!requestPath) {
+    const msg = tr("当前显示的图片与选中项不一致，请重新选择后再识别", "Displayed image does not match the selected item; reselect and retry");
+    viewerOcrError.set(msg);
+    galleryStatus.set(msg);
+    return;
+  }
+
   viewerOcrBusy.set(true);
   viewerOcrError.set(null);
   galleryStatus.set(tr("正在离线识别文字并生成 Markdown（后台线程）...", "Running offline OCR and building Markdown in background..."));
-  const tokenId = parseRequestToken(PixWitCore.requestOcrImageAsync(cur.path, true));
+  const tokenId = parseRequestToken(PixWitCore.requestOcrImageAsync(requestPath, true));
   if (tokenId <= 0) {
     viewerOcrBusy.set(false);
     const msg = "无法启动离线 OCR 任务";
@@ -1158,7 +1232,7 @@ function handleViewerOcr() {
     return;
   }
   viewerOcrRequestId = tokenId;
-  const requestPath = cur.path;
+  viewerOcrTargetPath = requestPath;
   const poll = () => {
     if (viewerOcrRequestId !== tokenId) return;
     const asyncRes = parseJson<OcrAsyncResult>(PixWitCore.pollOcrImage(), {
@@ -1169,6 +1243,22 @@ function handleViewerOcr() {
     });
     if (!(asyncRes.ready && !asyncRes.inFlight && asyncRes.requestId === tokenId && asyncRes.result)) {
       viewerOcrPollTimer = setTimeout(poll, 50);
+      return;
+    }
+    const selected = galleryItems()[selectedIndex()];
+    if (!canApplyViewerOcrResult({
+      activeRequestId: viewerOcrRequestId,
+      responseRequestId: asyncRes.requestId,
+      requestPath,
+      displayedPath: viewerImage()?.path ?? "",
+      selectedPath: selected?.path ?? "",
+    })) {
+      if (viewerOcrRequestId === tokenId) {
+        viewerOcrRequestId += 1;
+        viewerOcrPollTimer = clearViewerPollTimer(viewerOcrPollTimer);
+        viewerOcrTargetPath = "";
+        viewerOcrBusy.set(false);
+      }
       return;
     }
     viewerOcrBusy.set(false);
@@ -1192,8 +1282,9 @@ function handleViewerOcr() {
     viewerOcrMarkdown.set(md);
     viewerOcrView.set(md.trim() && md.trim() !== text.trim() ? "markdown" : "text");
     if (text) {
+      const targetKey = normalizePathKey(requestPath);
       galleryItems.update((list) =>
-        list.map((item) => (item.path === requestPath ? { ...item, ocrText: text } : item)),
+        list.map((item) => (normalizePathKey(item.path) === targetKey ? { ...item, ocrText: text } : item)),
       );
     }
     const layoutCount = viewerOcrLayout().length;
@@ -1230,6 +1321,14 @@ function handleCopyViewerOcr() {
 function handleExportViewerOcrMarkdown() {
   const cur = galleryItems()[selectedIndex()];
   if (!cur || itemMediaKind(cur) !== "image") return;
+  if (!canExportViewerOcrSession({
+    sessionPath: viewerOcrTargetPath,
+    displayedPath: viewerImage()?.path ?? "",
+    selectedPath: cur.path,
+  })) {
+    galleryStatus.set(tr("OCR 结果与当前显示图片不一致，请重新识别", "OCR result does not match the displayed image; run OCR again"));
+    return;
+  }
   if (!viewerOcrHasContent()) {
     galleryStatus.set(tr("当前没有可导出的 OCR 内容", "No OCR content to export"));
     return;
@@ -1240,7 +1339,7 @@ function handleExportViewerOcrMarkdown() {
     return;
   }
   const res = parseJson<ExportOcrDocResult>(
-    PixWitCore.exportOcrDocument(cur.path, md, JSON.stringify(viewerOcrFigures())),
+    PixWitCore.exportOcrDocument(viewerOcrTargetPath, md, JSON.stringify(viewerOcrFigures())),
     { ok: false, outputPath: "", assets: [], message: "导出 Markdown 失败" },
   );
   if (res.ok) {
@@ -1654,20 +1753,26 @@ export function ViewerWindow() {
     onMoveShouldSetPanResponder: () => viewerVideoDuration() > 0 && !viewerVideoError(),
     onPanResponderGrant: (e) => {
       viewerVideoDragging = true;
-      const target = seekTimeFromRatio(e.locationX, Math.max(1, viewerVideoProgressWidth()), viewerVideoDuration());
+      viewerVideoTrackOriginPageX = captureTrackOriginPageX(e);
+      const trackX = trackXFromPointer(e, viewerVideoTrackOriginPageX);
+      const target = seekTimeFromRatio(trackX, Math.max(1, viewerVideoProgressWidth()), viewerVideoDuration());
       viewerSeekTo(target, false);
     },
     onPanResponderMove: (e) => {
-      const target = seekTimeFromRatio(e.locationX, Math.max(1, viewerVideoProgressWidth()), viewerVideoDuration());
+      const trackX = trackXFromPointer(e, viewerVideoTrackOriginPageX);
+      const target = seekTimeFromRatio(trackX, Math.max(1, viewerVideoProgressWidth()), viewerVideoDuration());
       viewerSeekTo(target, false);
     },
     onPanResponderRelease: (e) => {
-      const target = seekTimeFromRatio(e.locationX, Math.max(1, viewerVideoProgressWidth()), viewerVideoDuration());
+      const trackX = trackXFromPointer(e, viewerVideoTrackOriginPageX);
+      const target = seekTimeFromRatio(trackX, Math.max(1, viewerVideoProgressWidth()), viewerVideoDuration());
       viewerVideoDragging = false;
+      viewerVideoTrackOriginPageX = null;
       viewerSeekTo(target, true);
     },
     onPanResponderTerminate: () => {
       viewerVideoDragging = false;
+      viewerVideoTrackOriginPageX = null;
     },
   });
 
@@ -3116,26 +3221,33 @@ export function ViewerWindow() {
                 >
                   <Text style={{ color: V.textPrimary, fontSize: 11 }}>{tr("上一项", "Previous")}</Text>
                 </Button>
-                <Button
-                  onPress={toggleViewerPlayback}
-                  tooltip="播放 / 暂停 (Space)"
-                  disabled={!viewerVideoLoaded() || !!viewerVideoError()}
-                  hoverStyle={{ backgroundColor: V.accentHover }}
-                  style={{
-                    height: 28,
-                    minWidth: 52,
-                    paddingLeft: 9,
-                    paddingRight: 9,
-                    borderRadius: 6,
-                    backgroundColor: !viewerVideoLoaded() || viewerVideoError() ? V.bgCard : V.accentSolid,
-                    justifyContent: "center",
-                    alignItems: "center",
-                  }}
-                >
-                  <Text style={{ color: V.textOnAccent, fontSize: 11, fontWeight: "600" }}>
-                    {viewerPlaying() ? t("viewer.pause") : t("viewer.play")}
-                  </Text>
-                </Button>
+                {(() => {
+                  const playDisabled = !viewerVideoLoaded() || Boolean(viewerVideoError());
+                  const disabledColors = resolveDisabledControlColors(V);
+                  return (
+                    <Button
+                      onPress={toggleViewerPlayback}
+                      tooltip="播放 / 暂停 (Space)"
+                      disabled={playDisabled}
+                      disabledStyle={{ opacity: 1 }}
+                      hoverStyle={{ backgroundColor: playDisabled ? disabledColors.backgroundColor : V.accentHover }}
+                      style={{
+                        height: 28,
+                        minWidth: 52,
+                        paddingLeft: 9,
+                        paddingRight: 9,
+                        borderRadius: 6,
+                        backgroundColor: playDisabled ? disabledColors.backgroundColor : V.accentSolid,
+                        justifyContent: "center",
+                        alignItems: "center",
+                      }}
+                    >
+                      <Text style={{ color: playDisabled ? disabledColors.foreground : V.textOnAccent, fontSize: 11, fontWeight: "600" }}>
+                        {viewerPlaying() ? t("viewer.pause") : t("viewer.play")}
+                      </Text>
+                    </Button>
+                  );
+                })()}
                 <Button
                   onPress={() => stepViewerImage(1)}
                   tooltip="下一项 (PageDown)"

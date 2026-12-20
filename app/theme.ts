@@ -656,6 +656,23 @@ export function getTheme(): ThemePalette {
   return resolveThemeMode() === "light" ? LIGHT_THEMES[id] : THEMES[id];
 }
 
+export interface DisabledControlColors {
+  backgroundColor: string;
+  foreground: string;
+}
+
+/**
+ * Paired readable colors for disabled HUD/button states. The foreground must
+ * change with the background; keeping textOnAccent fixed over a light disabled
+ * background produces invisible white-on-white labels in light mode.
+ */
+export function resolveDisabledControlColors(theme: ThemePalette): DisabledControlColors {
+  return {
+    backgroundColor: theme.bgSubtle,
+    foreground: theme.textSecondary,
+  };
+}
+
 export function registerThemeChangedHandler(handler: (theme: ThemePalette) => void) {
   themeChangedHandler = handler;
 }
