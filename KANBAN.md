@@ -1,6 +1,7 @@
 # PixWit Fork 研发看板（待办与功能对齐）
 
 > Fork：`Raing5Days/PixWit`（默认/开发分支：`perf/optimization`，最新发布：`v2.1.7-nsh.1`）｜上游：`yun-cun-li/PixWit`｜历史闭源 Target：`C:\Users\wty80\AppData\Local\PixWit\PixWit.exe`（已按用户授权卸载清理，仅作历史基准记录，不再保留；不含扫码能力）
+> 工程知识库与约束库：[KNOWLEDGE_BASE.md](docs/KNOWLEDGE_BASE.md)、[CONSTRAINTS.md](docs/CONSTRAINTS.md)
 > 已解决的问题与技术避坑已沉淀至知识库：[NSH_KNOWLEDGE_BASE.md](docs/NSH_KNOWLEDGE_BASE.md)
 > 状态标记：`[x]` 已完成并实机验收；`[/]` 已实现且无头自验通过、待用户实机验收；`[ ]` 待处理。
 

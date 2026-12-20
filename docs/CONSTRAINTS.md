@@ -1,0 +1,56 @@
+# PixWit 工程约束库（硬约束与 PR 检查单）
+
+> 本文件记录必须遵守的非协商约束。变更前先检索编号；若确需调整，必须在 Issue 中说明原因并经用户确认，不能静默放宽。
+> 关联知识库：[KNOWLEDGE_BASE.md](KNOWLEDGE_BASE.md)；NSH 平台细节：[NSH_KNOWLEDGE_BASE.md](NSH_KNOWLEDGE_BASE.md)；任务看板：[KANBAN.md](../KANBAN.md)。
+> 最近更新：2026-12-20。
+
+## A. 产品与安全边界
+
+- **C-01 唯一全局采集快捷键**：全应用只能注册一个全局截图快捷键（默认 `alt+w`，用户可在偏好设置修改并持久化 `captureShortcut`）。录屏标注期间的临时 `Esc` 是模式快捷键，不是第二个采集热键。
+- **C-02 功能范围**：不新增二维码/条码扫描；OCR 保持本地离线，不接云端 OCR/AI；尊重持久化 `showFloatingCapsule`（关闭后仅托盘/快捷键入口）。
+- **C-03 受保护目标**：
+  - 禁止重建、恢复或覆盖已授权卸载的旧闭源 `C:\Users\wty80\AppData\Local\PixWit\PixWit.exe`；
+  - 正式版路径是 `C:\Users\wty80\AppData\Local\Programs\PixWit\PixWit.exe`；
+  - 不得 stage/commit/revert 预先存在的根 `.gitignore` 中 `.openbitfun/` 本地条目。
+- **C-04 查看/编辑解耦**：打开图片或视频默认是纯查看/播放；只有用户主动点击编辑/按 `E` 才进入内嵌编辑并启动 probe/胶片/波形/导出等重资源。视频默认打开不得先跑 ffprobe/抽帧。
+- **C-05 原子落盘语义不回退**：录屏中/封装中写 `.pixwit-tmp` 暂存，校验成功后再同卷原子 rename 为最终文件；失败/取消/异常退出清理暂存，不静默覆盖同名文件。
+
+## B. 前端（NSH TSX）约束
+
+- **C-06 手势坐标**：凡拖拽内容带 `translate/scale/rotate`，必须用 `pageX/pageY` 等 surface 坐标或按下瞬间不可变快照计算；禁止使用相对于被变换子视图的 `locationX/Y`，禁止对实时窗口 bounds 累加局部 delta。参考 KB-01。
+- **C-07 命中与指针穿透**：随变换移动的视觉子层设 `pointerEvents: "none"`；手势舞台保持稳定目标；外层轨道/遮罩需要 `pointerEvents: "box-only"`；按钮与拖拽抓手必须是兄弟节点。参考 KB-02。
+- **C-08 主题响应式**：不得在 NSH 组件顶层写 `const T = getTheme()` 并长期缓存；窗口根节点内每次渲染读取当前主题，保证已打开窗口切换主题即时刷新。
+- **C-09 成对语义颜色**：缩略图徽标、时长角标、工具条、HUD 等浮层必须成对定义底/前景 token；禁止只把前景色反转为深色而保留深色底。浅色模式需保持文字/图标可读对比度与主题色低饱和 tinted 层次。参考 KB-06。
+- **C-10 窗口选项显式优先**：依赖 `WindowOptions` 纯模块（`windowOptions.ts`）并写契约测试；overlay 显式声明 `pointerEvents/focusable/activate/closeOnEscape`；带子模式的窗口不得依赖宿主 `closeOnEscape: true`，由组件层分层处理 Esc。参考 KB-07。
+- **C-11 稳定媒体源**：`<Video>` 的 `src` 与视频/图片分支必须由独立稳定信号驱动，不得依赖频繁变化的画廊数组/选中索引/加载回调回写；`onLoad` 幂等，非必要不 `seek(0)`。参考 KB-05。
+- **C-12 列表布局与缓存**：网格 padding/gap 使用 `List.contentStyle` 并与 `computeGridColumns` 共用间距常量；异步封面缓存键包含路径+mtime+尺寸，失败必须回报，不在查看主链路提前抽帧。参考 KB-12。
+- **C-13 文件选择器**：使用自研 `FolderPickerWindow`/`VideoPickerWindow`，不退回 WinForms 系统对话框。
+
+## C. 原生引擎（Rust / Win32 / FFI）约束
+
+- **C-14 UI 线程零阻塞**：禁止在 UI 线程同步执行 UIA/MSAA COM 遍历、目录全量索引/解码、SQLite 建索引、OCR 推理、视频探测/抽帧/导出、透视矫正、系统打印；统一走后台 worker，FFI 只暴露异步 request/poll（或等价非阻塞），并移除易误用的同步导出。参考 KB-03。
+- **C-15 异步 latest-wins 与清理**：后台请求合并为 latest-wins，带 generation/requestId；切项/关闭/取消递增版本并丢弃过期结果；失败与取消必须清理 staging/临时状态。参考 KB-04。
+- **C-16 录制时钟与收尾**：音视频共用 QPC 活动时钟与 StartGate，暂停不计时，停止先冻结同一时间戳再 flush；`stop_recording` 立即返回，收尾在后台；退出有同步等待路径；优化性能前先分段测量并记录基线。参考 KB-08。
+- **C-17 Windows 坐标/DPI/窗口**：多屏使用虚拟桌面原点（允许负坐标）；冻结预览严格 1:1 物理像素不降采样；DWM 可见框用 `DWMWA_EXTENDED_FRAME_BOUNDS`；UIA 缓存设 TTL 滑动续期与硬上限，负结果退避。参考 KB-11。
+- **C-18 文件关联与实例**：开发宿主不写入 HKCU 关联命令，走 `dev-open-bridge.vbs` + `open_queue`；正式版注册 `PixWit.exe "%1"` 并保留单实例转发；队列兼容 UTF-8 与 UTF-16LE/BE，过期条目跳过。参考 KB-09。
+- **C-19 OCR/媒体输入可信边界**：OCR 只按请求传入的路径解码，不读剪贴板；结果应用前校验路径/requestId；导出同一会话数据；不引入网络请求或云模型。参考 KB-10。
+
+## D. 验证、流程与文档约束
+
+- **C-20 无头验证门槛**：在 `app/` 下执行 `nsh check` 与 `nsh test`；涉及 Rust 改动执行 `cargo test`；无头沙盒无法覆盖 HWND/焦点/输入循环的部分必须补纯函数/契约测试，不得以“测试通过”代替实机验收。
+- **C-21 实机验收边界**：`nsh run` 只用于用户明确要求的实机检查；可见 UI、拖拽、主题、录屏、性能等收口必须经用户实机确认，并记录到 KANBAN。
+- **C-22 Issue/PR 正规流程**：Bug 先记录复现/期望/坐标再修；代码修复走独立分支 + PR，PR 描述包含根因、修法、命中的 `KB-xx/C-xx`、验证命令与未测项；未获明确指令不自行合并 PR。
+- **C-23 三处同步**：行为/约束变化要同步更新代码、回归测试、Issue/KANBAN/本约束库或知识库；不留下“只在聊天里说过”的口头规则。
+- **C-24 提交卫生**：只 stage 明确文件；不夹带 `.gitignore` 预置修改或临时文件；提交信息说明行为变化；保护用户正在运行的实例并明确开发版/正式版区别。
+- **C-25 文档与发布对齐**：README/README_EN/USER_GUIDE/文档站/发布说明出现入口或范围变化时同步更新；发布/替换正式版前核对分支、commit、构建产物哈希、启动项/关联与进程状态。
+
+## E. 修复前自检
+
+- [ ] 已搜索 `KNOWLEDGE_BASE.md` / `CONSTRAINTS.md`，记录命中的 `KB-xx`、`C-xx`
+- [ ] 已明确复现路径、期望行为、当前代码坐标；未保留原图/样本时先补充 fixture
+- [ ] 根因是架构/平台原因时，不只在症状处打补丁
+- [ ] 为根因补了可失败的回归测试（不是只测 happy path）
+- [ ] 检查了异步取消、切项、关闭窗口、失败回退边界
+- [ ] 检查深色/浅色/跟随系统与多套主题色（涉及 UI 时）
+- [ ] 无头验证通过，并列出实机验收步骤；未把无头通过当作实机完成
+- [ ] 如产生新约束/新模式，已更新知识库/约束库与 KANBAN
