@@ -1,6 +1,6 @@
 ---
 title: 快捷键
-description: PixWit v2.1.7-nsh.1 快捷键总表：全局、截图、贴图、录屏标注、图片/视频查看器与剪辑
+description: PixWit v2.1.7-nsh.2 快捷键总表：全局、截图、贴图、录屏标注、图片/视频查看器与剪辑
 ---
 
 # 快捷键

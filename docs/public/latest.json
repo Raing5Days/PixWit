@@ -1,15 +1,15 @@
 {
-  "version": "2.1.7-nsh.1",
-  "releaseDate": "2026-12-19",
-  "releaseNotes": "统一视频查看器与按需内嵌剪辑、WGC/WASAPI 异步录屏、贴图局部裁剪与图片/视频 13 项文件关联。",
-  "sha256": "a03073451acab18277bc2cc7c78880ccd925711f1d29d7a3407d421fe243e085",
-  "releasePage": "https://github.com/Raing5Days/PixWit/releases/tag/v2.1.7-nsh.1",
+  "version": "2.1.7-nsh.2",
+  "releaseDate": "2026-12-21",
+  "releaseNotes": "预览编辑确认保存、旋转后复制当前显示像素、系统打印保留，并移除未达到拖拽验收标准的透视校正入口。",
+  "sha256": "374cacfde82c93a3159d69829995177a11a748aff136245da297759a37df5baf",
+  "releasePage": "https://github.com/Raing5Days/PixWit/releases/tag/v2.1.7-nsh.2",
   "allReleases": "https://github.com/Raing5Days/PixWit/releases",
   "downloads": {
     "windowsPortable": {
       "name": "Windows x64 便携包",
       "description": "解压即用，无需安装；包含 PixWit.exe、nsh/ 与许可证文件，本地媒体依赖按需配置。",
-      "url": "https://github.com/Raing5Days/PixWit/releases/download/v2.1.7-nsh.1/PixWit-v2.1.7-nsh.1-windows-x64.zip"
+      "url": "https://github.com/Raing5Days/PixWit/releases/download/v2.1.7-nsh.2/PixWit-v2.1.7-nsh.2-windows-x64.zip"
     }
   }
 }
