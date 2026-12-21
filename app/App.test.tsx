@@ -59,6 +59,7 @@ import {
 import { captureTrackOriginPageX, trackXFromPointer } from "./pointerTrackLogic";
 import {
   canApplyViewerOcrResult,
+  canApplyViewerEditResult,
   canExportViewerOcrSession,
   findMediaIndexByPath,
   normalizeMediaPathKey,
@@ -137,13 +138,7 @@ import {
   removeGifFrame,
   updateGifFrameDelay,
 } from "./gifEditorLogic";
-import {
-  cornersToImagePixels,
-  createDefaultPerspectiveCorners,
-  findNearestCornerIndex,
-  fitImageContainRect,
-  movePerspectiveCorner,
-} from "./perspectiveLogic";
+import { createViewerImageCopyRequest } from "./viewerCopyLogic";
 
 test("renders obsidian-glass floating capsule with accessible icon buttons", async () => {
   const app = await open("./App.tsx");
@@ -1371,39 +1366,44 @@ test("multi-cut validation derives kept segments, rejects overlap/out-of-bounds,
   expect(buildMultiCutOutputName("C:\\Videos\\clip.mp4", 2)).toBe("clip_multi_2cuts");
 });
 
-test("perspective helpers clamp corner dragging, map normalized corners to pixels, and fit images", () => {
-  const initial = createDefaultPerspectiveCorners();
-  expect(initial.length).toBe(4);
-  expect(findNearestCornerIndex(initial, 0.1, 0.1)).toBe(0);
-  expect(findNearestCornerIndex(initial, 0.9, 0.1)).toBe(1);
-  expect(findNearestCornerIndex(initial, 0.9, 0.9)).toBe(2);
-  expect(findNearestCornerIndex(initial, 0.1, 0.9)).toBe(3);
+test("viewer edit save responses require the current image, preview and request", () => {
+  const gate = {
+    activeRequestId: 3, responseRequestId: 3, requestPath: "C:/Photos/sample.png",
+    displayedPath: "c:/photos/sample.png", selectedPath: "C:/Photos/sample.png",
+    isViewingImage: true, editId: 5, currentEditId: 5,
+  };
+  expect(canApplyViewerEditResult(gate)).toBe(true);
+  expect(canApplyViewerEditResult({ ...gate, activeRequestId: 0 })).toBe(false);
+  expect(canApplyViewerEditResult({ ...gate, responseRequestId: 2 })).toBe(false);
+  expect(canApplyViewerEditResult({ ...gate, currentEditId: 6 })).toBe(false);
+  expect(canApplyViewerEditResult({ ...gate, currentEditId: null })).toBe(false);
+  expect(canApplyViewerEditResult({ ...gate, selectedPath: "C:/Photos/other.png" })).toBe(false);
+  expect(canApplyViewerEditResult({ ...gate, displayedPath: "C:/Photos/other.png" })).toBe(false);
+  expect(canApplyViewerEditResult({ ...gate, isViewingImage: false })).toBe(false);
+});
 
-  const moved = movePerspectiveCorner(initial, 0, -0.5, 1.8);
-  expect(moved[0]).toEqual({ x: 0, y: 1 });
-  expect(initial[0]).toEqual({ x: 0.08, y: 0.1 });
-
-  const pixels = cornersToImagePixels(
-    [
-      { x: 0, y: 0 },
-      { x: 1, y: 0 },
-      { x: 1, y: 1 },
-      { x: 0, y: 1 },
-    ],
-    1920,
-    1080,
-  );
-  expect(pixels[0]).toEqual({ x: 0, y: 0 });
-  expect(pixels[1].x).toBe(1919);
-  expect(pixels[2]).toEqual({ x: 1919, y: 1079 });
-
-  expect(fitImageContainRect(1000, 800, 1920, 1080)).toEqual({
-    left: 0,
-    top: 119,
-    width: 1000,
-    height: 563,
+test("viewer copies the displayed preview after rotation and otherwise keeps the source-file path", () => {
+  expect(createViewerImageCopyRequest("C:\\Photos\\sample.png", "c:/photos/sample.png", "data:image/png;base64,AAAA", 0, false)).toEqual({
+    kind: "file",
+    path: "C:\\Photos\\sample.png",
   });
-  expect(fitImageContainRect(500, 500, 0, 0).width).toBeGreaterThan(0);
+  expect(createViewerImageCopyRequest("C:\\Photos\\sample.png", "C:\\Photos\\sample.png", "data:image/png;base64,AAAA", 90, false)).toEqual({
+    kind: "dataUrl",
+    dataUrl: "data:image/png;base64,AAAA",
+    rotationDegrees: 90,
+  });
+  expect(createViewerImageCopyRequest("C:\\Photos\\sample.png", "C:\\Photos\\sample.png", "data:image/png;base64,AAAA", -90, true)).toEqual({
+    kind: "dataUrl",
+    dataUrl: "data:image/png;base64,AAAA",
+    rotationDegrees: 270,
+  });
+  expect(createViewerImageCopyRequest("C:\\Photos\\sample.png", "C:\\Photos\\sample.png", "data:image/png;base64,AAAA", 360, true)).toEqual({
+    kind: "dataUrl",
+    dataUrl: "data:image/png;base64,AAAA",
+    rotationDegrees: 0,
+  });
+  expect(createViewerImageCopyRequest("C:\\Photos\\sample.png", "C:\\Photos\\other.png", "data:image/png;base64,AAAA", 90, false)).toBeNull();
+  expect(createViewerImageCopyRequest("C:\\Photos\\sample.png", "C:\\Photos\\sample.png", "not-image", 90, false)).toBeNull();
 });
 
 test("theme change notifications only fire for effective theme or appearance changes", () => {

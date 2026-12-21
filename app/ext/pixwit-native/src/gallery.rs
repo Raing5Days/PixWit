@@ -12,7 +12,7 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 use std::thread;
-use std::time::{Instant, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const VIEWER_LRU_CAP: usize = 12;
 const THUMB_LRU_CAP: usize = 256;
@@ -226,6 +226,15 @@ fn file_mtime_and_size(path: &Path) -> (i64, i64) {
     (mtime, size)
 }
 
+fn file_modified_ns(path: &Path) -> i64 {
+    fs::metadata(path)
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| duration.as_nanos().min(i64::MAX as u128) as i64)
+        .unwrap_or(0)
+}
+
 pub fn open_db(db_path: &Path) -> Result<Connection, String> {
     if let Some(parent) = db_path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("create db dir failed: {e}"))?;
@@ -247,6 +256,7 @@ pub fn open_db(db_path: &Path) -> Result<Connection, String> {
             height INTEGER NOT NULL,
             file_size INTEGER NOT NULL,
             modified_ts INTEGER NOT NULL,
+            modified_ns INTEGER NOT NULL DEFAULT 0,
             ocr_text TEXT NOT NULL DEFAULT '',
             ocr_markdown TEXT NOT NULL DEFAULT '',
             ocr_layout TEXT NOT NULL DEFAULT '',
@@ -256,6 +266,10 @@ pub fn open_db(db_path: &Path) -> Result<Connection, String> {
         ",
     )
     .map_err(|e| format!("sqlite schema init failed: {e}"))?;
+    let _ = conn.execute(
+        "ALTER TABLE images ADD COLUMN modified_ns INTEGER NOT NULL DEFAULT 0",
+        [],
+    );
     let _ = conn.execute(
         "ALTER TABLE images ADD COLUMN favorite INTEGER NOT NULL DEFAULT 0",
         [],
@@ -291,17 +305,18 @@ pub fn upsert_single_image(
 
     conn.execute(
         "
-        INSERT INTO images(path, folder, filename, width, height, file_size, modified_ts)
-        VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)
+        INSERT INTO images(path, folder, filename, width, height, file_size, modified_ts, modified_ns)
+        VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
         ON CONFLICT(path) DO UPDATE SET
             folder = excluded.folder,
             filename = excluded.filename,
             width = excluded.width,
             height = excluded.height,
             file_size = excluded.file_size,
-            modified_ts = excluded.modified_ts
+            modified_ts = excluded.modified_ts,
+            modified_ns = excluded.modified_ns
         ",
-        params![path_str, folder_str, filename, width, height, file_size, modified_ts],
+        params![path_str, folder_str, filename, width, height, file_size, modified_ts, file_modified_ns(file_path)],
     )
     .map_err(|e| format!("upsert image failed: {e}"))?;
     Ok(())
@@ -502,16 +517,16 @@ pub fn sync_folder(db_path: &Path, folder_path: &Path) -> Result<(), String> {
     let mut conn = open_db(db_path)?;
     let folder_str = folder_path.to_string_lossy().into_owned();
 
-    let mut existing: HashMap<String, i64> = HashMap::new();
+    let mut existing: HashMap<String, (i64, i64)> = HashMap::new();
     {
         let mut stmt = conn
-            .prepare("SELECT path, modified_ts FROM images WHERE folder = ?1")
+            .prepare("SELECT path, modified_ts, modified_ns FROM images WHERE folder = ?1")
             .map_err(|e| format!("prepare existing query failed: {e}"))?;
         let rows = stmt
-            .query_map(params![folder_str], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))
+            .query_map(params![folder_str], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?)))
             .map_err(|e| format!("query existing failed: {e}"))?;
         for row in rows.flatten() {
-            existing.insert(row.0, row.1);
+            existing.insert(row.0, (row.1, row.2));
         }
     }
 
@@ -527,9 +542,11 @@ pub fn sync_folder(db_path: &Path, folder_path: &Path) -> Result<(), String> {
         }
         let path_str = p.to_string_lossy().into_owned();
         let (mtime, file_size) = file_mtime_and_size(&p);
+        let modified_ns = file_modified_ns(&p);
 
-        if let Some(prev_mtime) = existing.remove(&path_str)
+        if let Some((prev_mtime, prev_modified_ns)) = existing.remove(&path_str)
             && prev_mtime == mtime
+            && prev_modified_ns == modified_ns
         {
             continue;
         }
@@ -542,17 +559,18 @@ pub fn sync_folder(db_path: &Path, folder_path: &Path) -> Result<(), String> {
 
         tx.execute(
             "
-            INSERT INTO images(path, folder, filename, width, height, file_size, modified_ts)
-            VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            INSERT INTO images(path, folder, filename, width, height, file_size, modified_ts, modified_ns)
+            VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
             ON CONFLICT(path) DO UPDATE SET
                 folder = excluded.folder,
                 filename = excluded.filename,
                 width = excluded.width,
                 height = excluded.height,
                 file_size = excluded.file_size,
-                modified_ts = excluded.modified_ts
+                modified_ts = excluded.modified_ts,
+                modified_ns = excluded.modified_ns
             ",
-            params![path_str, folder_str, filename, w as i32, h as i32, file_size, mtime],
+            params![path_str, folder_str, filename, w as i32, h as i32, file_size, mtime, modified_ns],
         )
         .map_err(|e| format!("upsert in sync failed: {e}"))?;
     }
@@ -716,7 +734,7 @@ pub fn toggle_favorite(db_path: &Path, img_path: &Path) -> Result<bool, String> 
     Ok(next != 0)
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportImageResult {
     pub ok: bool,
@@ -922,6 +940,12 @@ pub(crate) fn encode_preserving_ext(img: &image::DynamicImage, src_ext: &str, qu
                 .map_err(|e| format!("WebP 编码失败: {e}"))?;
             Ok(("webp", bytes))
         }
+        "png" | "" | "bmp" | "ico" => {
+            img.write_to(&mut Cursor::new(&mut bytes), ImageFormat::Png)
+                .map_err(|e| format!("PNG 编码失败: {e}"))?;
+            Ok(("png", bytes))
+        }
+        "gif" => Err("不支持调整 GIF 图像，因为会丢失动画帧。请先使用 GIF 编辑器保存为静态图片".to_owned()),
         _ => {
             img.write_to(&mut Cursor::new(&mut bytes), ImageFormat::Png)
                 .map_err(|e| format!("PNG 编码失败: {e}"))?;
@@ -930,134 +954,605 @@ pub(crate) fn encode_preserving_ext(img: &image::DynamicImage, src_ext: &str, qu
     }
 }
 
-pub fn resize_and_compress_image(src_path: &Path, max_width: u32, quality: u8) -> ExportImageResult {
-    let img = match image::open(src_path) {
-        Ok(i) => i,
-        Err(e) => {
-            return ExportImageResult {
-                ok: false,
-                output_path: String::new(),
-                format: String::new(),
-                file_size: 0,
-                message: format!("读取源图片失败: {e}"),
-            };
-        }
-    };
-    let target_w = max_width.clamp(64, 8192);
-    let resized = if img.width() > target_w {
-        let ratio = (target_w as f64) / (img.width() as f64);
-        let new_h = ((img.height() as f64) * ratio).round().max(1.0) as u32;
-        img.resize_exact(target_w, new_h, FilterType::Lanczos3)
-    } else {
-        img
-    };
-    let rw = resized.width();
-    let rh = resized.height();
-    let src_ext = src_path.extension().and_then(|s| s.to_str()).unwrap_or("png");
-    let (ext, bytes) = match encode_preserving_ext(&resized, src_ext, quality) {
-        Ok(v) => v,
-        Err(err) => {
-            return ExportImageResult {
-                ok: false,
-                output_path: String::new(),
-                format: src_ext.to_owned(),
-                file_size: 0,
-                message: err,
-            };
-        }
-    };
-    let out_path = unique_sibling_path(src_path, &format!("{rw}px"), ext);
-    if let Err(e) = fs::write(&out_path, &bytes) {
-        return ExportImageResult {
-            ok: false,
-            output_path: String::new(),
-            format: ext.to_owned(),
-            file_size: 0,
-            message: format!("写入缩放文件失败: {e}"),
-        };
-    }
-    ExportImageResult {
-        ok: true,
-        output_path: out_path.to_string_lossy().into_owned(),
-        format: ext.to_owned(),
-        file_size: bytes.len() as u64,
-        message: format!("已压缩调尺寸为 {rw}×{rh}（{} KB）", (bytes.len() / 1024).max(1)),
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageEditPreview {
+    pub ok: bool,
+    pub edit_id: u64,
+    pub source_path: String,
+    pub data_url: String,
+    pub width: u32,
+    pub height: u32,
+    pub format: String,
+    pub file_size: u64,
+    pub overwrite_supported: bool,
+    pub source_modified_ns: i64,
+    pub source_size: i64,
+    #[serde(skip)]
+    encoded_bytes: Vec<u8>,
+    pub message: String,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageEditToken {
+    pub request_id: u64,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AsyncImageEditPreview {
+    pub ready: bool,
+    pub in_flight: bool,
+    pub request_id: u64,
+    pub result: Option<ImageEditPreview>,
+}
+
+#[derive(Clone)]
+struct PendingImageEdit {
+    source_path: PathBuf,
+    source_modified_ns: i64,
+    source_size: i64,
+    overwrite_supported: bool,
+    width: u32,
+    height: u32,
+    format: String,
+    bytes: Arc<Vec<u8>>,
+}
+
+struct ImageEditWorkerState {
+    latest_seq: u64,
+    busy: bool,
+    pending: Option<(u64, PathBuf, ImageEditOperation)>,
+    latest_done: Option<AsyncImageEditPreview>,
+    edits: HashMap<u64, PendingImageEdit>,
+}
+
+struct ImageEditWorker {
+    pair: Arc<(Mutex<ImageEditWorkerState>, Condvar)>,
+    started: bool,
+}
+
+#[derive(Clone, Copy)]
+enum ImageEditOperation {
+    Resize { max_width: u32, quality: u8 },
+    Crop { x_pct: f64, y_pct: f64, w_pct: f64, h_pct: f64 },
+}
+
+static IMAGE_EDIT_WORKER: OnceLock<ImageEditWorker> = OnceLock::new();
+
+fn create_pending_image_edit(source_path: &Path, edit: &ImageEditPreview, bytes: Vec<u8>) -> PendingImageEdit {
+    PendingImageEdit {
+        source_path: source_path.to_path_buf(),
+        source_modified_ns: edit.source_modified_ns,
+        source_size: edit.source_size,
+        overwrite_supported: edit.overwrite_supported,
+        width: edit.width,
+        height: edit.height,
+        format: edit.format.clone(),
+        bytes: Arc::new(bytes),
     }
 }
 
-pub fn crop_image_file(
-    src_path: &Path,
-    x_pct: f64,
-    y_pct: f64,
-    w_pct: f64,
-    h_pct: f64,
-) -> ExportImageResult {
+fn build_image_edit_preview(src_path: &Path, operation: ImageEditOperation, edit_id: u64) -> ImageEditPreview {
+    let modified_ns = file_modified_ns(src_path);
+    let source_size = file_mtime_and_size(src_path).1;
+    let (mut preview, bytes) = build_image_edit_preview_inner(src_path, operation, edit_id);
+    if preview.ok {
+        if modified_ns != file_modified_ns(src_path) || source_size != file_mtime_and_size(src_path).1 {
+            return image_edit_error(src_path, "生成预览时原图已被修改，请重新生成预览".to_owned());
+        }
+        let ext = src_path.extension().and_then(|value| value.to_str()).unwrap_or_default().to_ascii_lowercase();
+        preview.overwrite_supported = matches!(ext.as_str(), "png" | "jpg" | "jpeg")
+            || (ext == "webp" && !webp_has_animation(src_path));
+        preview.source_modified_ns = modified_ns;
+        preview.source_size = source_size;
+    }
+    preview.encoded_bytes = bytes;
+    preview
+}
+
+fn build_image_edit_preview_inner(src_path: &Path, operation: ImageEditOperation, edit_id: u64) -> (ImageEditPreview, Vec<u8>) {
     let img = match image::open(src_path) {
         Ok(i) => i,
-        Err(e) => {
-            return ExportImageResult {
-                ok: false,
-                output_path: String::new(),
-                format: String::new(),
-                file_size: 0,
-                message: format!("读取源图片失败: {e}"),
-            };
+        Err(e) => return (image_edit_error(src_path, format!("读取源图片失败: {e}")), Vec::new()),
+    };
+    let edited = match operation {
+        ImageEditOperation::Resize { max_width, .. } => {
+            let target_w = max_width.clamp(64, 8192);
+            if img.width() > target_w {
+                let ratio = target_w as f64 / img.width() as f64;
+                let new_h = ((img.height() as f64) * ratio).round().max(1.0) as u32;
+                img.resize_exact(target_w, new_h, FilterType::Lanczos3)
+            } else {
+                img
+            }
+        }
+        ImageEditOperation::Crop { x_pct, y_pct, w_pct, h_pct } => {
+            let iw = img.width().max(1);
+            let ih = img.height().max(1);
+            let xp = x_pct.clamp(0.0, 0.95);
+            let yp = y_pct.clamp(0.0, 0.95);
+            let cx = (((iw as f64) * xp).round() as u32).min(iw - 1);
+            let cy = (((ih as f64) * yp).round() as u32).min(ih - 1);
+            let max_cw = (iw - cx).max(1);
+            let max_ch = (ih - cy).max(1);
+            let cw = (((iw as f64) * w_pct.clamp(0.05, 1.0)).round() as u32)
+                .max(16u32.min(max_cw)).min(max_cw).max(1);
+            let ch = (((ih as f64) * h_pct.clamp(0.05, 1.0)).round() as u32)
+                .max(16u32.min(max_ch)).min(max_ch).max(1);
+            img.crop_imm(cx, cy, cw, ch)
         }
     };
-    let iw = img.width().max(1);
-    let ih = img.height().max(1);
-    let xp = x_pct.clamp(0.0, 0.95);
-    let yp = y_pct.clamp(0.0, 0.95);
-    let cx = (((iw as f64) * xp).round() as u32).min(iw - 1);
-    let cy = (((ih as f64) * yp).round() as u32).min(ih - 1);
-    let max_cw = (iw - cx).max(1);
-    let max_ch = (ih - cy).max(1);
-    let min_dim_w = 16u32.min(max_cw);
-    let min_dim_h = 16u32.min(max_ch);
-    let cw = (((iw as f64) * w_pct.clamp(0.05, 1.0)).round() as u32)
-        .max(min_dim_w)
-        .min(max_cw);
-    let ch = (((ih as f64) * h_pct.clamp(0.05, 1.0)).round() as u32)
-        .max(min_dim_h)
-        .min(max_ch);
-    let cropped = img.crop_imm(cx, cy, cw, ch);
-    let src_ext = src_path.extension().and_then(|s| s.to_str()).unwrap_or("png");
-    let (ext, bytes) = match encode_preserving_ext(&cropped, src_ext, 92) {
-        Ok(v) => v,
-        Err(err) => {
-            return ExportImageResult {
-                ok: false,
-                output_path: String::new(),
-                format: src_ext.to_owned(),
-                file_size: 0,
-                message: err,
-            };
-        }
+    let width = edited.width();
+    let height = edited.height();
+    let src_ext = src_path.extension().and_then(|value| value.to_str()).unwrap_or("png");
+    let quality = match operation {
+        ImageEditOperation::Resize { quality, .. } => quality,
+        ImageEditOperation::Crop { .. } => 92,
     };
-    let out_path = unique_sibling_path(src_path, "crop", ext);
-    if let Err(e) = fs::write(&out_path, &bytes) {
-        return ExportImageResult {
-            ok: false,
-            output_path: String::new(),
-            format: ext.to_owned(),
-            file_size: 0,
-            message: format!("写入裁剪文件失败: {e}"),
+    let (format, bytes) = match encode_preserving_ext(&edited, src_ext, quality) {
+        Ok(value) => value,
+        Err(error) => return (image_edit_error(src_path, error), Vec::new()),
+    };
+    let mime = match format {
+        "jpg" => "image/jpeg",
+        "webp" => "image/webp",
+        _ => "image/png",
+    };
+    let data_url = format!("data:{mime};base64,{}", crate::base64_encode(&bytes));
+    let operation_label = match operation {
+        ImageEditOperation::Resize { .. } => "调整尺寸",
+        ImageEditOperation::Crop { .. } => "裁剪",
+    };
+    let preview = ImageEditPreview {
+        ok: true,
+        edit_id,
+        source_path: src_path.to_string_lossy().into_owned(),
+        data_url,
+        width,
+        height,
+        format: format.to_owned(),
+        file_size: bytes.len() as u64,
+        overwrite_supported: false,
+        source_modified_ns: 0,
+        source_size: 0,
+        encoded_bytes: Vec::new(),
+        message: format!("{operation_label}预览：{width}×{height}（{} KB，尚未保存）", (bytes.len() / 1024).max(1)),
+    };
+    (preview, bytes)
+}
+
+fn webp_has_animation(path: &Path) -> bool {
+    let Ok(file) = fs::File::open(path) else { return true; };
+    let Ok(decoder) = image::codecs::webp::WebPDecoder::new(std::io::BufReader::new(file)) else { return true; };
+    decoder.has_animation()
+}
+
+fn publish_image_edit_result(st: &mut ImageEditWorkerState, request_id: u64, result: ImageEditPreview, bytes: Vec<u8>) {
+    st.busy = false;
+    if request_id != st.latest_seq {
+        return;
+    }
+    if result.ok {
+        st.edits.insert(request_id, create_pending_image_edit(Path::new(&result.source_path), &result, bytes));
+    }
+    st.latest_done = Some(AsyncImageEditPreview {
+        ready: request_id == st.latest_seq,
+        in_flight: false,
+        request_id,
+        result: Some(result),
+    });
+}
+
+fn image_edit_worker() -> &'static ImageEditWorker {
+    IMAGE_EDIT_WORKER.get_or_init(|| {
+        let pair = Arc::new((
+            Mutex::new(ImageEditWorkerState {
+                latest_seq: 0,
+                busy: false,
+                pending: None,
+                latest_done: None,
+                edits: HashMap::new(),
+            }),
+            Condvar::new(),
+        ));
+        let worker_pair = Arc::clone(&pair);
+        let started = thread::Builder::new()
+            .name("pixwit-image-edit".to_owned())
+            .spawn(move || {
+                let (lock, cvar) = &*worker_pair;
+                loop {
+                    let task = {
+                        let Ok(mut st) = lock.lock() else { return; };
+                        while st.pending.is_none() {
+                            st = match cvar.wait(st) {
+                                Ok(guard) => guard,
+                                Err(_) => return,
+                            };
+                        }
+                        st.busy = true;
+                        st.pending.take()
+                    };
+                    if let Some((req_id, path, operation)) = task {
+                        let mut result = std::panic::catch_unwind(|| build_image_edit_preview(&path, operation, req_id))
+                            .unwrap_or_else(|_| image_edit_error(&path, "图片预览后台任务异常，请重试".to_owned()));
+                        let bytes = std::mem::take(&mut result.encoded_bytes);
+                        if let Ok(mut st) = lock.lock() {
+                            publish_image_edit_result(&mut st, req_id, result, bytes);
+                        }
+                    }
+                }
+            }).is_ok();
+        ImageEditWorker { pair, started }
+    })
+}
+
+pub(crate) fn decode_data_url_bytes(data_url: &str) -> Vec<u8> {
+    let Some((_, encoded)) = data_url.split_once(',') else { return Vec::new(); };
+    let mut out = Vec::with_capacity(encoded.len() * 3 / 4);
+    let mut value = 0u32;
+    let mut bits = 0u8;
+    for byte in encoded.bytes() {
+        let digit = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => break,
+            _ => continue,
+        } as u32;
+        value = (value << 6) | digit;
+        bits = bits.saturating_add(6);
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((value >> bits) & 0xff) as u8);
+        }
+    }
+    out
+}
+
+fn image_edit_error(source_path: &Path, message: String) -> ImageEditPreview {
+    ImageEditPreview {
+        ok: false,
+        edit_id: 0,
+        source_path: source_path.to_string_lossy().into_owned(),
+        data_url: String::new(),
+        width: 0,
+        height: 0,
+        format: String::new(),
+        file_size: 0,
+        overwrite_supported: false,
+        source_modified_ns: 0,
+        source_size: 0,
+        encoded_bytes: Vec::new(),
+        message,
+    }
+}
+
+fn request_image_edit_async(input: &Path, operation: ImageEditOperation) -> ImageEditToken {
+    let worker = image_edit_worker();
+    let (lock, cvar) = &*worker.pair;
+    let Ok(mut st) = lock.lock() else { return ImageEditToken { request_id: 0 }; };
+    st.latest_seq = st.latest_seq.saturating_add(1);
+    let seq = st.latest_seq;
+    st.pending = Some((seq, input.to_path_buf(), operation));
+    st.latest_done = None;
+    st.edits.clear();
+    if !worker.started {
+        st.pending = None;
+        publish_image_edit_result(&mut st, seq, image_edit_error(input, "无法启动图片预览后台任务".to_owned()), Vec::new());
+    }
+    cvar.notify_one();
+    ImageEditToken { request_id: seq }
+}
+
+pub fn request_resize_preview_async(input: &Path, max_width: u32, quality: u8) -> ImageEditToken {
+    request_image_edit_async(input, ImageEditOperation::Resize { max_width, quality })
+}
+
+pub fn request_crop_preview_async(input: &Path, x_pct: f64, y_pct: f64, w_pct: f64, h_pct: f64) -> ImageEditToken {
+    request_image_edit_async(input, ImageEditOperation::Crop { x_pct, y_pct, w_pct, h_pct })
+}
+
+fn poll_image_edit_state(st: &ImageEditWorkerState) -> AsyncImageEditPreview {
+    let in_flight = st.busy || st.pending.is_some();
+    if let Some(done) = st.latest_done.clone() {
+        let mut out = done;
+        out.in_flight = in_flight || out.request_id < st.latest_seq;
+        out.ready = out.request_id >= st.latest_seq && !in_flight;
+        out
+    } else {
+        AsyncImageEditPreview { ready: false, in_flight, request_id: 0, result: None }
+    }
+}
+
+pub fn poll_image_edit_preview() -> AsyncImageEditPreview {
+    let worker = image_edit_worker();
+    let (lock, _) = &*worker.pair;
+    let Ok(st) = lock.lock() else {
+        return AsyncImageEditPreview { ready: false, in_flight: false, request_id: 0, result: None };
+    };
+    poll_image_edit_state(&st)
+}
+
+fn cancel_image_edit_state(st: &mut ImageEditWorkerState, edit_id: u64) -> bool {
+    let had_state = edit_id == 0 || st.pending.as_ref().is_some_and(|(request_id, _, _)| *request_id == edit_id)
+        || (st.busy && st.latest_seq == edit_id)
+        || st.latest_done.as_ref().is_some_and(|done| done.request_id == edit_id)
+        || st.edits.contains_key(&edit_id);
+    if !had_state {
+        return false;
+    }
+    st.latest_seq = st.latest_seq.saturating_add(1);
+    if edit_id == 0 || st.pending.as_ref().is_some_and(|(request_id, _, _)| *request_id == edit_id) {
+        st.pending = None;
+    }
+    if edit_id == 0 || st.latest_done.as_ref().is_some_and(|done| done.request_id == edit_id) {
+        st.latest_done = None;
+    }
+    if edit_id == 0 {
+        st.edits.clear();
+    } else {
+        st.edits.remove(&edit_id);
+    }
+    had_state
+}
+
+pub fn cancel_image_edit_preview(edit_id: u64) -> bool {
+    let worker = image_edit_worker();
+    let (lock, _) = &*worker.pair;
+    let Ok(mut st) = lock.lock() else { return false; };
+    cancel_image_edit_state(&mut st, edit_id)
+}
+
+fn atomic_replace_file(source: &Path, bytes: &[u8], source_modified_ns: i64, source_size: i64) -> Result<(), String> {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let partial = source.with_file_name(format!(".{}.pixwit-edit-{stamp}.tmp", source.file_name().and_then(|s| s.to_str()).unwrap_or("image")));
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    let mut file = options.open(&partial).map_err(|err| format!("创建临时文件失败: {err}"))?;
+    if let Err(err) = std::io::Write::write_all(&mut file, bytes) {
+        drop(file);
+        let _ = fs::remove_file(&partial);
+        return Err(format!("写入临时文件失败: {err}"));
+    }
+    if let Err(err) = file.sync_all() {
+        drop(file);
+        let _ = fs::remove_file(&partial);
+        return Err(format!("刷新临时文件失败: {err}"));
+    }
+    drop(file);
+    if file_modified_ns(source) != source_modified_ns || file_mtime_and_size(source).1 != source_size {
+        let _ = fs::remove_file(&partial);
+        return Err("保存前原图已被其他程序修改，请重新载入并编辑".to_owned());
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{ReplaceFileW, REPLACEFILE_WRITE_THROUGH};
+        let replacement: Vec<u16> = partial.as_os_str().encode_wide().chain(Some(0)).collect();
+        let original: Vec<u16> = source.as_os_str().encode_wide().chain(Some(0)).collect();
+        let replaced = unsafe {
+            ReplaceFileW(
+                original.as_ptr(),
+                replacement.as_ptr(),
+                std::ptr::null(),
+                REPLACEFILE_WRITE_THROUGH,
+                std::ptr::null(),
+                std::ptr::null(),
+            )
+        } != 0;
+        if replaced {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        let _ = fs::remove_file(&partial);
+        return Err(format!("Windows 原子替换原图失败: {err}"));
+    }
+
+    #[cfg(not(windows))]
+    {
+        let result = fs::rename(&partial, source);
+        if result.is_err() {
+            let _ = fs::remove_file(&partial);
+        }
+        result.map_err(|e| format!("原子替换原图失败: {e}"))
+    }
+}
+
+#[cfg(test)]
+fn commit_image_edit(edit_id: u64, mode: &str) -> ExportImageResult {
+    let worker = image_edit_worker();
+    let (lock, _) = &*worker.pair;
+    let edit = lock.lock().ok().and_then(|state| state.edits.get(&edit_id).cloned());
+    commit_image_edit_snapshot(edit_id, mode, edit)
+}
+
+fn commit_image_edit_snapshot(edit_id: u64, mode: &str, edit: Option<PendingImageEdit>) -> ExportImageResult {
+    if !matches!(mode, "overwrite" | "new") {
+        return ExportImageResult { ok: false, output_path: String::new(), format: String::new(), file_size: 0, message: "保存方式无效".to_owned() };
+    }
+    let Some(edit) = edit else {
+        return ExportImageResult { ok: false, output_path: String::new(), format: String::new(), file_size: 0, message: "预览已取消或已过期，请重新生成".to_owned() };
+    };
+    let (lock, _) = &*image_edit_worker().pair;
+    if mode == "overwrite" && !edit.overwrite_supported {
+        return ExportImageResult { ok: false, output_path: String::new(), format: edit.format.clone(), file_size: 0, message: "此图片格式或动画不能安全覆盖原文件，请选择新建图片".to_owned() };
+    }
+    let source_path = edit.source_path.clone();
+    let bytes = edit.bytes.clone();
+    let format = edit.format.clone();
+
+    if mode == "overwrite" {
+        if file_modified_ns(&source_path) != edit.source_modified_ns || file_mtime_and_size(&source_path).1 != edit.source_size {
+            return ExportImageResult { ok: false, output_path: String::new(), format, file_size: 0, message: "预览后原图已被其他程序修改。为保护新改动，请重新载入并编辑".to_owned() };
+        }
+        if let Err(err) = atomic_replace_file(&source_path, &bytes, edit.source_modified_ns, edit.source_size) {
+            return ExportImageResult { ok: false, output_path: String::new(), format, file_size: 0, message: err };
+        }
+    }
+    let output_path = if mode == "overwrite" {
+        source_path.clone()
+    } else {
+        let out = unique_sibling_path(&source_path, "edit", &format);
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        let mut file = match options.open(&out) {
+            Ok(file) => file,
+            Err(e) => return ExportImageResult { ok: false, output_path: String::new(), format, file_size: 0, message: format!("创建新图片失败: {e}") },
         };
+        if let Err(e) = std::io::Write::write_all(&mut file, &bytes) {
+            drop(file);
+            let _ = fs::remove_file(&out);
+            return ExportImageResult { ok: false, output_path: String::new(), format, file_size: 0, message: format!("写入新图片失败: {e}") };
+        }
+        if let Err(e) = file.sync_all() {
+            drop(file);
+            let _ = fs::remove_file(&out);
+            return ExportImageResult { ok: false, output_path: String::new(), format, file_size: 0, message: format!("刷新新图片失败: {e}") };
+        }
+        out
+    };
+
+    if let Ok(mut state) = lock.lock() {
+        state.edits.remove(&edit_id);
+        if state.latest_done.as_ref().is_some_and(|done| done.request_id == edit_id) {
+            state.latest_done = None;
+        }
+    }
+    if mode == "overwrite" {
+        if let Ok(mut cache) = caches().lock() {
+            cache.evict_path_prefix(&source_path.to_string_lossy());
+        }
+        let (mtime, _) = file_mtime_and_size(&source_path);
+        if let Ok(conn) = open_db(&default_history_db_path()) {
+            let _ = conn.execute(
+                "UPDATE images SET width = ?1, height = ?2, file_size = ?3, modified_ts = ?4, modified_ns = ?5, ocr_text = '', ocr_markdown = '', ocr_layout = '' WHERE path = ?6",
+                params![edit.width as i32, edit.height as i32, bytes.len() as i64, mtime, file_modified_ns(&source_path), source_path.to_string_lossy()],
+            );
+        }
     }
     ExportImageResult {
         ok: true,
-        output_path: out_path.to_string_lossy().into_owned(),
-        format: ext.to_owned(),
+        output_path: output_path.to_string_lossy().into_owned(),
+        format,
         file_size: bytes.len() as u64,
-        message: format!("已裁剪为 {cw}×{ch}（{} KB）", (bytes.len() / 1024).max(1)),
+        message: if mode == "overwrite" { "已覆盖原图".to_owned() } else { "已新建图片".to_owned() },
     }
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AsyncImageEditCommit {
+    pub ready: bool,
+    pub in_flight: bool,
+    pub request_id: u64,
+    pub result: Option<ExportImageResult>,
+}
+
+struct ImageEditCommitState {
+    seq: u64,
+    busy: bool,
+    done: Option<AsyncImageEditCommit>,
+}
+
+fn image_edit_commit_state() -> &'static Mutex<ImageEditCommitState> {
+    static STATE: OnceLock<Mutex<ImageEditCommitState>> = OnceLock::new();
+    STATE.get_or_init(|| Mutex::new(ImageEditCommitState { seq: 0, busy: false, done: None }))
+}
+
+/// An explicitly confirmed save runs to completion even when the viewer changes items.
+pub fn request_image_edit_commit_async(edit_id: u64, mode: String) -> ImageEditToken {
+    let Ok(mut state) = image_edit_commit_state().lock() else { return ImageEditToken { request_id: 0 }; };
+    if state.busy || !matches!(mode.as_str(), "overwrite" | "new") {
+        return ImageEditToken { request_id: 0 };
+    }
+    let (lock, _) = &*image_edit_worker().pair;
+    let Ok(mut edits) = lock.lock() else { return ImageEditToken { request_id: 0 }; };
+    let Some(edit) = edits.edits.remove(&edit_id) else { return ImageEditToken { request_id: 0 }; };
+    // Shared ownership makes spawn failure and save retry preserve the original preview bytes.
+    let snapshot = Arc::new(edit);
+    let task_snapshot = Arc::clone(&snapshot);
+    drop(edits);
+    state.seq = state.seq.saturating_add(1);
+    let request_id = state.seq;
+    state.busy = true;
+    state.done = None;
+    let spawned = thread::Builder::new().name("pixwit-image-save".to_owned()).spawn(move || {
+        let result = std::panic::catch_unwind(|| commit_image_edit_snapshot(edit_id, &mode, Some((*task_snapshot).clone()))).unwrap_or_else(|_| ExportImageResult {
+            ok: false, output_path: String::new(), format: String::new(), file_size: 0,
+            message: "图片保存后台任务异常，请检查文件后重试".to_owned(),
+        });
+        if !result.ok {
+            if let Ok(mut edits) = image_edit_worker().pair.0.lock() {
+                if edits.latest_done.as_ref().is_some_and(|done| done.request_id == edit_id) {
+                    edits.edits.insert(edit_id, (*task_snapshot).clone());
+                }
+            }
+        }
+        if let Ok(mut state) = image_edit_commit_state().lock() {
+            state.busy = false;
+            state.done = Some(AsyncImageEditCommit { ready: true, in_flight: false, request_id, result: Some(result) });
+        }
+    });
+    if spawned.is_err() {
+        state.busy = false;
+        if let Ok(mut edits) = lock.lock() {
+            edits.edits.insert(edit_id, (*snapshot).clone());
+        }
+        return ImageEditToken { request_id: 0 };
+    }
+    ImageEditToken { request_id }
+}
+
+pub fn poll_image_edit_commit() -> AsyncImageEditCommit {
+    let Ok(state) = image_edit_commit_state().lock() else {
+        return AsyncImageEditCommit { ready: false, in_flight: false, request_id: 0, result: None };
+    };
+    state.done.clone().unwrap_or(AsyncImageEditCommit {
+        ready: false, in_flight: state.busy, request_id: state.seq, result: None,
+    })
+}
+
+#[cfg(test)]
+pub fn resize_and_compress_image(src_path: &Path, max_width: u32, quality: u8) -> ExportImageResult {
+    let preview = build_image_edit_preview(src_path, ImageEditOperation::Resize { max_width, quality }, 1);
+    if !preview.ok {
+        return ExportImageResult { ok: false, output_path: String::new(), format: preview.format, file_size: 0, message: preview.message };
+    }
+    let out_path = unique_sibling_path(src_path, &format!("{}px", preview.width), &preview.format);
+    let bytes = decode_data_url_bytes(&preview.data_url);
+    if let Err(e) = fs::write(&out_path, &bytes) {
+        return ExportImageResult { ok: false, output_path: String::new(), format: preview.format, file_size: 0, message: format!("写入缩放文件失败: {e}") };
+    }
+    ExportImageResult { ok: true, output_path: out_path.to_string_lossy().into_owned(), format: preview.format, file_size: bytes.len() as u64, message: format!("已压缩调尺寸为 {}×{}（{} KB）", preview.width, preview.height, (bytes.len() / 1024).max(1)) }
+}
+
+#[cfg(test)]
+pub fn crop_image_file(src_path: &Path, x_pct: f64, y_pct: f64, w_pct: f64, h_pct: f64) -> ExportImageResult {
+    let preview = build_image_edit_preview(src_path, ImageEditOperation::Crop { x_pct, y_pct, w_pct, h_pct }, 1);
+    if !preview.ok {
+        return ExportImageResult { ok: false, output_path: String::new(), format: preview.format, file_size: 0, message: preview.message };
+    }
+    let out_path = unique_sibling_path(src_path, "crop", &preview.format);
+    let bytes = decode_data_url_bytes(&preview.data_url);
+    if let Err(e) = fs::write(&out_path, &bytes) {
+        return ExportImageResult { ok: false, output_path: String::new(), format: preview.format, file_size: 0, message: format!("写入裁剪文件失败: {e}") };
+    }
+    ExportImageResult { ok: true, output_path: out_path.to_string_lossy().into_owned(), format: preview.format, file_size: bytes.len() as u64, message: format!("已裁剪为 {}×{}（{} KB）", preview.width, preview.height, (bytes.len() / 1024).max(1)) }
 }
 
 pub fn load_viewer_image(path: &Path) -> ViewerLoadResult {
     let t0 = Instant::now();
     let path_str = path.to_string_lossy().into_owned();
-    let (mtime, _) = file_mtime_and_size(path);
-    let cache_key = format!("{path_str}|{mtime}");
+    let modified_ns = file_modified_ns(path);
+    let cache_key = format!("{path_str}|{modified_ns}");
 
     if let Ok(mut guard) = caches().lock()
         && let Some(hit) = guard.get_viewer(&cache_key)
@@ -1212,8 +1707,8 @@ pub fn get_thumbnail_data_url(path: &Path, cache_dir: &Path, max_dim: u32) -> Th
     let t0 = Instant::now();
     let path_str = path.to_string_lossy().into_owned();
     let dim = max_dim.clamp(64, 512);
-    let (mtime, _) = file_mtime_and_size(path);
-    let cache_key = thumbnail_cache_key(&path_str, mtime, dim);
+    let modified_ns = file_modified_ns(path);
+    let cache_key = thumbnail_cache_key(&path_str, modified_ns, dim);
 
     if let Ok(mut guard) = caches().lock()
         && let Some(hit) = guard.get_thumb(&cache_key)
@@ -1335,8 +1830,8 @@ pub fn request_thumbnails(paths: Vec<String>, cache_dir: PathBuf, max_dim: u32) 
             continue;
         }
         let path = Path::new(trimmed);
-        let (mtime, _) = file_mtime_and_size(path);
-        let cache_key = thumbnail_cache_key(trimmed, mtime, dim);
+        let modified_ns = file_modified_ns(path);
+        let cache_key = thumbnail_cache_key(trimmed, modified_ns, dim);
         if let Ok(mut guard) = caches().lock()
             && let Some(hit) = guard.get_thumb(&cache_key)
         {
@@ -1952,6 +2447,38 @@ mod tests {
     }
 
     #[test]
+    fn test_same_second_image_changes_refresh_index_viewer_and_thumbnail_cache() {
+        let base = std::env::temp_dir().join(format!("pixwit_subsecond_image_{}", std::process::id()));
+        fs::create_dir_all(&base).unwrap();
+        let image_path = base.join("sample.png");
+        let db_path = base.join("history.db");
+        let cache_dir = base.join("thumbs");
+        let second = UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        write_test_png(&image_path, 96, 64);
+        fs::File::options().write(true).open(&image_path).unwrap()
+            .set_modified(second + std::time::Duration::from_millis(100)).unwrap();
+        sync_folder(&db_path, &base).unwrap();
+        let first_view = load_viewer_image(&image_path);
+        let first_thumb = get_thumbnail_data_url(&image_path, &cache_dir, 240);
+        assert!(first_view.ok && first_thumb.ok);
+
+        write_test_png(&image_path, 64, 96);
+        fs::File::options().write(true).open(&image_path).unwrap()
+            .set_modified(second + std::time::Duration::from_millis(200)).unwrap();
+        sync_folder(&db_path, &base).unwrap();
+        let updated = query_images(&db_path, Some(&base), "", 50, 0).unwrap();
+        assert_eq!((updated.items[0].width, updated.items[0].height), (64, 96));
+        let next_view = load_viewer_image(&image_path);
+        let next_thumb = get_thumbnail_data_url(&image_path, &cache_dir, 240);
+        assert!(next_view.ok && next_thumb.ok);
+        assert!(!next_view.cached && !next_thumb.cached);
+        assert_eq!((next_view.width, next_view.height), (64, 96));
+        assert_ne!(first_view.data_url, next_view.data_url);
+        assert_ne!(first_thumb.data_url, next_thumb.data_url);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn test_viewer_zero_reencode_lru_cache() {
         let base = std::env::temp_dir().join("pixwit_gallery_viewer_cache_test");
         let _ = fs::remove_dir_all(&base);
@@ -2198,6 +2725,238 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_image_edit_preview_commit_and_cancel_lifecycle() {
+        let base = std::env::temp_dir().join(format!("pixwit_image_edit_lifecycle_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let src = base.join("sample.png");
+        write_test_png(&src, 200, 100);
+        let original = fs::read(&src).unwrap();
+        let existing = base.join("sample_edit.png");
+        write_test_png(&existing, 4, 4);
+
+        let resized = build_image_edit_preview(&src, ImageEditOperation::Resize { max_width: 100, quality: 85 }, 900_001);
+        assert!(resized.ok, "resize preview failed: {}", resized.message);
+        let resized_bytes = decode_data_url_bytes(&resized.data_url);
+        let resized_image = image::load_from_memory(&resized_bytes).unwrap();
+        assert_eq!((resized_image.width(), resized_image.height()), (100, 50));
+        assert_eq!(resized.width, 100);
+        assert_eq!(resized.height, 50);
+        assert_eq!(fs::read_dir(&base).unwrap().count(), 2, "preview must not create final output files");
+        assert_eq!(fs::read(&src).unwrap(), original, "preview must not modify source bytes");
+
+        let cropped = build_image_edit_preview(&src, ImageEditOperation::Crop { x_pct: 0.25, y_pct: 0.25, w_pct: 0.5, h_pct: 0.5 }, 900_002);
+        assert!(cropped.ok, "crop preview failed: {}", cropped.message);
+        let cropped_image = image::load_from_memory(&decode_data_url_bytes(&cropped.data_url)).unwrap();
+        assert_eq!((cropped_image.width(), cropped_image.height()), (100, 50));
+        assert_eq!(fs::read(&src).unwrap(), original);
+
+        let tiny = base.join("tiny.png");
+        write_test_png(&tiny, 8, 8);
+        let tiny_preview = build_image_edit_preview(&tiny, ImageEditOperation::Crop { x_pct: 0.95, y_pct: 0.95, w_pct: 0.05, h_pct: 0.05 }, 900_003);
+        assert!(tiny_preview.ok);
+        let tiny_image = image::load_from_memory(&decode_data_url_bytes(&tiny_preview.data_url)).unwrap();
+        assert!(tiny_image.width() >= 1 && tiny_image.height() >= 1);
+
+        let canceled_source = base.join("cancel.png");
+        write_test_png(&canceled_source, 32, 32);
+        let canceled_original = fs::read(&canceled_source).unwrap();
+        let request_id = 900_003;
+        let source_metadata = file_mtime_and_size(&canceled_source);
+        let mut canceled_state = ImageEditWorkerState {
+            latest_seq: request_id,
+            busy: true,
+            pending: None,
+            latest_done: None,
+            edits: HashMap::from([(
+                request_id,
+                PendingImageEdit {
+                    source_path: canceled_source.clone(),
+                    source_modified_ns: file_modified_ns(&canceled_source),
+                    source_size: source_metadata.1,
+                    overwrite_supported: true,
+                    width: 32,
+                    height: 32,
+                    format: "png".to_owned(),
+                    bytes: Arc::new(canceled_original.clone()),
+                },
+            )]),
+        };
+        canceled_state.latest_done = Some(AsyncImageEditPreview {
+            ready: false,
+            in_flight: true,
+            request_id,
+            result: None,
+        });
+        canceled_state.pending = Some((request_id, canceled_source.clone(), ImageEditOperation::Resize { max_width: 16, quality: 85 }));
+        assert!(cancel_image_edit_state(&mut canceled_state, 0));
+        assert!(canceled_state.busy, "cancellation invalidates the result while the worker continues draining");
+        assert!(canceled_state.pending.is_none());
+        assert!(canceled_state.latest_done.is_none());
+        assert!(canceled_state.edits.is_empty());
+        publish_image_edit_result(&mut canceled_state, request_id, resized.clone(), resized.encoded_bytes.clone());
+        assert!(!poll_image_edit_state(&canceled_state).ready, "cancelled worker result must not be published");
+        assert!(poll_image_edit_state(&canceled_state).result.is_none());
+        assert_eq!(fs::read(&canceled_source).unwrap(), canceled_original, "cancel must never modify source bytes");
+
+        let worker = image_edit_worker();
+        let (lock, _) = &*worker.pair;
+        let source_metadata = file_mtime_and_size(&src);
+        lock.lock().unwrap().edits.insert(900_004, PendingImageEdit {
+            source_path: src.clone(),
+            source_modified_ns: file_modified_ns(&src),
+            source_size: source_metadata.1,
+            overwrite_supported: true,
+            width: 100,
+            height: 50,
+            format: "png".to_owned(),
+            bytes: Arc::new(resized_bytes.clone()),
+        });
+        let new_result = commit_image_edit(900_004, "new");
+        assert!(new_result.ok, "new image commit failed: {}", new_result.message);
+        assert_ne!(new_result.output_path, src.to_string_lossy());
+        assert_ne!(new_result.output_path, existing.to_string_lossy());
+        let new_image = image::open(&new_result.output_path).unwrap();
+        assert_eq!((new_image.width(), new_image.height()), (100, 50));
+        assert_eq!(fs::read(&src).unwrap(), original);
+
+        let source_metadata = file_mtime_and_size(&src);
+        lock.lock().unwrap().edits.insert(900_005, PendingImageEdit {
+            source_path: src.clone(),
+            source_modified_ns: file_modified_ns(&src),
+            source_size: source_metadata.1,
+            overwrite_supported: true,
+            width: cropped.width,
+            height: cropped.height,
+            format: "png".to_owned(),
+            bytes: Arc::new(decode_data_url_bytes(&cropped.data_url)),
+        });
+        let overwrite_result = commit_image_edit(900_005, "overwrite");
+        assert!(overwrite_result.ok, "overwrite failed: {}", overwrite_result.message);
+        let overwritten = image::open(&src).unwrap();
+        assert_eq!((overwritten.width(), overwritten.height()), (100, 50));
+
+        let unsupported_path = base.join("unsupported.bmp");
+        write_test_png(&unsupported_path, 32, 16);
+        let unsupported_preview = build_image_edit_preview(&unsupported_path, ImageEditOperation::Resize { max_width: 16, quality: 85 }, 900_006);
+        assert!(unsupported_preview.ok);
+        let unsupported_before = fs::read(&unsupported_path).unwrap();
+        let unsupported_bytes = decode_data_url_bytes(&unsupported_preview.data_url);
+        lock.lock().unwrap().edits.insert(900_006, PendingImageEdit {
+            source_path: unsupported_path.clone(),
+            source_modified_ns: file_modified_ns(&unsupported_path),
+            source_size: file_mtime_and_size(&unsupported_path).1,
+            overwrite_supported: false,
+            width: unsupported_preview.width,
+            height: unsupported_preview.height,
+            format: unsupported_preview.format,
+            bytes: Arc::new(unsupported_bytes),
+        });
+        let rejected = commit_image_edit(900_006, "overwrite");
+        assert!(!rejected.ok);
+        assert!(rejected.message.contains("不能安全覆盖"));
+        assert_eq!(fs::read(&unsupported_path).unwrap(), unsupported_before);
+        let saved_new = commit_image_edit(900_006, "new");
+        assert!(saved_new.ok, "session must remain retryable after rejected overwrite");
+        assert!(Path::new(&saved_new.output_path).is_file());
+
+        let changed_path = base.join("changed.png");
+        write_test_png(&changed_path, 24, 12);
+        let changed_preview = build_image_edit_preview(&changed_path, ImageEditOperation::Resize { max_width: 12, quality: 85 }, 900_007);
+        assert!(changed_preview.ok);
+        let changed_original = fs::read(&changed_path).unwrap();
+        lock.lock().unwrap().edits.insert(900_007, PendingImageEdit {
+            source_path: changed_path.clone(),
+            source_modified_ns: file_modified_ns(&changed_path),
+            source_size: file_mtime_and_size(&changed_path).1,
+            overwrite_supported: true,
+            width: changed_preview.width,
+            height: changed_preview.height,
+            format: changed_preview.format,
+            bytes: Arc::new(decode_data_url_bytes(&changed_preview.data_url)),
+        });
+        fs::write(&changed_path, b"externally changed").unwrap();
+        let changed_rejected = commit_image_edit(900_007, "overwrite");
+        assert!(!changed_rejected.ok);
+        assert!(changed_rejected.message.contains("已被其他程序修改"));
+        assert_eq!(fs::read(&changed_path).unwrap(), b"externally changed");
+        assert!(lock.lock().unwrap().edits.contains_key(&900_007), "failed save must keep the edit session available for retry");
+        fs::write(&changed_path, &changed_original).unwrap();
+
+        let mut queued_state = ImageEditWorkerState {
+            latest_seq: 51, busy: false,
+            pending: Some((51, src.clone(), ImageEditOperation::Resize { max_width: 64, quality: 85 })),
+            latest_done: None, edits: HashMap::new(),
+        };
+        assert!(cancel_image_edit_state(&mut queued_state, 51));
+        assert!(!poll_image_edit_state(&queued_state).in_flight, "canceling a queued preview must return to idle");
+        assert!(queued_state.pending.is_none());
+
+        fn await_preview(request_id: u64) -> ImageEditPreview {
+            let deadline = Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                let poll = poll_image_edit_preview();
+                if poll.ready && poll.request_id == request_id { return poll.result.unwrap(); }
+                assert!(Instant::now() < deadline, "preview did not reach a terminal state");
+                thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        fn await_commit(request_id: u64) -> ExportImageResult {
+            let deadline = Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                let poll = poll_image_edit_commit();
+                if poll.ready && poll.request_id == request_id { return poll.result.unwrap(); }
+                assert!(Instant::now() < deadline, "save did not reach a terminal state");
+                thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+
+        // Confirmed saves retain their snapshot when navigation discards the preview.
+        let async_source = base.join("async.png");
+        write_test_png(&async_source, 200, 100);
+        let request = request_resize_preview_async(&async_source, 100, 85);
+        let preview = await_preview(request.request_id);
+        assert!(preview.ok);
+        let commit = request_image_edit_commit_async(preview.edit_id, "new".to_owned());
+        assert!(commit.request_id > 0);
+        cancel_image_edit_preview(preview.edit_id);
+        let saved = await_commit(commit.request_id);
+        assert!(saved.ok, "confirmed save must survive navigation: {}", saved.message);
+        let output = image::open(&saved.output_path).unwrap();
+        assert_eq!((output.width(), output.height()), (100, 50));
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+            let request = request_resize_preview_async(&async_source, 100, 85);
+            let preview = await_preview(request.request_id);
+            assert!(preview.ok);
+            let original = fs::read(&async_source).unwrap();
+            // Keep reads/writes available but deny deletion/replacement, as an external editor can.
+            let held_file = fs::OpenOptions::new().read(true)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE).open(&async_source).unwrap();
+            let commit = request_image_edit_commit_async(preview.edit_id, "overwrite".to_owned());
+            assert!(commit.request_id > 0);
+            let failed = await_commit(commit.request_id);
+            assert!(!failed.ok, "open file must reject replacement");
+            assert_eq!(fs::read(&async_source).unwrap(), original);
+            assert!(lock.lock().unwrap().edits.contains_key(&preview.edit_id), "failed async save must remain retryable");
+            assert!(fs::read_dir(&base).unwrap().all(|entry| !entry.unwrap().file_name().to_string_lossy().ends_with(".tmp")));
+            drop(held_file);
+            let retry = request_image_edit_commit_async(preview.edit_id, "overwrite".to_owned());
+            assert!(retry.request_id > 0);
+            let saved = await_commit(retry.request_id);
+            assert!(saved.ok, "save retry failed: {}", saved.message);
+            let output = image::open(&async_source).unwrap();
+            assert_eq!((output.width(), output.height()), (100, 50));
+            assert!(lock.lock().unwrap().latest_done.is_none(), "saved previews must release encoded image data");
+        }
+
+        fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]

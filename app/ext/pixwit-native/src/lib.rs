@@ -29,7 +29,7 @@ mod media;
 mod media_kinds;
 mod ocr;
 mod ocr_markdown;
-mod perspective;
+mod print;
 mod recording_clock;
 mod scroll_capture;
 mod theme_icon;
@@ -119,13 +119,184 @@ struct FreezeResult {
     error: Option<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct CopyResult {
     ok: bool,
     deduplicated: bool,
     elapsed_ms: f64,
     message: String,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AsyncImageCopyResult {
+    ready: bool,
+    in_flight: bool,
+    request_id: u64,
+    result: Option<CopyResult>,
+}
+
+struct ImageCopyWorkerState {
+    latest_seq: u64,
+    busy: bool,
+    active_id: Option<u64>,
+    pending: Option<(u64, String, Option<String>, i32)>,
+    latest_done: Option<AsyncImageCopyResult>,
+}
+
+struct ImageCopyWorker {
+    pair: std::sync::Arc<(Mutex<ImageCopyWorkerState>, std::sync::Condvar)>,
+    started: bool,
+}
+
+static IMAGE_COPY_WORKER: OnceLock<ImageCopyWorker> = OnceLock::new();
+
+fn rotate_rgba_to_dib_bottom_up(rgba: image::RgbaImage) -> (i32, i32, Vec<u8>) {
+    let (width, height) = (rgba.width() as i32, rgba.height() as i32);
+    let pixels = rgba.into_raw();
+    let row_bytes = width as usize * 4;
+    let mut bgra_bottom_up = vec![0u8; pixels.len()];
+    for top_y in 0..height as usize {
+        let dib_y = height as usize - 1 - top_y;
+        let source_row = &pixels[top_y * row_bytes..(top_y + 1) * row_bytes];
+        let target_row = &mut bgra_bottom_up[dib_y * row_bytes..(dib_y + 1) * row_bytes];
+        for (source, target) in source_row.chunks_exact(4).zip(target_row.chunks_exact_mut(4)) {
+            target.copy_from_slice(&[source[2], source[1], source[0], source[3]]);
+        }
+    }
+    (width, height, bgra_bottom_up)
+}
+
+fn rotate_image_data_url_to_dib(data_url: &str, rotation_degrees: i32) -> Result<(i32, i32, Vec<u8>), String> {
+    let rotation = rotation_degrees.rem_euclid(360);
+    if !matches!(rotation, 0 | 90 | 180 | 270) {
+        return Err("旋转角度无效".to_owned());
+    }
+    let bytes = gallery::decode_data_url_bytes(data_url);
+    if bytes.is_empty() {
+        return Err("读取当前图片预览失败".to_owned());
+    }
+    let image = image::load_from_memory(&bytes).map_err(|err| format!("解码当前图片预览失败: {err}"))?;
+    let rotated = match rotation {
+        0 => image.to_rgba8(),
+        90 => image::imageops::rotate90(&image),
+        180 => image::imageops::rotate180(&image),
+        270 => image::imageops::rotate270(&image),
+        _ => unreachable!(),
+    };
+    Ok(rotate_rgba_to_dib_bottom_up(rotated))
+}
+
+fn copy_image_pixels(path: &str, data_url: Option<&str>, rotation_degrees: i32) -> Result<(i32, i32, Vec<u8>), String> {
+    if let Some(data_url) = data_url {
+        rotate_image_data_url_to_dib(data_url, rotation_degrees)
+    } else if rotation_degrees.rem_euclid(360) == 0 {
+        gallery::decode_to_bgra_bottom_up(Path::new(path))
+    } else {
+        Err("旋转图片数据不可用".to_owned())
+    }
+}
+
+fn finish_image_copy(
+    state: &mut ImageCopyWorkerState,
+    request_id: u64,
+    commit: impl FnOnce() -> CopyResult,
+) {
+    state.active_id = None;
+    state.busy = false;
+    if state.latest_seq == request_id {
+        state.latest_done = Some(AsyncImageCopyResult {
+            ready: true, in_flight: false, request_id, result: Some(commit()),
+        });
+    }
+}
+
+fn cancel_image_copy_state(state: &mut ImageCopyWorkerState, request_id: u64) -> bool {
+    if request_id != 0 && request_id != state.latest_seq { return false; }
+    let had_work = state.busy || state.pending.is_some() || state.latest_done.is_some();
+    state.latest_seq = state.latest_seq.saturating_add(1);
+    state.pending = None;
+    state.latest_done = None;
+    had_work
+}
+
+fn image_copy_worker() -> &'static ImageCopyWorker {
+    IMAGE_COPY_WORKER.get_or_init(|| {
+        let pair = std::sync::Arc::new((
+            Mutex::new(ImageCopyWorkerState { latest_seq: 0, busy: false, active_id: None, pending: None, latest_done: None }),
+            std::sync::Condvar::new(),
+        ));
+        let worker_pair = std::sync::Arc::clone(&pair);
+        let started = thread::Builder::new().name("pixwit-image-copy".to_owned()).spawn(move || {
+            let (lock, wake) = &*worker_pair;
+            loop {
+                let task = {
+                    let Ok(mut state) = lock.lock() else { return; };
+                    while state.pending.is_none() {
+                        state = match wake.wait(state) { Ok(guard) => guard, Err(_) => return };
+                    }
+                    let task = state.pending.take();
+                    state.busy = task.is_some();
+                    state.active_id = task.as_ref().map(|(request_id, _, _, _)| *request_id);
+                    task
+                };
+                let Some((request_id, path, data_url, rotation)) = task else { continue; };
+                let started = Instant::now();
+                // Decode, allocate and fill DIB memory outside the UI-facing state lock.
+                let prepared = std::panic::catch_unwind(|| {
+                    let (width, height, pixels) = copy_image_pixels(&path, data_url.as_deref(), rotation)?;
+                    win32::prepare_dib_for_clipboard(width, height, &pixels)
+                }).unwrap_or_else(|_| Err("图片复制后台任务异常，请重试".to_owned()));
+                let mut prepared = Some(prepared);
+                if let Ok(mut state) = lock.lock() {
+                    // Only the final clipboard hand-off is serialized with cancellation.
+                    finish_image_copy(&mut state, request_id, || {
+                        let result = prepared.take().expect("prepared clipboard result").and_then(|dib| dib.commit());
+                        CopyResult {
+                            ok: result.is_ok(), deduplicated: false,
+                            elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+                            message: result.map(|_| "已复制当前查看图片到剪贴板".to_owned()).unwrap_or_else(|message| message),
+                        }
+                    });
+                }
+            }
+        }).is_ok();
+        ImageCopyWorker { pair, started }
+    })
+}
+
+fn request_image_copy(path: String, data_url: Option<String>, rotation_degrees: i32) -> gallery::ImageEditToken {
+    let worker = image_copy_worker();
+    let (lock, wake) = &*worker.pair;
+    let Ok(mut state) = lock.lock() else { return gallery::ImageEditToken { request_id: 0 }; };
+    state.latest_seq = state.latest_seq.saturating_add(1);
+    let request_id = state.latest_seq;
+    if !worker.started {
+        state.latest_done = Some(AsyncImageCopyResult { ready: true, in_flight: false, request_id, result: Some(CopyResult { ok: false, deduplicated: false, elapsed_ms: 0.0, message: "无法启动图片复制后台任务".to_owned() }) });
+        return gallery::ImageEditToken { request_id };
+    }
+    state.latest_done = None;
+    state.pending = Some((request_id, path, data_url, rotation_degrees));
+    wake.notify_one();
+    gallery::ImageEditToken { request_id }
+}
+
+fn invalidate_image_copy(request_id: u64) -> bool {
+    let worker = image_copy_worker();
+    let (lock, _) = &*worker.pair;
+    let Ok(mut state) = lock.lock() else { return false; };
+    cancel_image_copy_state(&mut state, request_id)
+}
+
+fn poll_image_copy_result() -> AsyncImageCopyResult {
+    let worker = image_copy_worker();
+    let (lock, _) = &*worker.pair;
+    let Ok(state) = lock.lock() else { return AsyncImageCopyResult { ready: false, in_flight: false, request_id: 0, result: None }; };
+    if let Some(done) = state.latest_done.clone() {
+        return done;
+    }
+    AsyncImageCopyResult { ready: false, in_flight: state.busy || state.pending.is_some(), request_id: state.latest_seq, result: None }
 }
 
 #[derive(Serialize)]
@@ -1471,7 +1642,7 @@ mod win32 {
     use super::WindowInfo;
     use std::ffi::c_void;
     use std::ptr::null_mut;
-    use windows_sys::Win32::Foundation::{HGLOBAL, HWND, LPARAM, POINT, RECT};
+    use windows_sys::Win32::Foundation::{GlobalFree, HGLOBAL, HWND, LPARAM, POINT, RECT};
     use windows_sys::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
     use windows_sys::Win32::Graphics::Gdi::{
         BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
@@ -1767,49 +1938,61 @@ mod win32 {
         }
     }
 
-    pub fn write_dib_to_clipboard(width: i32, height: i32, bgra_bottom_up: &[u8]) -> Result<u32, String> {
+    pub(crate) struct PreparedClipboardDib(HGLOBAL);
+
+    impl Drop for PreparedClipboardDib {
+        fn drop(&mut self) {
+            if !self.0.is_null() { unsafe { GlobalFree(self.0); } }
+        }
+    }
+
+    impl PreparedClipboardDib {
+        pub(crate) fn commit(mut self) -> Result<u32, String> {
+            unsafe {
+                if OpenClipboard(null_mut()) == 0 { return Err("OpenClipboard failed".to_owned()); }
+                if EmptyClipboard() == 0 {
+                    CloseClipboard();
+                    return Err("EmptyClipboard failed".to_owned());
+                }
+                let set_res = SetClipboardData(CF_DIB_FORMAT, self.0);
+                let sequence = GetClipboardSequenceNumber();
+                CloseClipboard();
+                if set_res.is_null() { return Err("SetClipboardData(CF_DIB) failed".to_owned()); }
+                self.0 = null_mut(); // Windows owns the allocation after successful hand-off.
+                Ok(sequence)
+            }
+        }
+    }
+
+    pub(crate) fn prepare_dib_for_clipboard(width: i32, height: i32, bgra_bottom_up: &[u8]) -> Result<PreparedClipboardDib, String> {
+        let expected = usize::try_from(width).ok()
+            .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
+            .and_then(|pixels| pixels.checked_mul(4));
+        if width <= 0 || height <= 0 || expected != Some(bgra_bottom_up.len()) || bgra_bottom_up.len() > u32::MAX as usize {
+            return Err("Invalid clipboard image dimensions".to_owned());
+        }
         unsafe {
             let header_size = std::mem::size_of::<BITMAPINFOHEADER>();
-            let total_size = header_size + bgra_bottom_up.len();
-            let h_mem: HGLOBAL = GlobalAlloc(GMEM_MOVEABLE, total_size);
-            if h_mem.is_null() {
-                return Err("GlobalAlloc failed".to_owned());
-            }
-
-            let ptr = GlobalLock(h_mem) as *mut u8;
-            if ptr.is_null() {
-                return Err("GlobalLock failed".to_owned());
-            }
-
+            let total_size = header_size.checked_add(bgra_bottom_up.len()).ok_or("Clipboard image is too large")?;
+            let dib = PreparedClipboardDib(GlobalAlloc(GMEM_MOVEABLE, total_size));
+            if dib.0.is_null() { return Err("GlobalAlloc failed".to_owned()); }
+            let ptr = GlobalLock(dib.0) as *mut u8;
+            if ptr.is_null() { return Err("GlobalLock failed".to_owned()); }
             let header = BITMAPINFOHEADER {
-                biSize: header_size as u32,
-                biWidth: width,
-                biHeight: height,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB,
+                biSize: header_size as u32, biWidth: width, biHeight: height,
+                biPlanes: 1, biBitCount: 32, biCompression: BI_RGB,
                 biSizeImage: bgra_bottom_up.len() as u32,
-                biXPelsPerMeter: 0,
-                biYPelsPerMeter: 0,
-                biClrUsed: 0,
-                biClrImportant: 0,
+                biXPelsPerMeter: 0, biYPelsPerMeter: 0, biClrUsed: 0, biClrImportant: 0,
             };
             std::ptr::copy_nonoverlapping((&header as *const BITMAPINFOHEADER).cast::<u8>(), ptr, header_size);
             std::ptr::copy_nonoverlapping(bgra_bottom_up.as_ptr(), ptr.add(header_size), bgra_bottom_up.len());
-            GlobalUnlock(h_mem);
-
-            if OpenClipboard(null_mut()) == 0 {
-                return Err("OpenClipboard failed".to_owned());
-            }
-            EmptyClipboard();
-            let set_res = SetClipboardData(CF_DIB_FORMAT, h_mem);
-            CloseClipboard();
-
-            if set_res.is_null() {
-                return Err("SetClipboardData(CF_DIB) failed".to_owned());
-            }
-            Ok(GetClipboardSequenceNumber())
+            GlobalUnlock(dib.0);
+            Ok(dib)
         }
+    }
+
+    pub fn write_dib_to_clipboard(width: i32, height: i32, bgra_bottom_up: &[u8]) -> Result<u32, String> {
+        prepare_dib_for_clipboard(width, height, bgra_bottom_up)?.commit()
     }
 
     pub fn write_text_to_clipboard(text: &str) -> Result<(), String> {
@@ -2122,6 +2305,18 @@ mod win32 {
         _font_size: i32,
     ) -> Result<(), String> {
         Err("Win32 GDI text rendering is only supported on Windows".to_owned())
+    }
+
+    pub(crate) struct PreparedClipboardDib;
+
+    impl PreparedClipboardDib {
+        pub(crate) fn commit(self) -> Result<u32, String> {
+            Err("Win32 clipboard is only supported on Windows".to_owned())
+        }
+    }
+
+    pub(crate) fn prepare_dib_for_clipboard(_width: i32, _height: i32, _pixels: &[u8]) -> Result<PreparedClipboardDib, String> {
+        Err("Win32 clipboard is only supported on Windows".to_owned())
     }
 
     pub fn write_dib_to_clipboard(_width: i32, _height: i32, _bgra_bottom_up: &[u8]) -> Result<u32, String> {
@@ -3670,32 +3865,70 @@ impl PixWitCore {
         serde_json::to_string(&res).unwrap_or_default()
     }
 
-    /// Resizes an image proportionally down to `max_width` and saves compressed output beside source.
-    pub fn resize_and_compress_image(path: String, max_width: i32, quality: i32) -> String {
-        let res = gallery::resize_and_compress_image(
+    /// Queues a non-blocking resize preview without creating a file.
+    pub fn request_resize_preview_async(path: String, max_width: i32, quality: i32) -> String {
+        let token = gallery::request_resize_preview_async(
             std::path::Path::new(path.trim()),
             max_width.max(64) as u32,
             quality.clamp(45, 98) as u8,
         );
-        serde_json::to_string(&res).unwrap_or_default()
+        serde_json::to_string(&token).unwrap_or_default()
     }
 
-    /// Crops an image using normalized percentage bounds `(x_pct, y_pct, w_pct, h_pct)`.
-    pub fn crop_image_file(
+    /// Queues a non-blocking crop preview without creating a file.
+    pub fn request_crop_preview_async(
         path: String,
         x_pct: f64,
         y_pct: f64,
         w_pct: f64,
         h_pct: f64,
     ) -> String {
-        let res = gallery::crop_image_file(
+        let token = gallery::request_crop_preview_async(
             std::path::Path::new(path.trim()),
             x_pct,
             y_pct,
             w_pct,
             h_pct,
         );
-        serde_json::to_string(&res).unwrap_or_default()
+        serde_json::to_string(&token).unwrap_or_default()
+    }
+
+    /// Polls the latest image edit preview; the preview remains in memory only.
+    pub fn poll_image_edit_preview() -> String {
+        serde_json::to_string(&gallery::poll_image_edit_preview()).unwrap_or_default()
+    }
+
+    /// Saves an explicitly confirmed preview on a background thread.
+    pub fn request_image_edit_commit_async(edit_id: i32, mode: String) -> String {
+        let token = gallery::request_image_edit_commit_async(edit_id.max(0) as u64, mode);
+        serde_json::to_string(&token).unwrap_or_default()
+    }
+
+    /// Polls the completion of an explicitly confirmed background save.
+    pub fn poll_image_edit_commit() -> String {
+        serde_json::to_string(&gallery::poll_image_edit_commit()).unwrap_or_default()
+    }
+
+    /// Drops the current image edit preview or pending worker task without writing a file.
+    /// `0` cancels the latest pending/completed edit session.
+    pub fn cancel_image_edit_preview(edit_id: i32) -> bool {
+        gallery::cancel_image_edit_preview(edit_id.max(0) as u64)
+    }
+
+    /// Queues decoding, optional quarter-turn rotation, and clipboard transfer off the UI thread.
+    pub fn request_image_copy_async(path: String, data_url: String, rotation_degrees: i32) -> String {
+        let token = request_image_copy(path.trim().to_owned(), (!data_url.is_empty()).then_some(data_url), rotation_degrees);
+        serde_json::to_string(&token).unwrap_or_default()
+    }
+
+    /// Returns the latest completed background image copy operation.
+    pub fn poll_image_copy() -> String {
+        serde_json::to_string(&poll_image_copy_result()).unwrap_or_default()
+    }
+
+    /// Invalidates queued or completed clipboard work after a viewer switch or close.
+    pub fn cancel_image_copy(request_id: i32) -> bool {
+        invalidate_image_copy(request_id.max(0) as u64)
     }
 
     /// Starts a vertical or horizontal rolling screenshot session over virtual screen rect `(x, y, w, h)`.
@@ -3778,39 +4011,6 @@ impl PixWitCore {
         true
     }
 
-    /// Decodes an image file from disk and writes it to the Win32 clipboard.
-    pub fn copy_image_file(path: String) -> String {
-        let t0 = Instant::now();
-        let p = std::path::Path::new(path.trim());
-        let decoded = match gallery::decode_to_bgra_bottom_up(p) {
-            Ok(d) => d,
-            Err(err) => {
-                return serde_json::to_string(&CopyResult {
-                    ok: false,
-                    deduplicated: false,
-                    elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
-                    message: err,
-                })
-                .unwrap_or_default();
-            }
-        };
-        match win32::write_dib_to_clipboard(decoded.0, decoded.1, &decoded.2) {
-            Ok(_) => serde_json::to_string(&CopyResult {
-                ok: true,
-                deduplicated: false,
-                elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
-                message: "已复制到剪贴板".to_owned(),
-            })
-            .unwrap_or_default(),
-            Err(err) => serde_json::to_string(&CopyResult {
-                ok: false,
-                deduplicated: false,
-                elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
-                message: err,
-            })
-            .unwrap_or_default(),
-        }
-    }
 
     /// Deletes an image file from disk and removes its SQLite gallery index row.
     pub fn delete_image_file(path: String) -> String {
@@ -4159,66 +4359,21 @@ impl PixWitCore {
         }
     }
 
-    /// Rectifies a convex quadrilateral (TL, TR, BR, BL) to a rectangular image
-    /// saved as a `_warp` sibling next to the source.
-    pub fn perspective_image_file(path: String, corners_json: String) -> String {
-        let res = match perspective::parse_quad_json(&corners_json) {
-            Ok(corners) => perspective::perspective_image_file(Path::new(path.trim()), &corners),
-            Err(message) => perspective::PerspectiveResult {
-                ok: false,
-                output_path: String::new(),
-                width: 0,
-                height: 0,
-                message,
-            },
-        };
-        serde_json::to_string(&res).unwrap_or_default()
-    }
-
-    /// Queues non-blocking perspective rectification (latest request wins).
-    pub fn request_perspective_async(path: String, corners_json: String) -> String {
-        match perspective::parse_quad_json(&corners_json) {
-            Ok(corners) => {
-                let token = perspective::request_perspective_async(Path::new(path.trim()), corners);
-                serde_json::to_string(&token).unwrap_or_default()
-            }
-            Err(message) => serde_json::to_string(&perspective::AsyncPerspectiveResult {
-                ready: true,
-                in_flight: false,
-                request_id: 0,
-                result: Some(perspective::PerspectiveResult {
-                    ok: false,
-                    output_path: String::new(),
-                    width: 0,
-                    height: 0,
-                    message,
-                }),
-            })
-            .unwrap_or_default(),
-        }
-    }
-
-    /// Polls the background perspective worker.
-    pub fn poll_perspective() -> String {
-        serde_json::to_string(&perspective::poll_perspective()).unwrap_or_default()
-    }
-
     /// Sends an image to the Windows default print handler.
     pub fn print_image_file(path: String) -> String {
-        let res = perspective::print_image_file(Path::new(path.trim()));
+        let res = print::print_image_file(Path::new(path.trim()));
         serde_json::to_string(&res).unwrap_or_default()
     }
 
-    /// Queues non-blocking print handling (ShellExecuteW `/w` shell wait never
-    /// blocks the viewer UI thread).
+    /// Queues non-blocking print handling.
     pub fn request_print_async(path: String) -> String {
-        let token = perspective::request_print_async(Path::new(path.trim()));
+        let token = print::request_print_async(Path::new(path.trim()));
         serde_json::to_string(&token).unwrap_or_default()
     }
 
     /// Polls the background print worker.
     pub fn poll_print() -> String {
-        serde_json::to_string(&perspective::poll_print()).unwrap_or_default()
+        serde_json::to_string(&print::poll_print()).unwrap_or_default()
     }
 
     /// Offline image insight (dimensions/format/palette + OCR Markdown).
@@ -4871,6 +5026,91 @@ impl PixWitCore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_image_copy_cancellation_and_latest_request_gate_clipboard_commit() {
+        let mut state = ImageCopyWorkerState {
+            latest_seq: 1, busy: true, active_id: Some(1), pending: None, latest_done: None,
+        };
+        let mut commits = 0;
+        let result = || CopyResult { ok: true, deduplicated: false, elapsed_ms: 0.0, message: "test".to_owned() };
+        assert!(cancel_image_copy_state(&mut state, 1));
+        finish_image_copy(&mut state, 1, || { commits += 1; result() });
+        assert_eq!(commits, 0, "canceled copy must not reach the clipboard hand-off");
+        assert!(!state.busy);
+        assert!(state.latest_done.is_none());
+
+        state.latest_seq = 3;
+        state.busy = true;
+        state.active_id = Some(2);
+        state.pending = Some((3, "new.png".to_owned(), None, 0));
+        assert!(!cancel_image_copy_state(&mut state, 2), "old cancellation cannot cancel a new request");
+        finish_image_copy(&mut state, 2, || { commits += 1; result() });
+        assert_eq!(commits, 0);
+        assert_eq!(state.pending.as_ref().unwrap().0, 3);
+        state.pending = None;
+        finish_image_copy(&mut state, 3, || { commits += 1; result() });
+        assert_eq!(commits, 1);
+        assert_eq!(state.latest_done.as_ref().unwrap().request_id, 3);
+
+        state.latest_seq = 4;
+        state.latest_done = None;
+        state.pending = Some((4, "queued.png".to_owned(), None, 0));
+        assert!(cancel_image_copy_state(&mut state, 4));
+        assert!(state.pending.is_none());
+        assert!(state.latest_done.is_none());
+        assert!(!state.busy);
+    }
+
+    #[test]
+    fn test_viewer_rotation_copy_pixel_transform_is_clockwise_and_lossless() {
+        let source = image::RgbaImage::from_fn(3, 2, |x, y| {
+            image::Rgba([(x * 60 + y * 5) as u8, (y * 100 + x) as u8, 12, 255])
+        });
+        let mut png_bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(source.clone())
+            .write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .unwrap();
+        let data_url = format!("data:image/png;base64,{}", base64_encode(&png_bytes));
+        let (width, height, dib) = rotate_image_data_url_to_dib(&data_url, 90).unwrap();
+        assert_eq!((width, height), (2, 3));
+        let clockwise = image::imageops::rotate90(&source);
+        for y in 0..height as usize {
+            for x in 0..width as usize {
+                let dib_y = height as usize - 1 - y;
+                let offset = (dib_y * width as usize + x) * 4;
+                let pixel = [dib[offset + 2], dib[offset + 1], dib[offset], dib[offset + 3]];
+                assert_eq!(pixel, clockwise.get_pixel(x as u32, y as u32).0);
+            }
+        }
+
+        let (preview_width, preview_height, preview_dib) = rotate_image_data_url_to_dib(&data_url, 0).unwrap();
+        assert_eq!((preview_width, preview_height), (3, 2));
+        for y in 0..preview_height as usize {
+            for x in 0..preview_width as usize {
+                let dib_y = preview_height as usize - 1 - y;
+                let offset = (dib_y * preview_width as usize + x) * 4;
+                let pixel = [preview_dib[offset + 2], preview_dib[offset + 1], preview_dib[offset], preview_dib[offset + 3]];
+                assert_eq!(pixel, source.get_pixel(x as u32, y as u32).0);
+            }
+        }
+        for (degrees, expected) in [
+            (180, image::imageops::rotate180(&source)),
+            (270, image::imageops::rotate270(&source)),
+        ] {
+            let (rotated_width, rotated_height, rotated_dib) = rotate_image_data_url_to_dib(&data_url, degrees).unwrap();
+            assert_eq!((rotated_width, rotated_height), (expected.width() as i32, expected.height() as i32));
+            for y in 0..rotated_height as usize {
+                for x in 0..rotated_width as usize {
+                    let dib_y = rotated_height as usize - 1 - y;
+                    let offset = (dib_y * rotated_width as usize + x) * 4;
+                    let pixel = [rotated_dib[offset + 2], rotated_dib[offset + 1], rotated_dib[offset], rotated_dib[offset + 3]];
+                    assert_eq!(pixel, expected.get_pixel(x as u32, y as u32).0, "rotation {degrees} at ({x}, {y})");
+                }
+            }
+        }
+        assert!(rotate_image_data_url_to_dib(&data_url, 45).is_err());
+    }
 
     #[test]
     fn test_encode_png_rgba_header_and_ihdr() {

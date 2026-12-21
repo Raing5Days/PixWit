@@ -28,12 +28,12 @@
 
 ## C. 原生引擎（Rust / Win32 / FFI）约束
 
-- **C-14 UI 线程零阻塞**：禁止在 UI 线程同步执行 UIA/MSAA COM 遍历、目录全量索引/解码、SQLite 建索引、OCR 推理、视频探测/抽帧/导出、透视矫正、系统打印；统一走后台 worker，FFI 只暴露异步 request/poll（或等价非阻塞），并移除易误用的同步导出。参考 KB-03。
-- **C-15 异步 latest-wins 与清理**：后台请求合并为 latest-wins，带 generation/requestId；切项/关闭/取消递增版本并丢弃过期结果；失败与取消必须清理 staging/临时状态。参考 KB-04。
+- **C-14 UI 线程零阻塞**：禁止在 UI 线程同步执行 UIA/MSAA COM 遍历、目录全量索引/解码、SQLite 建索引、OCR 推理、视频探测/抽帧/导出、系统打印、图片解码/剪贴板转换、编辑预览与确认保存，统一走后台 worker，FFI 只暴露异步 request/poll（或等价非阻塞），并移除易误用的同步导出。透视矫正已按用户决定移除。参考 KB-03。
+- **C-15 异步 latest-wins 与清理**：可取消的后台请求合并为 latest-wins，带 generation/requestId，用户明确确认的文件保存应继续完成，切图后仅丢弃其界面回写。切项/关闭/取消递增版本并丢弃过期结果；失败与取消必须清理 staging/临时状态。参考 KB-04。
 - **C-16 录制时钟与收尾**：音视频共用 QPC 活动时钟与 StartGate，暂停不计时，停止先冻结同一时间戳再 flush；`stop_recording` 立即返回，收尾在后台；退出必须同步等待活跃 finalize、后台清理与终态日志，空闲态不得误等历史结果；优化性能前先分段测量并记录基线；finalize 必须通过 `RecordFinalizeStatus.timings` 或 `%LOCALAPPDATA%\PixWit\viewer_launch.log` 暴露 `worker_join/audio_flush/muxing/validating/saving/done` 耗时，audio flush 仅计自身 flush/join，不得包含 worker 等待。成功原子提升后允许延迟清理 staging，失败/异常路径不得延迟清理。启动残留清理以无活跃 recorder、cleanup 和 log 为条件，不依赖本进程曾有结果。成功后清理失败必须经独立、一次性消费的警告队列送达 UI，并保留最终文件成功状态、最终路径和残留目录；队列不得随下次录制重置。queue 在 finalize 入口固定，panic/spawn 失败必须分别测量资源回收与一次同步清理，中断且未完成测量的阶段用 null/na。参考 KB-08。
 - **C-17 Windows 坐标/DPI/窗口**：多屏使用虚拟桌面原点（允许负坐标）；冻结预览严格 1:1 物理像素不降采样；DWM 可见框用 `DWMWA_EXTENDED_FRAME_BOUNDS`；UIA 缓存设 TTL 滑动续期与硬上限，负结果退避。参考 KB-11。
 - **C-18 文件关联与实例**：开发宿主不写入 HKCU 关联命令，走 `dev-open-bridge.vbs` + `open_queue`；正式版注册 `PixWit.exe "%1"` 并保留单实例转发；队列兼容 UTF-8 与 UTF-16LE/BE，过期条目跳过。参考 KB-09。
-- **C-19 OCR/媒体输入可信边界**：OCR 只按请求传入的路径解码，不读剪贴板；异步画廊刷新/直开合并后必须按当前显示路径重映射选中索引，缺项时重载或退出，禁止保留旧数字索引指向新文件；OCR 发起前确认显示图片与选中项一致，结果应用前校验路径/requestId，导出同一会话数据；不引入网络请求或云模型。参考 KB-10。
+- **C-19 OCR/媒体输入可信边界**：OCR 只按请求传入的路径解码，不读剪贴板；异步画廊刷新/直开合并后必须按当前显示路径重映射选中索引，缺项时重载或退出，禁止保留旧数字索引指向新文件；OCR 发起前确认显示图片与选中项一致，结果应用前校验路径/requestId，导出同一会话数据；查看器旋转或未保存预览后的图片复制必须以当前显示数据为源，0° 预览也需可复制，后台完成前及写入剪贴板前校验显示路径与选中路径一致，切图/关闭时作废 requestId。不引入网络请求或云模型。参考 KB-10/KB-14。
 
 ## D. 验证、流程与文档约束
 
