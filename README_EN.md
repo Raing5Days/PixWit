@@ -11,7 +11,7 @@ PixWit is a Windows screenshot, screen recording, and high-performance media vie
 - **User guide (Chinese)**: [docs/USER_GUIDE.md](docs/USER_GUIDE.md)
 - **License**: [GPL-3.0](LICENSE), retaining upstream attribution to `yun-cun-li/PixWit`
 
-> ZIP SHA-256: `a03073451acab18277bc2cc7c78880ccd925711f1d29d7a3407d421fe243e085`
+> ZIP SHA-256: `374cacfde82c93a3159d69829995177a11a748aff136245da297759a37df5baf`
 
 ## Features
 

@@ -2,7 +2,7 @@
   "version": "2.1.7-nsh.2",
   "releaseDate": "2026-12-21",
   "releaseNotes": "预览编辑确认保存、旋转后复制当前显示像素、系统打印保留，并移除未达到拖拽验收标准的透视校正入口。",
-  "sha256": "待发布后填入",
+  "sha256": "374cacfde82c93a3159d69829995177a11a748aff136245da297759a37df5baf",
   "releasePage": "https://github.com/Raing5Days/PixWit/releases/tag/v2.1.7-nsh.2",
   "allReleases": "https://github.com/Raing5Days/PixWit/releases",
   "downloads": {

@@ -40,7 +40,7 @@ Release 页面附带 ZIP 的 SHA-256。可在 PowerShell 中核对：
 Get-FileHash .\PixWit-v2.1.7-nsh.2-windows-x64.zip -Algorithm SHA256
 ```
 
-本版本校验值将在发布后更新。
+本版本校验值：`374cacfde82c93a3159d69829995177a11a748aff136245da297759a37df5baf`。
 
 - [查看 GitHub Release](https://github.com/Raing5Days/PixWit/releases/tag/v2.1.7-nsh.2)
 - [全部历史版本](https://github.com/Raing5Days/PixWit/releases)

@@ -52,7 +52,7 @@ description: PixWit 下载、解压运行、本地依赖与数据目录
 
 ## 更新与校验
 
-- 新版本从 [GitHub Releases](https://github.com/Raing5Days/PixWit/releases) 获取；本版本 ZIP SHA-256 为 `a03073451acab18277bc2cc7c78880ccd925711f1d29d7a3407d421fe243e085`。
+- 新版本从 [GitHub Releases](https://github.com/Raing5Days/PixWit/releases) 获取；本版本 ZIP SHA-256 为 `374cacfde82c93a3159d69829995177a11a748aff136245da297759a37df5baf`。
 - 可用 PowerShell 校验：
   ```powershell
   Get-FileHash .\PixWit-v2.1.7-nsh.2-windows-x64.zip -Algorithm SHA256

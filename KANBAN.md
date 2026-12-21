@@ -118,9 +118,11 @@
 
 ## Done（已收口里程碑）
 
-- [ ] **v2.1.7-nsh.2 — PR #39 合并后的本地正式版发布（2026-12-21）**
+- [x] **v2.1.7-nsh.2 — PR #39 合并后的本地正式版发布（2026-12-21）**
   - 已确认当前开放 Issue 只有 #5、#19、#22、#37，均为 enhancement 或待定方案，没有可直接修复的 bug 类型 Issue。
-  - 发布内容：PR #39 合并后的预览保存、旋转后复制、系统打印保留、透视校正移除，以及对应回归测试和文档同步。待完成 `nsh check`、`nsh test`、Rust 测试、文档构建、便携包校验和正式安装版替换。
+  - 发布内容：PR #39 合并后的预览编辑确认保存、旋转后复制当前显示像素、系统打印保留、透视校正入口移除，以及对应回归测试和文档同步。
+  - `nsh check`、`nsh test` 148/148、Rust 101/101、`npm run build` 均通过。便携包 `PixWit-v2.1.7-nsh.2-windows-x64.zip` SHA-256 为 `374cacfde82c93a3159d69829995177a11a748aff136245da297759a37df5baf`，包内 `PixWit.exe` FileVersion 为 `2.1.7.2`。
+  - 已从 `app/.nsh/out/PixWit` 替换正式版 `C:\Users\wty80\AppData\Local\Programs\PixWit`，替换前确认目录均为 31 个文件且当时无 PixWit 进程。设置、历史和 `%LOCALAPPDATA%\PixWit` 离线依赖未触碰。
 
 - [x] **正式版安装清理、文档对齐与仓库分支收敛（2026-12-19）**
   - **正式版安装与关联切换**：本机正式版位于 `C:\Users\wty80\AppData\Local\Programs\PixWit\PixWit.exe`（ProductVersion `2.1.7` / FileVersion `2.1.7.1`），bundle 含 `nsh/`、`dxcompiler.dll` 与许可证；登录启动项 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 的 `io.github.raing5days.pixwit` 及开始菜单快捷方式 `Start Menu\Programs\PixWit\PixWit.lnk` 均指向新目录。图片 7 + 视频 6 共 13 项后缀的 HKCU 关联、`PixWit.Image`、`PixWit.exe`、`Applications\PixWit.exe` 的 `shell\open\command` 均已切换正式版；清理了 `dev-open-bridge.vbs`、`open_queue` 与 `Applications\nsh-app-pixwit-native-windows-host.exe` 旧注册。Windows 视频 `UserChoice` 仍由系统媒体 AppX 占据，Open With 已指向新版 PixWit。
