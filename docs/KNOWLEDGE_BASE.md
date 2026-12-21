@@ -1,8 +1,8 @@
 # PixWit 本地研发知识库
 
 > 适用范围：`D:\Proj\PixWit_2开`（`perf/optimization` 及后续分支）。
-> 配套硬约束见 [CONSTRAINTS.md](CONSTRAINTS.md)，NSH 平台细节见 [NSH_KNOWLEDGE_BASE.md](NSH_KNOWLEDGE_BASE.md)，任务状态见 [KANBAN.md](../KANBAN.md)。
-> 最近更新：2026-12-20。
+> 配套硬约束见 [CONSTRAINTS.md](CONSTRAINTS.md)，NSH 平台细节见 [NSH_KNOWLEDGE_BASE.md](https://github.com/Raing5Days/PixWit/blob/perf/optimization/docs/NSH_KNOWLEDGE_BASE.md)，任务状态见 [KANBAN.md](https://github.com/Raing5Days/PixWit/blob/perf/optimization/KANBAN.md)。
+> 最近更新于 2026-12-21。
 
 ## 1. 使用方式
 
@@ -13,7 +13,7 @@
    - 补充可复现该根因的回归测试（纯函数或状态机测试优先）；
    - 实机可见行为必须给出用户实机验收步骤，无头测试通过不能替代实机验收；
    - 如果一条新约束能防止同类问题再次发生，同步写入 `CONSTRAINTS.md`，而不是只留在聊天记录里。
-4. **收口后**：在对应条目的「证据」中补充 Issue/PR/commit 与测试数，并更新 [KANBAN.md](../KANBAN.md)。
+4. **收口后**：在对应条目的「证据」中补充 Issue/PR/commit 与测试数，并更新 [KANBAN.md](https://github.com/Raing5Days/PixWit/blob/perf/optimization/KANBAN.md)。
 
 ## 2. 缺陷模式索引
 
@@ -110,7 +110,7 @@
   - 禁用态按钮必须使用成对的禁用语义色（如 `resolveDisabledControlColors` 返回 `bgSubtle` 底色 + `textSecondary` 前景），禁止只换浅底却沿用 `textOnAccent` 白色前景；
   - 浅色主题每套配色保留同色相的低饱和 surface/card/border/glass 层次，并保证文字对比度；
   - 新增颜色必须同时检查深色、浅色与跟随系统，以及至少多套主题色。
-- **回归防护**：主题模式/浅色调色板/i18n 单测；浮层遮罩与禁用按钮在深/浅各 6 套主题下的 WCAG 对比度单测；实机切换深色、浅色、跟随系统与主题色检查所有主要窗口。
+- **回归防护**：主题模式/浅色调色板/i18n 单测；浮层遮罩与禁用按钮在深/浅各 6 套主题下的 WCAG 对比度单测；#31 翻译入口使用主题响应式组件与 SVG tintColor，增加按钮尺寸、相邻动作、12 套深浅配色动态切换、双语提示与无网络请求的无头测试；实机切换深色、浅色、跟随系统与主题色检查所有主要窗口。
 - **证据**：PR #16 已实现主题模式与 6 套浅色；PR #29 修复 Issue #17/#18/#23；Issue #30（PR #32）禁用播放/暂停按钮白字压浅底：新增成对禁用色与 12 套主题对比度回归测试（>4.5），`nsh test` 130/130，待实机验收。
 
 ### KB-07 多层级窗口的 Esc 由组件分层处理
@@ -136,8 +136,12 @@
   - 退出路径有同步等待收尾；任何优化不得回退原子落盘与失败清理语义；
   - 性能回归必须分段记录 `worker_join/audio_flush → muxing → validating → saving → done` 耗时后再判断瓶颈；阶段耗时通过 `RecordFinalizeStatus.timings` 和 `%LOCALAPPDATA%\PixWit\viewer_launch.log` 留存。
   - 停止已通过同一个 stop flag 唤醒音视频线程后，视频 worker join 与 WASAPI flush 应并行完成；不要再新建仅用于等待的顺序线程，`audio_flush_ms` 只能计 WASAPI flush/join 自身。成功原子提升后可以让 UI 先确认有效最终路径，再异步清理该次 staging；以 pending-cleanup 屏障保护下一次录制、启动残留清理与进程退出，且绝不删除共享 `.pixwit-tmp` 根目录。启动残留清理判断空闲状态时不得要求本进程曾有 finalize result。清理失败要保留已保存文件的成功状态并明确报告残留；失败封装仍同步 join/flush 后清理 staging。
-- **回归防护**：共享时钟/帧音对齐单测、临时命名/原子替换/失败清理单测、启动残留清理空闲门槛、退出同步等待、finalize timing 序列化测试；实机录屏与停止响应验收。
+  - #35 清理警告通过独立的一次性消费队列与 `pollRecordingCleanup` 送达，不能只追加到 UI 已停止轮询的 finalize result；警告保留最终文件与残留目录，不能将已保存视频改为失败，也不能被下次录制重置丢弃。前端复用现有后台检查，仅待清理时轮询；退出在原生同步屏障后无条件消费最后一批警告。
+  - #36 queue 在进入 finalize/处理 spawn 失败时固定；panic 后显式回收 recorder 并同步清理一次，分别记录 worker/audio/cleanup。完整测量缺失的中断阶段序列化为 `null`、日志显示 `na`，不能用总耗时充当 queue 或用硬编码零掩盖回收耗时。
+- **回归防护**：共享时钟/帧音对齐单测、临时命名/原子替换/失败清理单测、启动残留清理空闲门槛、退出同步等待、finalize timing 序列化测试；增加清理失败告警一次消费、跨录制保留、panic/spawn 失败资源回收与阶段中断计时测试；实机录屏、系统通知与停止响应仍需验收。
 - **证据**：#3（实机通过）；#26（阶段计时、并行尾部等待、结构化 MP4 校验和成功后延迟清理已实现，`nsh check` 通过，`nsh test` 138/138；容器校验单项有本机基准，完整停录阶段仍待实机录制对比并回填）。
+- **CI 补充**由 PR [#38](https://github.com/Raing5Days/PixWit/pull/38) 跟踪。首轮远端 147 项测试全部通过，但 JUnit 父目录不存在导致报告写入失败。工作流先创建目录再执行测试，本地从新建目录验证 147/147 且 XML 报告可解析，远端重跑同时核对命令退出码与报告上传。对应 C-20。
+- **本次验证**覆盖 #31/#35/#36，`nsh check` 通过，`nsh test` 147/147，Rust 单测 101/101，文档站构建通过。2026-12-21 用户在开发版本机验收后反馈「目前没问题」。正常录屏日志确认成功保存并发起打开，native finalize 总耗时 196.4 ms（queue 0.5、worker join 83.7、audio flush 8.6、muxing 104.5、validating 6.2、saving 0.8、cleanup 1.2 ms），停止请求至 UI 完成 209.7 ms。该数据为本次短录屏单次观测。清理失败系统通知、panic/spawn 失败及退出异常边界由故障注入/契约测试覆盖，本轮未在桌面实机触发。未部署正式版。
 
 ### KB-09 文件关联在开发宿主与正式版走不同路径
 

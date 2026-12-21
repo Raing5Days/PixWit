@@ -4285,6 +4285,11 @@ impl PixWitCore {
         serde_json::to_string(&res).unwrap_or_default()
     }
 
+    /// Drains one-time recording cleanup warnings without waiting for cleanup.
+    pub fn poll_recording_cleanup() -> String {
+        serde_json::to_string(&media::poll_recording_cleanup()).unwrap_or_default()
+    }
+
     /// Queries the live recording state and elapsed seconds.
     pub fn get_recording_status() -> String {
         let res = media::get_recording_status();

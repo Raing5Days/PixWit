@@ -24,6 +24,7 @@ import pinIcon from "./assets/icons/pin.svg";
 import rectIcon from "./assets/icons/rect.svg";
 import saveIcon from "./assets/icons/save.svg";
 import scanIcon from "./assets/icons/scan.svg";
+import { SelectionTranslateButton } from "./SelectionTranslateButton";
 import textIcon from "./assets/icons/text.svg";
 import undoIcon from "./assets/icons/undo.svg";
 import {
@@ -73,8 +74,11 @@ import {
   createViewerWindowOptions,
 } from "./windowOptions";
 import {
+  consumeRecordingCleanupStatus,
   formatRecordingFinalizeUiLog,
   formatRecordingMeta,
+  type RecordingCleanupStatus,
+  type RecordingFinalizeTimings,
   physicalRectToLogicalRect,
 } from "./recordingLogic";
 import { cleanupEditorSession } from "./MediaEditor";
@@ -201,25 +205,13 @@ interface RecordStatusResult {
   message: string;
 }
 
-interface RecordFinalizeTiming {
-  queueMs?: number;
-  workerJoinMs?: number;
-  audioFlushMs?: number;
-  muxingMs?: number;
-  validatingMs?: number;
-  savingMs?: number;
-  cleanupMs?: number;
-  cleanupDeferred?: boolean;
-  totalMs?: number;
-}
-
 interface RecordFinalizeStatus {
   active: boolean;
   done: boolean;
   stage?: string;
   error?: string | null;
   result: RecordStatusResult | null;
-  timings?: RecordFinalizeTiming | null;
+  timings?: RecordingFinalizeTimings | null;
 }
 
 interface UiProbeResult {
@@ -392,6 +384,7 @@ const toastMessage = signal<string | null>(null);
 
 let recPollTimer: number | undefined;
 let recFinalizeTimer: number | undefined;
+let recCleanupPending = false;
 let recFinalizeHideTimer: number | undefined;
 let recFinalizeRequestAt: number | undefined;
 let recFinalizeResponseAt: number | undefined;
@@ -1172,6 +1165,7 @@ function startRecordFinalizePoll(fallbackPath: string, requestAt: number, respon
     }
     recFinalizeTimer = undefined;
     if (poll.done && poll.result) {
+      recCleanupPending = true;
       const uiDoneAt = performance.now();
       const path = poll.result.filePath || fallbackPath;
       const outcome = poll.result.ok && Boolean(path) ? "success" : "failure";
@@ -1249,6 +1243,22 @@ function startRecordingTimer() {
   }, 500);
 }
 
+function pollRecordingCleanupWarnings() {
+  const status = parseJson<RecordingCleanupStatus>(PixWitCore.pollRecordingCleanup(), {
+    pending: true,
+    warnings: [],
+  });
+  recCleanupPending = consumeRecordingCleanupStatus(status, (warning) => {
+    statusHint.set(warning.message);
+    PixWitCore.logViewerEvent(`record_cleanup_warning path=${JSON.stringify(warning.filePath)} message=${JSON.stringify(warning.message)}`);
+    notifyRecordingDone(
+      tr("PixWit 视频已保存，暂存清理失败", "PixWit video saved, temporary cleanup failed"),
+      warning.message,
+      "pixwit-recording-cleanup",
+    );
+  });
+}
+
 function notifyRecordingDone(title: string, body: string, id = "pixwit-recording-finalize") {
   if (!isAvailable) return;
   try {
@@ -1319,6 +1329,9 @@ function exitRecordingAnnotation() {
 }
 
 function startScreenRecording(x: number, y: number, w: number, h: number) {
+  // Drain a completed older cleanup warning before the next recording resets
+  // finalize state. The independent native warning queue also survives resets.
+  if (recCleanupPending) pollRecordingCleanupWarnings();
   const audioCfg = getConfiguredRecordAudio();
   const res = parseJson<RecordStatusResult>(
     PixWitCore.startRecording(x, y, w, h, getConfiguredRecordFps(), audioCfg.system, audioCfg.mic),
@@ -1811,6 +1824,7 @@ function initDesktopIntegrations() {
       lastTraySyncKey = traySyncKey;
       syncTrayMenu();
     }
+    if (recCleanupPending) pollRecordingCleanupWarnings();
     const pending = PixWitCore.takePendingOpenFile().trim();
     if (pending) {
       PixWitCore.logViewerEvent(`ipcPendingOpen: ${pending}`);
@@ -1826,6 +1840,9 @@ function initDesktopIntegrations() {
       recPollTimer = undefined;
     }
     PixWitCore.stopRecordingBlocking();
+    // Quit may beat the first done poll, so drain after the native barrier
+    // even when the frontend has not observed a published result yet.
+    pollRecordingCleanupWarnings();
     stopScrollStatusPoller();
     PixWitCore.cancelScrollCapture();
     if (pendingOpenTimer !== undefined) {
@@ -2154,6 +2171,7 @@ function RegionSelectorOverlay() {
     },
   });
 
+  const toolbarSize = signal({ width: 890, height: 40 });
   const stage = () => overlayStage();
   const activeSelection = () => {
     if (stage() === "idle") {
@@ -2176,8 +2194,8 @@ function RegionSelectorOverlay() {
       r(),
       ob().width,
       ob().height,
-      820,
-      40,
+      toolbarSize().width,
+      toolbarSize().height,
       subBarW(),
       34,
       activeTool() !== "none",
@@ -2854,11 +2872,19 @@ function RegionSelectorOverlay() {
       {showToolbar() ? (
         <>
           <View
+            onLayout={(e) => {
+              const next = e.bounds.size;
+              const prev = toolbarSize();
+              if (next.width !== prev.width || next.height !== prev.height) {
+                toolbarSize.set({ width: next.width, height: next.height });
+              }
+            }}
             style={{
               position: "absolute",
               left: barLayout().mainLeft,
               top: barLayout().mainTop,
-              height: 40,
+              minHeight: 40,
+              maxWidth: Math.max(0, ob().width - 16),
               backgroundColor: T.glassToolbar,
               borderRadius: 10,
               borderCurve: "continuous",
@@ -2866,7 +2892,10 @@ function RegionSelectorOverlay() {
               borderColor: T.borderHairline,
               paddingLeft: 6,
               paddingRight: 6,
+              paddingTop: 5,
+              paddingBottom: 5,
               flexDirection: "row",
+              flexWrap: "wrap",
               alignItems: "center",
               gap: 4,
               boxShadow: [{ x: 0, y: 10, blur: 28, color: "rgba(0, 0, 0, 0.55)" }],
@@ -2935,7 +2964,7 @@ function RegionSelectorOverlay() {
 
             <View style={{ width: 1, height: 18, backgroundColor: T.borderDivider, marginLeft: 2, marginRight: 2 }} />
 
-            {/* OCR / 录屏 统一功效胶囊 */}
+            {/* OCR / 翻译 / 录屏 / 长截图 */}
             <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
               <Button
                 onPress={handleOverlayOcr}
@@ -2960,6 +2989,8 @@ function RegionSelectorOverlay() {
                 <Image src={scanIcon} style={{ width: 13, height: 13, tintColor: T.violetTint }} />
                 <Text style={{ color: T.violetTint, fontSize: 11.5, fontWeight: "600" }}>OCR</Text>
               </Button>
+
+              <SelectionTranslateButton onPress={showToast} />
 
               <Button
                 onPress={handleOverlayRecord}

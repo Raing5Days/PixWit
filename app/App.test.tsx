@@ -36,6 +36,7 @@ import {
   REGION_OVERLAY_WINDOW_OPTIONS,
 } from "./windowOptions";
 import {
+  consumeRecordingCleanupStatus,
   formatRecordingFinalizeUiLog,
   formatRecordingMeta,
   physicalRectToLogicalRect,
@@ -341,6 +342,21 @@ test("computeFloatingBarLayout places below, flips above near bottom, and tucks 
   );
   expect(fullscreen.mainTop).toBe(1080 - 38 - 12);
   expect(fullscreen.subTop).toBe(fullscreen.mainTop - 34 - 6);
+});
+
+test("floating toolbar uses measured width and wrapped height within viewport margins", () => {
+  for (const viewportWidth of [640, 1024, 1920]) {
+    for (const measured of [{ width: viewportWidth - 16, height: 78 }, { width: 540, height: 40 }]) {
+      const layout = computeFloatingBarLayout(
+        { x: viewportWidth - 100, y: 650, w: 100, h: 60 },
+        viewportWidth, 720, measured.width, measured.height, 252, 34, true,
+      );
+      expect(layout.mainLeft).toBeGreaterThanOrEqual(8);
+      expect(layout.mainLeft + measured.width).toBeLessThanOrEqual(viewportWidth - 8);
+      expect(layout.mainTop + measured.height).toBeLessThanOrEqual(712);
+      expect(layout.subTop + 34 + 6).toBeLessThanOrEqual(layout.mainTop);
+    }
+  }
 });
 
 test("findWindowRectAtPoint maps DWM physical coords to overlay coords and skips full-desktop shell", () => {
@@ -734,6 +750,64 @@ test("recording finalize UI log serializes failure result and all missing timing
   expect(log).toContain("request_to_response=10.0ms request_to_ui_done=25.0ms");
   expect(log).toContain("total=na queue=1.0ms workerJoin=na audioFlush=na muxing=na validating=na saving=na cleanup=9.0ms cleanupDeferred=false");
   expect(log).toContain('native_error="worker exited" native_result="录屏校验失败"');
+});
+
+test("recording cleanup warnings arrive after save without repeating completion or delaying availability", () => {
+  const notifications: string[] = [];
+  const notify = (warning: { filePath: string; message: string }) => notifications.push(warning.message);
+  // Video publication is independent. Polling cleanup only consumes warnings.
+  expect(consumeRecordingCleanupStatus({ pending: true, warnings: [] }, notify)).toBe(true);
+  expect(notifications).toEqual([]);
+  const message = "视频已保存，暂存清理失败";
+  expect(consumeRecordingCleanupStatus({ pending: false, warnings: [{ filePath: "saved.mp4", message }] }, notify)).toBe(false);
+  expect(notifications).toEqual([message]);
+  expect(consumeRecordingCleanupStatus({ pending: false, warnings: [] }, notify)).toBe(false);
+  expect(notifications).toEqual([message]);
+  // An older recording warning remains meaningful while a newer task is pending.
+  expect(consumeRecordingCleanupStatus({ pending: true, warnings: [{ filePath: "older.mp4", message: "older cleanup" }] }, notify)).toBe(true);
+  expect(notifications).toEqual([message, "older cleanup"]);
+});
+
+test("recording finalize null timing remains unmeasured in UI diagnostics", () => {
+  const log = formatRecordingFinalizeUiLog({
+    outcome: "failure",
+    timings: { queueMs: 2, workerJoinMs: null, audioFlushMs: null, muxingMs: null, validatingMs: 0, savingMs: 0, cleanupMs: 3, totalMs: 25 },
+  });
+  expect(log).toContain("queue=2.0ms workerJoin=na audioFlush=na muxing=na validating=0.0ms saving=0.0ms cleanup=3.0ms");
+  expect(log).toContain("total=25.0ms");
+});
+
+test("translation entry keeps SVG button sizing, neighbor actions and reactive theme colors", async () => {
+  const app = await open("./tests/SelectionTranslateHarness.tsx", { width: 900, platform: "windows", clock: {} });
+  const expectedOrder = ["OCR", "翻译", "录屏", "长截图"];
+  let previousRight = 0;
+  for (const label of expectedOrder) {
+    const bounds = app.layout(`label:${label}`)!;
+    expect(bounds.x).toBeGreaterThanOrEqual(previousRight);
+    previousRight = bounds.x + bounds.width;
+  }
+  expect(app.layout("label:翻译")!.height).toBe(28);
+  expect(app.viewStyle("label:翻译")!.borderWidths).toEqual([1, 1, 1, 1]);
+  expect(app.viewStyle("label:翻译")!.cornerRadii).toEqual([7, 7, 7, 7]);
+  const darkColor = app.spanStyle("text:翻译").color;
+  for (let index = 0; index < THEME_LIST.length * 2; index++) {
+    const style = app.spanStyle("text:翻译");
+    expect(style.fontSize).toBe(11.5);
+    expect(style.color.length).toBeGreaterThan(0);
+    if (index === THEME_LIST.length) expect(style.color).not.toBe(darkColor);
+    await app.hover("label:翻译");
+    await app.press("label:下一主题");
+  }
+  await app.press("label:翻译");
+  expect(app.texts()).toContain("翻译功能待接入，当前选区保持不变");
+  for (const label of ["OCR", "录屏", "长截图"]) {
+    await app.press(`label:${label}`);
+    expect(app.texts()).toContain(label);
+  }
+  await app.press("label:English");
+  await app.press("label:Translate");
+  expect(app.texts()).toContain("Translation is not available yet. Your selection is unchanged.");
+  expect(app.requests()).toEqual([]);
 });
 
 test("mediaKinds classifies images/videos, extracts launch/drop args, and rejects lookalikes", () => {

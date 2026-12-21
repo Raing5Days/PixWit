@@ -259,6 +259,11 @@ pub struct AudioSession {
 }
 
 impl AudioSession {
+    #[cfg(test)]
+    pub(crate) fn from_test_worker(handle: std::thread::JoinHandle<Option<PathBuf>>) -> Self {
+        Self { stop: Arc::new(AtomicBool::new(false)), handle: Some(handle) }
+    }
+
     fn stop_inner(&mut self) -> Option<PathBuf> {
         self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
         self.handle.take().and_then(|h| h.join().ok()).flatten()
