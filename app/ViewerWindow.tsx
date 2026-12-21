@@ -15,21 +15,14 @@ import {
 } from "./mediaKinds";
 import { cleanupEditorSession, handleEditorKeyDown, MediaEditorPanel, prepareEditorSession } from "./MediaEditor";
 import { closeGifEditor, GifFrameEditorPanel, gifEditorOpen, openGifEditor } from "./GifFrameEditor";
-import {
-  cornersToImagePixels,
-  createDefaultPerspectiveCorners,
-  findNearestCornerIndex,
-  fitImageContainRect,
-  isConvexQuad,
-  movePerspectiveCorner,
-  type PerspectivePoint,
-} from "./perspectiveLogic";
 import { t, tr } from "./i18n";
 import { captureTrackOriginPageX, trackXFromPointer } from "./pointerTrackLogic";
 import { createVideoProgressInteractionPolicy } from "./videoProgressLogic";
 import { getTheme, resolveDisabledControlColors } from "./theme";
+import { createViewerImageCopyRequest } from "./viewerCopyLogic";
 import {
   canApplyViewerOcrResult,
+  canApplyViewerEditResult,
   canExportViewerOcrSession,
   findMediaIndexByPath,
   normalizeMediaPathKey as normalizePathKey,
@@ -200,17 +193,38 @@ interface InsightAsyncResult {
   result?: InsightResult | null;
 }
 
-interface PerspectiveAsyncResult {
+interface ImageEditAsyncResult {
   ready: boolean;
   inFlight: boolean;
   requestId: number;
-  result?: {
-    ok: boolean;
-    outputPath?: string;
-    width?: number;
-    height?: number;
-    message: string;
-  } | null;
+  result?: ImageEditPreview | null;
+}
+
+interface ImageEditPreview {
+  ok: boolean;
+  editId: number;
+  sourcePath: string;
+  dataUrl: string;
+  width: number;
+  height: number;
+  format: string;
+  fileSize: number;
+  overwriteSupported: boolean;
+  message: string;
+}
+
+interface ImageEditCommitAsyncResult {
+  ready: boolean;
+  inFlight: boolean;
+  requestId: number;
+  result?: { ok: boolean; outputPath: string; message: string } | null;
+}
+
+interface ImageCopyAsyncResult {
+  ready: boolean;
+  inFlight: boolean;
+  requestId: number;
+  result?: CopyResult | null;
 }
 
 interface PrintAsyncResult {
@@ -270,22 +284,24 @@ const viewerInsightMarkdown = signal<string>("");
 const viewerInsightMeta = signal<InsightResult | null>(null);
 const viewerInsightBusy = signal<boolean>(false);
 const viewerInsightError = signal<string | null>(null);
-const perspectiveBusy = signal<boolean>(false);
-const perspectiveError = signal<string | null>(null);
+const viewerEditPreview = signal<ImageEditPreview | null>(null);
+const viewerEditBusy = signal<boolean>(false);
+const viewerEditSaving = signal<boolean>(false);
+let viewerSaveRequestId = 0;
+let viewerSavePollTimer: number | undefined;
+const viewerEditError = signal<string | null>(null);
 const printBusy = signal<boolean>(false);
 const printError = signal<string | null>(null);
 let viewerOcrRequestId = 0;
 let viewerOcrPollTimer: number | undefined;
 let viewerInsightRequestId = 0;
 let viewerInsightPollTimer: number | undefined;
-let perspectiveRequestId = 0;
-let perspectivePollTimer: number | undefined;
+let viewerEditRequestId = 0;
+let viewerEditPollTimer: number | undefined;
+let viewerCopyRequestId = 0;
+let viewerCopyPollTimer: number | undefined;
 let printRequestId = 0;
 let printPollTimer: number | undefined;
-const perspectiveMode = signal<boolean>(false);
-const perspectiveCorners = signal<PerspectivePoint[]>(createDefaultPerspectiveCorners());
-const perspectiveStageSize = signal<{ width: number; height: number }>({ width: 0, height: 0 });
-let perspectiveDragIndex = -1;
 const showInfoHud = signal<boolean>(false);
 const showEditMenu = signal<boolean>(false);
 const isDragOver = signal<boolean>(false);
@@ -370,11 +386,22 @@ function clearViewerInsightState() {
   viewerInsightMeta.set(null);
 }
 
-function cancelPerspectiveWork() {
-  perspectiveRequestId += 1;
-  perspectivePollTimer = clearViewerPollTimer(perspectivePollTimer);
-  perspectiveBusy.set(false);
-  perspectiveError.set(null);
+function cancelViewerEditWork() {
+  // Explicitly confirmed saves finish in the background, including after item changes.
+  const previousPreview = viewerEditPreview();
+  if (previousPreview) PixWitCore.cancelImageEditPreview(previousPreview.editId);
+  else PixWitCore.cancelImageEditPreview(0);
+  viewerEditRequestId += 1;
+  viewerEditPollTimer = clearViewerPollTimer(viewerEditPollTimer);
+  viewerEditBusy.set(false);
+  viewerEditError.set(null);
+  viewerEditPreview.set(null);
+}
+
+function cancelViewerCopyWork() {
+  if (viewerCopyRequestId > 0) PixWitCore.cancelImageCopy(viewerCopyRequestId);
+  viewerCopyRequestId = 0;
+  viewerCopyPollTimer = clearViewerPollTimer(viewerCopyPollTimer);
 }
 
 function cancelPrintWork() {
@@ -387,10 +414,9 @@ function cancelPrintWork() {
 function resetViewerToolsState() {
   clearViewerOcrState();
   clearViewerInsightState();
-  cancelPerspectiveWork();
+  cancelViewerEditWork();
+  cancelViewerCopyWork();
   cancelPrintWork();
-  perspectiveMode.set(false);
-  perspectiveDragIndex = -1;
   if (gifEditorOpen()) closeGifEditor();
 }
 
@@ -699,6 +725,7 @@ function applyGalleryItemsPreservingViewer(
   const mode = viewMode();
   const preferredPath = currentDisplayedGalleryPath();
   const resolution = resolveGallerySelectionAfterUpdate(items, preferredPath, fallbackIndex);
+  if (mode === "viewer" && (!resolution.matched || items.length === 0)) cancelViewerCopyWork();
   galleryItems.set(items);
   galleryTotal.set(total);
   selectedIndex.set(resolution.index);
@@ -770,6 +797,7 @@ function openImageInViewer(idx: number) {
   if (idx < 0 || idx >= items.length) return;
   const target = items[idx];
   const kind = itemMediaKind(target);
+  cancelViewerCopyWork();
   selectedIndex.set(idx);
   viewMode.set("viewer");
   viewerShowsVideo.set(kind === "video");
@@ -831,6 +859,7 @@ export function openDirectMediaFile(rawPath: string, startSec = 0) {
     cleanupEditorSession(true);
   }
   initialized = true;
+  cancelViewerCopyWork();
   stopViewerVideoPlayback();
   viewerVideoRef = null;
   viewerVideoPendingSeek = null;
@@ -1145,6 +1174,7 @@ function handleEnterViewerEditor() {
 }
 
 function handleLeaveViewerToList() {
+  cancelViewerCopyWork();
   stopViewerVideoPlayback();
   viewerVideoRef = null;
   viewerVideoResumeSec.set(0);
@@ -1194,14 +1224,82 @@ function handleSwitchToHistory() {
   refreshGallery("", searchQuery());
 }
 
+function currentDisplayedViewerImage(): ViewerLoadResult | null {
+  const shown = viewerImage();
+  const preview = viewerEditPreview();
+  if (!shown?.ok || !preview || normalizePathKey(preview.sourcePath) !== normalizePathKey(shown.path)) return shown;
+  return {
+    ...shown,
+    dataUrl: preview.dataUrl,
+    width: preview.width,
+    height: preview.height,
+    fileSize: preview.fileSize,
+    cached: false,
+  };
+}
+
+function rotateViewerImage() {
+  cancelViewerCopyWork();
+  viewerRotation.set((viewerRotation() + 90) % 360);
+}
+
 function handleViewerCopy() {
   const cur = galleryItems()[selectedIndex()];
-  if (!cur || itemMediaKind(cur) !== "image") return;
-  const res = parseJson<CopyResult>(PixWitCore.copyImageFile(cur.path), {
-    ok: false,
-    message: "复制失败",
-  });
-  galleryStatus.set(res.message);
+  const shown = currentDisplayedViewerImage();
+  const preview = viewerEditPreview();
+  const hasCurrentPreview = Boolean(preview && shown && normalizePathKey(preview.sourcePath) === normalizePathKey(shown.path));
+  if (viewMode() !== "viewer" || viewerShowsVideo() || !cur || itemMediaKind(cur) !== "image" || !shown?.ok) return;
+  const request = createViewerImageCopyRequest(
+    cur.path,
+    shown.path,
+    shown.dataUrl,
+    viewerRotation(),
+    hasCurrentPreview,
+  );
+  if (!request) {
+    galleryStatus.set(tr("当前图片尚未就绪，无法复制", "Current image is not ready to copy"));
+    return;
+  }
+  const displayedPath = shown.path;
+  const selectedPath = cur.path;
+  cancelViewerCopyWork();
+  const requestId = parseRequestToken(PixWitCore.requestImageCopyAsync(
+    request.kind === "file" ? request.path : selectedPath,
+    request.kind === "dataUrl" ? request.dataUrl : "",
+    request.kind === "dataUrl" ? request.rotationDegrees : 0,
+  ));
+  if (requestId <= 0) {
+    galleryStatus.set("无法启动图片复制任务");
+    return;
+  }
+  viewerCopyRequestId = requestId;
+  galleryStatus.set(tr("正在复制当前显示图片…", "Copying the displayed image..."));
+  viewerCopyPollTimer = undefined;
+  const poll = () => {
+    if (viewerCopyRequestId !== requestId) return;
+    const currentItem = galleryItems()[selectedIndex()];
+    if (viewMode() !== "viewer" || normalizePathKey(viewerImage()?.path ?? "") !== normalizePathKey(displayedPath)
+      || normalizePathKey(currentItem?.path ?? "") !== normalizePathKey(selectedPath)) {
+      PixWitCore.cancelImageCopy(requestId);
+      viewerCopyPollTimer = clearViewerPollTimer(viewerCopyPollTimer);
+      viewerCopyRequestId = 0;
+      return;
+    }
+    const result = parseJson<ImageCopyAsyncResult>(PixWitCore.pollImageCopy(), {
+      ready: false,
+      inFlight: true,
+      requestId: 0,
+      result: null,
+    });
+    if (!(result.ready && !result.inFlight && result.requestId === requestId && result.result)) {
+      viewerCopyPollTimer = setTimeout(poll, 40);
+      return;
+    }
+    viewerCopyPollTimer = clearViewerPollTimer(viewerCopyPollTimer);
+    viewerCopyRequestId = 0;
+    galleryStatus.set(result.result.message);
+  };
+  poll();
 }
 
 function parseRequestToken(raw: string): number {
@@ -1209,10 +1307,19 @@ function parseRequestToken(raw: string): number {
   return typeof token.requestId === "number" && token.requestId > 0 ? token.requestId : 0;
 }
 
+function requireSavedViewerImage(): boolean {
+  if (!viewerEditPreview() && !viewerEditBusy() && !viewerEditSaving()) return true;
+  const message = viewerEditSaving()
+    ? tr("正在保存图片，请稍候", "Saving image. Please wait.")
+    : tr("请先选择覆盖原图、新建图片或取消预览，再执行此操作", "Overwrite, create a new image, or cancel the preview before this action.");
+  viewerEditError.set(message);
+  galleryStatus.set(message);
+  return false;
+}
+
 function handleViewerOcr() {
+  if (!requireSavedViewerImage()) return;
   clearViewerInsightState();
-  cancelPerspectiveWork();
-  perspectiveMode.set(false);
   clearViewerOcrState();
 
   const shown = viewerImage();
@@ -1378,11 +1485,10 @@ function handleExportViewerOcrMarkdown() {
 }
 
 function handleAnalyzeImageLocally() {
+  if (!requireSavedViewerImage()) return;
   const cur = galleryItems()[selectedIndex()];
   if (!cur || itemMediaKind(cur) !== "image") return;
   clearViewerOcrState();
-  cancelPerspectiveWork();
-  perspectiveMode.set(false);
   clearViewerInsightState();
   viewerInsightBusy.set(true);
   viewerInsightError.set(null);
@@ -1426,6 +1532,7 @@ function handleAnalyzeImageLocally() {
 }
 
 function handlePrintViewerImage() {
+  if (!requireSavedViewerImage()) return;
   const cur = galleryItems()[selectedIndex()];
   if (!cur || itemMediaKind(cur) !== "image") return;
   if (printBusy()) {
@@ -1467,100 +1574,6 @@ function handlePrintViewerImage() {
   poll();
 }
 
-function enterPerspectiveMode() {
-  const cur = galleryItems()[selectedIndex()];
-  if (!cur || itemMediaKind(cur) !== "image") return;
-  stopViewerVideoPlayback();
-  viewerZoom.set(1.0);
-  viewerOffset.set({ x: 0, y: 0 });
-  viewerRotation.set(0);
-  clearViewerOcrState();
-  clearViewerInsightState();
-  cancelPerspectiveWork();
-  showEditMenu.set(false);
-  perspectiveCorners.set(createDefaultPerspectiveCorners());
-  perspectiveDragIndex = -1;
-  perspectiveMode.set(true);
-  perspectiveError.set(null);
-  galleryStatus.set(tr("透视校正：拖动四角到文档边缘 · Enter 应用 · Esc 取消", "Perspective correction: drag corners to document edges · Enter applies · Esc cancels"));
-}
-
-function cancelPerspectiveMode() {
-  cancelPerspectiveWork();
-  perspectiveMode.set(false);
-  perspectiveDragIndex = -1;
-  galleryStatus.set(tr("已取消透视校正", "Perspective correction cancelled"));
-}
-
-function resetPerspectiveCorners() {
-  if (perspectiveBusy()) return;
-  perspectiveCorners.set(createDefaultPerspectiveCorners());
-  perspectiveError.set(null);
-  galleryStatus.set(tr("已重置透视四角", "Perspective corners reset"));
-}
-
-function applyPerspectiveMode() {
-  const cur = galleryItems()[selectedIndex()];
-  if (!cur || itemMediaKind(cur) !== "image") return;
-  if (perspectiveBusy()) return;
-  const img = viewerImage();
-  const iw = cur.width > 0 ? cur.width : img?.width ?? 0;
-  const ih = cur.height > 0 ? cur.height : img?.height ?? 0;
-  if (iw <= 0 || ih <= 0) {
-    const msg = "图像尺寸尚未就绪，无法透视校正";
-    perspectiveError.set(msg);
-    galleryStatus.set(msg);
-    return;
-  }
-  const corners = perspectiveCorners();
-  if (!isConvexQuad(corners)) {
-    const msg = "四角必须组成非自交的凸四边形，请调整后再应用";
-    perspectiveError.set(msg);
-    galleryStatus.set(msg);
-    return;
-  }
-  const pixels = cornersToImagePixels(corners, iw, ih);
-  cancelPerspectiveWork();
-  perspectiveBusy.set(true);
-  perspectiveError.set(null);
-  galleryStatus.set(tr("正在后台执行透视校正...", "Applying perspective correction in background..."));
-  const tokenId = parseRequestToken(PixWitCore.requestPerspectiveAsync(cur.path, JSON.stringify(pixels)));
-  if (tokenId <= 0) {
-    perspectiveBusy.set(false);
-    const msg = "透视校正请求失败";
-    perspectiveError.set(msg);
-    galleryStatus.set(msg);
-    return;
-  }
-  perspectiveRequestId = tokenId;
-  const poll = () => {
-    if (perspectiveRequestId !== tokenId) return;
-    const asyncRes = parseJson<PerspectiveAsyncResult>(PixWitCore.pollPerspective(), {
-      ready: false,
-      inFlight: false,
-      requestId: 0,
-      result: null,
-    });
-    if (!(asyncRes.ready && !asyncRes.inFlight && asyncRes.requestId === tokenId && asyncRes.result)) {
-      perspectivePollTimer = setTimeout(poll, 50);
-      return;
-    }
-    perspectiveBusy.set(false);
-    const res = asyncRes.result;
-    if (res.ok) {
-      perspectiveError.set(null);
-      perspectiveMode.set(false);
-      perspectiveDragIndex = -1;
-      galleryStatus.set(res.message);
-      refreshGallery(currentFolder(), searchQuery(), favoritesOnly());
-    } else {
-      perspectiveError.set(res.message);
-      galleryStatus.set(res.message);
-    }
-  };
-  poll();
-}
-
 function handleViewerReveal() {
   const cur = galleryItems()[selectedIndex()];
   if (!cur) return;
@@ -1588,6 +1601,7 @@ function handleToggleFavorite() {
 }
 
 function handleExportFormat(format: "jpg" | "webp" | "ico" | "pdf") {
+  if (!requireSavedViewerImage()) return;
   const cur = galleryItems()[selectedIndex()];
   if (!cur || itemMediaKind(cur) !== "image") return;
   const res = parseJson<{ ok: boolean; outputPath: string; format: string; fileSize: number; message: string }>(
@@ -1600,35 +1614,180 @@ function handleExportFormat(format: "jpg" | "webp" | "ico" | "pdf") {
   }
 }
 
+function requestImageEditPreview(
+  request: () => string,
+  operationLabel: string,
+) {
+  const cur = galleryItems()[selectedIndex()];
+  if (!cur || itemMediaKind(cur) !== "image" || viewerEditSaving() || !viewerImage()?.ok
+    || normalizePathKey(viewerImage()?.path) !== normalizePathKey(cur.path) || viewMode() !== "viewer") return;
+  cancelViewerCopyWork();
+  clearViewerOcrState();
+  clearViewerInsightState();
+  cancelViewerEditWork();
+  showEditMenu.set(false);
+  viewerEditBusy.set(true);
+  viewerEditError.set(null);
+  galleryStatus.set(`${operationLabel}预览生成中（后台线程，尚未保存）...`);
+  const tokenId = parseRequestToken(request());
+  if (tokenId <= 0) {
+    viewerEditBusy.set(false);
+    const msg = `${operationLabel}预览请求失败`;
+    viewerEditError.set(msg);
+    galleryStatus.set(msg);
+    return;
+  }
+  viewerEditRequestId = tokenId;
+  const requestPath = cur.path;
+  const poll = () => {
+    if (viewerEditRequestId !== tokenId) return;
+    const asyncRes = parseJson<ImageEditAsyncResult>(PixWitCore.pollImageEditPreview(), {
+      ready: false,
+      inFlight: true,
+      requestId: 0,
+      result: null,
+    });
+    if (!(asyncRes.ready && !asyncRes.inFlight && asyncRes.requestId === tokenId && asyncRes.result)) {
+      viewerEditPollTimer = setTimeout(poll, 50);
+      return;
+    }
+    const selected = galleryItems()[selectedIndex()];
+    if (viewMode() !== "viewer" || !selected || normalizePathKey(selected.path) !== normalizePathKey(requestPath)
+      || normalizePathKey(viewerImage()?.path) !== normalizePathKey(requestPath)) {
+      PixWitCore.cancelImageEditPreview(tokenId);
+      if (viewerEditRequestId === tokenId) {
+        viewerEditRequestId += 1;
+        viewerEditPollTimer = clearViewerPollTimer(viewerEditPollTimer);
+        viewerEditBusy.set(false);
+      }
+      return;
+    }
+    viewerEditBusy.set(false);
+    const res = asyncRes.result;
+    if (!res.ok || normalizePathKey(res.sourcePath) !== normalizePathKey(requestPath)) {
+      const msg = res.message || `${operationLabel}预览失败`;
+      viewerEditError.set(msg);
+      galleryStatus.set(msg);
+      return;
+    }
+    cancelViewerCopyWork();
+    viewerEditError.set(null);
+    viewerEditPreview.set(res);
+    galleryStatus.set(res.message);
+  };
+  poll();
+}
+
 function handleResizeCompress(maxWidth: number) {
   const cur = galleryItems()[selectedIndex()];
   if (!cur || itemMediaKind(cur) !== "image") return;
-  const res = parseJson<{ ok: boolean; message: string }>(
-    PixWitCore.resizeAndCompressImage(cur.path, maxWidth, 86),
-    { ok: false, message: "压缩调整失败" },
+  requestImageEditPreview(
+    () => PixWitCore.requestResizePreviewAsync(cur.path, maxWidth, 86),
+    `调整尺寸为 ${maxWidth}px`,
   );
-  showEditMenu.set(false);
-  galleryStatus.set(res.message);
-  if (res.ok) {
-    refreshGallery(currentFolder(), searchQuery(), favoritesOnly());
-  }
 }
 
 function handleQuickCrop(xPct: number, yPct: number, wPct: number, hPct: number) {
   const cur = galleryItems()[selectedIndex()];
   if (!cur || itemMediaKind(cur) !== "image") return;
-  const res = parseJson<{ ok: boolean; message: string }>(
-    PixWitCore.cropImageFile(cur.path, xPct, yPct, wPct, hPct),
-    { ok: false, message: "裁剪失败" },
+  requestImageEditPreview(
+    () => PixWitCore.requestCropPreviewAsync(cur.path, xPct, yPct, wPct, hPct),
+    "快速裁剪",
   );
-  showEditMenu.set(false);
-  galleryStatus.set(res.message);
-  if (res.ok) {
-    refreshGallery(currentFolder(), searchQuery(), favoritesOnly());
+}
+
+function cancelViewerEditPreview() {
+  if (viewerEditSaving()) return;
+  cancelViewerCopyWork();
+  cancelViewerEditWork();
+  galleryStatus.set("已取消预览，原图未修改");
+}
+
+function commitViewerEdit(mode: "overwrite" | "new") {
+  const preview = viewerEditPreview();
+  const cur = galleryItems()[selectedIndex()];
+  if (!preview || !cur || viewerEditBusy() || viewerEditSaving() || viewMode() !== "viewer"
+    || normalizePathKey(preview.sourcePath) !== normalizePathKey(cur.path)
+    || normalizePathKey(viewerImage()?.path) !== normalizePathKey(cur.path)
+    || (mode === "overwrite" && !preview.overwriteSupported)) return;
+  const tokenId = parseRequestToken(PixWitCore.requestImageEditCommitAsync(preview.editId, mode));
+  if (tokenId <= 0) {
+    viewerEditError.set(tr("无法启动保存，请稍后重试", "Unable to start saving. Please retry shortly."));
+    return;
   }
+  cancelViewerCopyWork();
+  viewerEditSaving.set(true);
+  viewerEditError.set(null);
+  viewerSaveRequestId = tokenId;
+  const requestPath = cur.path;
+  const poll = () => {
+    if (viewerSaveRequestId !== tokenId) return;
+    const asyncRes = parseJson<ImageEditCommitAsyncResult>(PixWitCore.pollImageEditCommit(), {
+      ready: false, inFlight: true, requestId: 0, result: null,
+    });
+    if (!(asyncRes.ready && !asyncRes.inFlight && asyncRes.requestId === tokenId && asyncRes.result)) {
+      viewerSavePollTimer = setTimeout(poll, 50);
+      return;
+    }
+    viewerSavePollTimer = clearViewerPollTimer(viewerSavePollTimer);
+    const selected = galleryItems()[selectedIndex()];
+    const canApply = canApplyViewerEditResult({
+      activeRequestId: viewerSaveRequestId, responseRequestId: asyncRes.requestId, requestPath,
+      displayedPath: viewerImage()?.path, selectedPath: selected?.path,
+      isViewingImage: viewMode() === "viewer" && !viewerShowsVideo(),
+      editId: preview.editId, currentEditId: viewerEditPreview()?.editId,
+    });
+    viewerSaveRequestId = 0;
+    viewerEditSaving.set(false);
+    const res = asyncRes.result;
+    galleryStatus.set(res.outputPath ? `${res.message} · ${res.outputPath}` : res.message);
+    if (res.ok) {
+      thumbUrlMap.update((map) => { const next = { ...map }; delete next[requestPath]; return next; });
+      PixWitCore.logViewerEvent(`Image edit saved: ${res.outputPath}`);
+    }
+    if (!canApply) {
+      // Returning to the same file during a confirmed overwrite must show the saved pixels.
+      if (res.ok && mode === "overwrite" && viewMode() === "viewer" && !viewerShowsVideo()
+        && normalizePathKey(viewerImage()?.path) === normalizePathKey(requestPath)
+        && normalizePathKey(selected?.path) === normalizePathKey(requestPath)
+        && !viewerEditPreview() && !viewerEditBusy()) {
+        cancelViewerCopyWork();
+        clearViewerOcrState();
+        clearViewerInsightState();
+        const shown = viewerImage();
+        if (shown) viewerImage.set({ ...shown, dataUrl: preview.dataUrl, width: preview.width, height: preview.height, fileSize: preview.fileSize, cached: false });
+      }
+      if (res.ok) refreshGallery(currentFolder(), searchQuery(), favoritesOnly());
+      return;
+    }
+    cancelViewerCopyWork();
+    if (!res.ok) {
+      viewerEditError.set(res.message);
+      galleryStatus.set(res.message);
+      return;
+    }
+    const shown = viewerImage();
+    viewerEditPreview.set(null);
+    viewerEditError.set(null);
+    galleryStatus.set(res.message);
+    if (!res.outputPath) return;
+    if (normalizePathKey(res.outputPath) === normalizePathKey(requestPath)) {
+      if (shown) viewerImage.set({ ...shown, dataUrl: preview.dataUrl, width: preview.width, height: preview.height, fileSize: preview.fileSize, cached: false });
+      galleryItems.update((items) => items.map((item) => (
+        normalizePathKey(item.path) === normalizePathKey(requestPath)
+          ? { ...item, width: preview.width, height: preview.height, fileSize: preview.fileSize, ocrText: "" }
+          : item
+      )));
+      refreshGallery(currentFolder(), searchQuery(), favoritesOnly());
+    } else {
+      openDirectMediaFile(res.outputPath, 0);
+    }
+  };
+  poll();
 }
 
 function handleViewerDelete() {
+  if (!requireSavedViewerImage()) return;
   const items = galleryItems();
   const idx = selectedIndex();
   const cur = items[idx];
@@ -1649,6 +1808,7 @@ function handleViewerDelete() {
   }
 
   pendingDeletePath.set(null);
+  cancelViewerCopyWork();
   const res = parseJson<DeleteResult>(PixWitCore.deleteImageFile(cur.path), {
     ok: false,
     message: "删除失败",
@@ -1656,6 +1816,7 @@ function handleViewerDelete() {
   galleryStatus.set(res.message);
   if (!res.ok) return;
 
+  resetViewerToolsState();
   const remaining = items.filter((item) => item.path !== cur.path);
   galleryItems.set(remaining);
   galleryTotal.set(remaining.length);
@@ -1668,6 +1829,7 @@ function handleViewerDelete() {
 }
 
 function handleViewerPin() {
+  if (!requireSavedViewerImage()) return;
   const cur = galleryItems()[selectedIndex()];
   if (!cur || itemMediaKind(cur) !== "image") return;
   if (pinImageHandler) {
@@ -1715,6 +1877,7 @@ function bindViewerWindowLifecycle() {
 }
 
 function closeViewerWindow() {
+  cancelViewerCopyWork();
   stopViewerVideoPlayback();
   viewerVideoRef = null;
   resetViewerToolsState();
@@ -1803,41 +1966,6 @@ export function ViewerWindow() {
   const currentItem = () => galleryItems()[selectedIndex()] ?? null;
   const currentIsVideo = () => itemMediaKind(currentItem()) === "video";
 
-  const perspectiveBox = () => {
-    const item = currentItem();
-    const img = viewerImage();
-    const iw = item && item.width > 0 ? item.width : img?.width ?? 16;
-    const ih = item && item.height > 0 ? item.height : img?.height ?? 9;
-    return fitImageContainRect(perspectiveStageSize().width, perspectiveStageSize().height, iw, ih);
-  };
-
-  const perspectivePan = PanResponder.create({
-    onStartShouldSetPanResponder: () => perspectiveMode(),
-    onMoveShouldSetPanResponder: () => perspectiveMode(),
-    onPanResponderGrant: (e) => {
-      const box = perspectiveBox();
-      if (box.width <= 0 || box.height <= 0) return;
-      const nx = e.locationX / box.width;
-      const ny = e.locationY / box.height;
-      perspectiveDragIndex = findNearestCornerIndex(perspectiveCorners(), nx, ny);
-      perspectiveCorners.set(movePerspectiveCorner(perspectiveCorners(), perspectiveDragIndex, nx, ny));
-    },
-    onPanResponderMove: (e) => {
-      if (perspectiveDragIndex < 0) return;
-      const box = perspectiveBox();
-      if (box.width <= 0 || box.height <= 0) return;
-      const nx = e.locationX / box.width;
-      const ny = e.locationY / box.height;
-      perspectiveCorners.set(movePerspectiveCorner(perspectiveCorners(), perspectiveDragIndex, nx, ny));
-    },
-    onPanResponderRelease: () => {
-      perspectiveDragIndex = -1;
-    },
-    onPanResponderTerminate: () => {
-      perspectiveDragIndex = -1;
-    },
-  });
-
   return (
     <View style={{ flex: 1 }}>
       {(() => {
@@ -1871,8 +1999,8 @@ export function ViewerWindow() {
         if (k === "Escape") {
           if (viewerInsightOpen()) {
             viewerInsightOpen.set(false);
-          } else if (perspectiveMode()) {
-            cancelPerspectiveMode();
+          } else if (viewerEditPreview() || viewerEditBusy()) {
+            cancelViewerEditPreview();
           } else if (viewerOcrText() !== null || viewerOcrBusy()) {
             clearViewerOcrState();
           } else if (showEditMenu()) {
@@ -1889,12 +2017,6 @@ export function ViewerWindow() {
           return;
         }
         if (viewMode() !== "viewer") return;
-        if (perspectiveMode()) {
-          if (k === "Enter") {
-            applyPerspectiveMode();
-          }
-          return;
-        }
         const cur = currentItem();
         if (cur && itemMediaKind(cur) === "video") {
           if (k === " " || k === "Space") {
@@ -1944,7 +2066,7 @@ export function ViewerWindow() {
           viewerZoom.set(1.0);
           viewerOffset.set({ x: 0, y: 0 });
         } else if (k === "r" || k === "R") {
-          viewerRotation.set((viewerRotation() + 90) % 360);
+          rotateViewerImage();
         } else if (k === "i" || k === "I") {
           showInfoHud.set(!showInfoHud());
         } else if (k === "p" || k === "P") {
@@ -2619,7 +2741,6 @@ export function ViewerWindow() {
           <View
             {...viewerPan.panHandlers}
             onWheel={(e) => {
-              if (perspectiveMode()) return;
               const factor = e.delta.y < 0 ? 1.12 : 0.89;
               const next = Math.max(0.1, Math.min(8.0, Number((viewerZoom() * factor).toFixed(3))));
               viewerZoom.set(next);
@@ -2628,151 +2749,10 @@ export function ViewerWindow() {
               flex: 1,
               alignItems: "center",
               justifyContent: "center",
-              cursor: perspectiveMode() ? "crosshair" : "grab",
+              cursor: "grab",
             }}
           >
-            {perspectiveMode() ? (
-              <View
-                onLayout={(e) => {
-                  const w = e.bounds.size.width;
-                  const h = e.bounds.size.height;
-                  if (w > 10 && h > 10) perspectiveStageSize.set({ width: w, height: h });
-                }}
-                style={{ flex: 1, width: "100%", height: "100%", position: "relative", overflow: "hidden" }}
-              >
-                {(() => {
-                  const img = viewerImage();
-                  if (!img?.ok || !img.dataUrl) {
-                    return (
-                      <View style={{ flex: 1, alignItems: "center", justifyContent: "center" }}>
-                        <Text style={{ color: V.textSecondary, fontSize: 13 }}>{img?.error ?? tr("正在加载图像...", "Loading image...")}</Text>
-                      </View>
-                    );
-                  }
-                  const box = perspectiveBox();
-                  return (
-                    <>
-                      <Image
-                        src={img.dataUrl}
-                        style={{
-                          position: "absolute",
-                          left: box.left,
-                          top: box.top,
-                          width: box.width,
-                          height: box.height,
-                          objectFit: "contain",
-                        }}
-                      />
-                      <View
-                        {...perspectivePan.panHandlers}
-                        style={{
-                          position: "absolute",
-                          left: box.left,
-                          top: box.top,
-                          width: box.width,
-                          height: box.height,
-                          borderWidth: 1,
-                          borderColor: V.violetTint,
-                          cursor: "crosshair",
-                        }}
-                      >
-                        {(() => {
-                          const corners = perspectiveCorners();
-                          return corners.map((pt, idx) => {
-                            const next = corners[(idx + 1) % corners.length];
-                            const x1 = pt.x * box.width;
-                            const y1 = pt.y * box.height;
-                            const x2 = next.x * box.width;
-                            const y2 = next.y * box.height;
-                            const length = Math.max(1, Math.hypot(x2 - x1, y2 - y1));
-                            const angle = (Math.atan2(y2 - y1, x2 - x1) * 180) / Math.PI;
-                            return (
-                              <View
-                                style={{
-                                  position: "absolute",
-                                  left: (x1 + x2) / 2 - length / 2,
-                                  top: (y1 + y2) / 2 - 1,
-                                  width: length,
-                                  height: 2,
-                                  backgroundColor: V.accentSolid,
-                                  pointerEvents: "none",
-                                  transform: [{ rotate: `${angle}deg` }],
-                                }}
-                              />
-                            );
-                          });
-                        })()}
-                        {perspectiveCorners().map((pt, idx) => (
-                          <View
-                            style={{
-                              position: "absolute",
-                              left: Math.round(pt.x * box.width) - 11,
-                              top: Math.round(pt.y * box.height) - 11,
-                              width: 22,
-                              height: 22,
-                              borderRadius: 11,
-                              backgroundColor: perspectiveDragIndex === idx ? V.accentSolid : V.bgElevated,
-                              borderWidth: 2,
-                              borderColor: V.textOnAccent,
-                              alignItems: "center",
-                              justifyContent: "center",
-                            }}
-                          >
-                            <Text style={{ color: perspectiveDragIndex === idx ? V.textOnAccent : V.violetTint, fontSize: 8, fontWeight: "700" }}>
-                              {["TL", "TR", "BR", "BL"][idx]}
-                            </Text>
-                          </View>
-                        ))}
-                      </View>
-                      <View
-                        style={{ position: "absolute", top: 14, left: 0, right: 0, alignItems: "center", pointerEvents: "none" }}
-                      >
-                        <View style={{ paddingLeft: 12, paddingRight: 12, paddingTop: 6, paddingBottom: 6, borderRadius: 8, backgroundColor: V.overlaySurfaceStrong }}>
-                          <Text style={{ color: perspectiveError() ? V.overlayDangerForeground : V.overlayForeground, fontSize: 11.5 }}>
-                            {perspectiveError()
-                              ? perspectiveError()
-                              : perspectiveBusy()
-                                ? tr("正在后台执行透视校正…", "Perspective correction running in background...")
-                                : isConvexQuad(perspectiveCorners())
-                                  ? tr("透视校正：拖动四角到目标边缘（TL→TR→BR→BL）· Enter 应用 · Esc 取消", "Perspective: drag the four corners to the edges (TL→TR→BR→BL) · Enter applies · Esc cancels")
-                                  : tr("四角发生交叉或退化：请拖动为凸四边形后再应用", "Corners cross or degenerate: drag into a convex quad before applying")}
-                          </Text>
-                        </View>
-                      </View>
-                      <View style={{ position: "absolute", bottom: 74, left: 0, right: 0, alignItems: "center" }}>
-                        <View style={{ height: 36, paddingLeft: 10, paddingRight: 10, borderRadius: 9, backgroundColor: V.bgElevated, borderWidth: 1, borderColor: V.borderViolet, flexDirection: "row", alignItems: "center", gap: 6 }}>
-                          <Button
-                            onPress={resetPerspectiveCorners}
-                            disabled={perspectiveBusy()}
-                            hoverStyle={{ backgroundColor: V.ghostHover }}
-                            style={{ height: 26, paddingLeft: 9, paddingRight: 9, borderRadius: 6, backgroundColor: V.bgCard, justifyContent: "center", opacity: perspectiveBusy() ? 0.45 : 1 }}
-                          >
-                            <Text style={{ color: V.textPrimary, fontSize: 11 }}>重置四角</Text>
-                          </Button>
-                          <Button
-                            onPress={cancelPerspectiveMode}
-                            hoverStyle={{ backgroundColor: V.ghostHover }}
-                            style={{ height: 26, paddingLeft: 9, paddingRight: 9, borderRadius: 6, backgroundColor: V.bgCard, justifyContent: "center" }}
-                          >
-                            <Text style={{ color: V.textSecondary, fontSize: 11 }}>取消 (Esc)</Text>
-                          </Button>
-                          <Button
-                            onPress={applyPerspectiveMode}
-                            disabled={perspectiveBusy() || !isConvexQuad(perspectiveCorners())}
-                            hoverStyle={{ backgroundColor: V.accentHover }}
-                            style={{ height: 26, paddingLeft: 12, paddingRight: 12, borderRadius: 6, backgroundColor: V.accentSolid, justifyContent: "center", opacity: perspectiveBusy() || !isConvexQuad(perspectiveCorners()) ? 0.45 : 1 }}
-                          >
-                            <Text style={{ color: V.textOnAccent, fontSize: 11, fontWeight: "600" }}>
-                              {perspectiveBusy() ? "校正中…" : "应用校正 (Enter)"}
-                            </Text>
-                          </Button>
-                        </View>
-                      </View>
-                    </>
-                  );
-                })()}
-              </View>
-            ) : viewerImage()?.ok && viewerImage()?.dataUrl ? (
+            {viewerImage()?.ok && viewerImage()?.dataUrl ? (
               <View
                 style={{
                   width: "100%",
@@ -2790,7 +2770,7 @@ export function ViewerWindow() {
                 }}
               >
                 <Image
-                  src={viewerImage()?.dataUrl ?? ""}
+                  src={currentDisplayedViewerImage()?.dataUrl ?? ""}
                   style={{ width: "92%", height: "86%", objectFit: "contain" }}
                 />
               </View>
@@ -3122,32 +3102,11 @@ export function ViewerWindow() {
             </View>
           ) : null}
 
-          {/* 图片后期工具（透视校正 / 系统打印 / 本地解读） */}
+          {/* 图片工具（系统打印 / 本地解读） */}
           {!currentIsVideo() && showEditMenu() && currentItem() ? (
             <View style={{ position: "absolute", bottom: 106, left: 0, right: 0, alignItems: "center" }}>
-              <View
-                style={{
-                  height: 36,
-                  backgroundColor: V.bgElevated,
-                  borderRadius: 9,
-                  borderWidth: 1,
-                  borderColor: V.borderViolet,
-                  paddingLeft: 10,
-                  paddingRight: 10,
-                  flexDirection: "row",
-                  alignItems: "center",
-                  gap: 6,
-                  boxShadow: [{ x: 0, y: 8, blur: 22, color: "rgba(0, 0, 0, 0.55)" }],
-                }}
-              >
-                <Text style={{ color: V.textMuted, fontSize: 10.5 }}>{tr("后期:", "Post:")}</Text>
-                <Button
-                  onPress={enterPerspectiveMode}
-                  hoverStyle={{ backgroundColor: V.ghostHover }}
-                  style={{ height: 24, paddingLeft: 8, paddingRight: 8, borderRadius: 5, backgroundColor: V.bgCard, justifyContent: "center" }}
-                >
-                  <Text style={{ color: V.textPrimary, fontSize: 10.5 }}>{t("viewer.perspective")}</Text>
-                </Button>
+              <View style={{ height: 36, backgroundColor: V.bgElevated, borderRadius: 9, borderWidth: 1, borderColor: V.borderViolet, paddingLeft: 10, paddingRight: 10, flexDirection: "row", alignItems: "center", gap: 6, boxShadow: [{ x: 0, y: 8, blur: 22, color: "rgba(0, 0, 0, 0.55)" }] }}>
+                <Text style={{ color: V.textMuted, fontSize: 10.5 }}>{tr("图片工具:", "Image tools:")}</Text>
                 <Button
                   onPress={() => {
                     showEditMenu.set(false);
@@ -3175,7 +3134,7 @@ export function ViewerWindow() {
           ) : null}
 
           {/* 底部快编栏（调尺寸压缩 + 快速裁剪） */}
-          {!currentIsVideo() && showEditMenu() && currentItem() ? (
+          {!currentIsVideo() && showEditMenu() && currentItem() && !viewerEditPreview() && !viewerEditBusy() ? (
             <View style={{ position: "absolute", bottom: 64, left: 0, right: 0, alignItems: "center" }}>
               <View
                 style={{
@@ -3225,6 +3184,32 @@ export function ViewerWindow() {
                 >
                   <Text style={{ color: V.textPrimary, fontSize: 10.5 }}>{tr("去黑边", "Trim borders")}</Text>
                 </Button>
+              </View>
+            </View>
+          ) : null}
+
+          {!currentIsVideo() && (viewerEditPreview() || viewerEditBusy() || viewerEditSaving() || viewerEditError()) ? (
+            <View style={{ position: "absolute", bottom: 64, left: 0, right: 0, alignItems: "center" }}>
+              <View style={{ maxWidth: "94%", minHeight: 36, backgroundColor: V.bgElevated, borderRadius: 9, borderWidth: 1, borderColor: viewerEditError() ? V.dangerText : V.borderViolet, paddingLeft: 10, paddingRight: 10, paddingTop: 6, paddingBottom: 6, flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 7, boxShadow: [{ x: 0, y: 8, blur: 22, color: "rgba(0, 0, 0, 0.55)" }] }}>
+                <Text style={{ color: viewerEditError() ? V.dangerText : V.textMuted, fontSize: 10.5 }}>
+                  {viewerEditError() ?? (viewerEditSaving() ? tr("正在保存…", "Saving...") : viewerEditBusy() ? tr("预览生成中…", "Generating preview...") : tr("预览（未保存）", "Preview (unsaved)"))}
+                </Text>
+                <Button disabled={viewerEditSaving()} onPress={cancelViewerEditPreview} hoverStyle={{ backgroundColor: V.ghostHover }} style={{ height: 24, paddingLeft: 8, paddingRight: 8, borderRadius: 5, backgroundColor: V.bgCard, justifyContent: "center" }}>
+                  <Text style={{ color: V.textSecondary, fontSize: 10.5 }}>{tr("取消预览", "Cancel preview")}</Text>
+                </Button>
+                {viewerEditPreview() ? (
+                  <>
+                    <Text style={{ color: V.textSecondary, fontSize: 10.5 }}>{`${viewerEditPreview()!.width}×${viewerEditPreview()!.height}`}</Text>
+                    {viewerEditPreview()!.overwriteSupported ? (
+                      <Button disabled={viewerEditSaving()} onPress={() => commitViewerEdit("overwrite")} hoverStyle={{ backgroundColor: V.accentHover }} style={{ height: 24, paddingLeft: 8, paddingRight: 8, borderRadius: 5, backgroundColor: V.accentSolid, justifyContent: "center" }}>
+                        <Text style={{ color: V.textOnAccent, fontSize: 10.5, fontWeight: "600" }}>{tr("覆盖原图", "Overwrite original")}</Text>
+                      </Button>
+                    ) : <Text style={{ color: V.textSecondary, fontSize: 10.5 }}>{tr("此格式仅支持新建", "This format can only be saved as a new image")}</Text>}
+                    <Button disabled={viewerEditSaving()} onPress={() => commitViewerEdit("new")} hoverStyle={{ backgroundColor: V.ghostHover }} style={{ height: 24, paddingLeft: 8, paddingRight: 8, borderRadius: 5, backgroundColor: V.bgCard, justifyContent: "center" }}>
+                      <Text style={{ color: V.textPrimary, fontSize: 10.5 }}>{tr("新建图片", "Create new image")}</Text>
+                    </Button>
+                  </>
+                ) : null}
               </View>
             </View>
           ) : null}
@@ -3496,7 +3481,7 @@ export function ViewerWindow() {
                 </Text>
               </Button>
               <Button
-                onPress={() => viewerRotation.set((viewerRotation() + 90) % 360)}
+                onPress={rotateViewerImage}
                 tooltip="顺时针旋转 90° (R)"
                 hoverStyle={{ backgroundColor: V.ghostHover }}
                 style={{ height: 26, paddingLeft: 8, paddingRight: 8, borderRadius: 6, alignItems: "center", justifyContent: "center", flexDirection: "row", gap: 4 }}
@@ -3642,7 +3627,7 @@ export function ViewerWindow() {
               <View style={{ width: 1, height: 16, backgroundColor: V.borderDivider }} />
 
               <Button
-                onPress={() => viewMode.set("grid")}
+                onPress={handleLeaveViewerToList}
                 hoverStyle={{ backgroundColor: V.ghostHover }}
                 style={{ width: 26, height: 26, borderRadius: 6, alignItems: "center", justifyContent: "center" }}
               >

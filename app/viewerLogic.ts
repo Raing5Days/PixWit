@@ -96,3 +96,15 @@ export function canExportViewerOcrSession(params: {
   return normalizeMediaPathKey(params.displayedPath) === sessionKey
     && normalizeMediaPathKey(params.selectedPath) === sessionKey;
 }
+
+export function canApplyViewerEditResult(gate: ViewerOcrResultGate & {
+  isViewingImage: boolean;
+  editId: number;
+  currentEditId?: number | null;
+}): boolean {
+  if (!gate.isViewingImage || gate.editId <= 0 || gate.currentEditId !== gate.editId) return false;
+  if (gate.activeRequestId <= 0 || gate.activeRequestId !== gate.responseRequestId) return false;
+  const key = normalizeMediaPathKey(gate.requestPath);
+  return Boolean(key) && normalizeMediaPathKey(gate.displayedPath) === key
+    && normalizeMediaPathKey(gate.selectedPath) === key;
+}
