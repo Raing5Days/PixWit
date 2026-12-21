@@ -208,6 +208,10 @@
   - 修复 Bug 必须补回归测试并在 PR 中写清根因、修法、未测范围；
   - Issue 关闭前完成实机验收并更新 KANBAN；PR 合并后确认分支/远程状态与本地正式版/开发版区分。
   - PowerShell 调用 `git diff --quiet`、`git diff --exit-code` 等可能不输出文本的原生命令时，必须立即保存并检查 `$LASTEXITCODE`，不得用 `-not (<命令输出>)` 推断 Git 成功或失败。对于 `git diff --exit-code`，退出码 0 表示无差异、1 表示存在差异；其他非零退出码按命令失败处理。错误消息应区分“检查到内容差异”与“Git 命令执行失败”。
+  - 排查 CI 耗时先拆分缓存恢复、Rust 编译、运行器构建与测试执行。NSH 0.10.0 的标准 Cargo 构建写入 `app/target`，生成 workspace 位于 `app/.nsh/rust` 与 `app/.nsh/rust-describe`。缓存恢复时这些 workspace 尚不存在，`rust-cache` 的 metadata 使用已提交的 native crate，生成目录与 `app/target` 通过 `cache-directories` 保留，并在缓存键中包含 NSH 版本。默认分支 push 也运行检查，以生成后续 PR 可以恢复的缓存。PR merge ref 下的缓存仅可供同一 PR 复用。
+- **CI 证据与回归**
+  - [run 50769619398](https://github.com/Raing5Days/PixWit/actions/runs/50769619398) 的 Windows job 约 29 分 29 秒，`nsh test` 约 26 分 22 秒，其中 native crate 构建约 8 分 2 秒、headless runner 构建约 17 分 51 秒。原配置遗漏 `app/target`，恢复约 537 MB 缓存后仍重新构建运行器。原有两个生成 workspace 在 metadata 阶段报目录不存在，但其配置的 `target` 路径仍被加入缓存，不能仅凭这两条报错断言缓存目录被跳过。
+  - 本机同版本 NSH 的全量无头测试通过 148/148，约 31.6 秒。本机 Cargo 有独立 target 路由，不能用本机 `.nsh/*/target` 的目录位置推断标准 CI 的构建位置。`.github/tests/ci-cache.test.mjs` 覆盖默认分支缓存来源、metadata workspace 存在性、NSH 实际产物路径、版本键与完整验证命令。远端加速幅度需以修复后冷缓存和热缓存运行分别验证。
 
 ## 4. 维护规则
 

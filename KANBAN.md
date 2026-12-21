@@ -15,6 +15,9 @@
 
 ## P1 — 下一阶段功能与体验优化（不含扫码）
 
+- [/] **Windows CI 重复冷编译 NSH 运行器（2026-12-21）** 用户反馈 CI 过慢。run `50769619398` 总计约 29 分 29 秒，测试步骤约 26 分 22 秒，主要耗时为 native crate 构建约 8 分钟与 headless runner 构建约 18 分钟。NSH 0.10.0 在标准 CI 使用 `app/target`，原缓存仅覆盖 native crate 与两个生成 workspace 各自的 `target`，遗漏实际运行器产物。工作流也未在默认分支运行，历史缓存均绑定 PR merge ref，新 PR 无法复用。
+  - 已在独立分支修正缓存路径，保留生成 Cargo.lock 与 NSH 版本键，并让默认分支 push 建立后续 PR 可用的缓存。保留 `nsh check`、全部 NSH 测试和直接 native crate 测试，补充缓存配置回归检查。本机全量测试 148/148 通过，缓存配置检查 5/5 通过。远端冷缓存、热缓存耗时尚未验证，暂不宣称加速幅度。对应 KB-13/C-20。
+
 - [x] **查看器内图片拖拽剧烈抖动并可能飞出窗口（2026-12-20 实机反馈）**：拖动查看器内图片时发生剧烈高频抖动，有概率瞬间把图片甩出当前窗口/视口。（Issue [#24](https://github.com/Raing5Days/PixWit/issues/24)）
   - 已实现并实机验收（PR [#25](https://github.com/Raing5Days/PixWit/pull/25) / merge `e06fd4c`）：根因是 `viewerPan` 使用相对于命中子视图的 `locationX/Y`，被拖拽图片容器本身带 translate/scale/rotate 变换且参与命中测试，位移被反馈进下一次坐标差形成振荡；改为使用 surface 坐标 `pageX/Y` 计算拖拽偏移、图片变换容器设置 `pointerEvents: "none"` 保持舞台为稳定命中目标，并修复双击缩放后拖拽起点快照刷新；`nsh check` 通过，`nsh test` 125/125 通过（含 surface 坐标回归测试）；用户实机确认普通/缩放/切项后拖拽均流畅、无抖动且不再飞出窗口，条目收口。
 - [x] **看图 OCR 结果与当前图片不一致（2026-12-20 实机反馈）**：查看 `20261220_114143_070.png`（第 2/188 项）点击 OCR 时显示 `64ms` 输出 `enhancement`，与当前中文任务卡片截图内容完全不符；用户怀疑读取了剪贴板或旧图。（Issue [#27](https://github.com/Raing5Days/PixWit/issues/27) / PR [#32](https://github.com/Raing5Days/PixWit/pull/32)）

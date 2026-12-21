@@ -1,6 +1,9 @@
 name: PR Checks
 
 on:
+  push:
+    branches:
+      - perf/optimization
   pull_request:
     branches:
       - perf/optimization
@@ -34,6 +37,8 @@ jobs:
         with:
           node-version: 20
           cache: npm
+      - name: Check CI cache configuration
+        run: node --test .github/tests/ci-cache.test.mjs
       - name: Install dependencies
         run: npm ci
       - name: Build VitePress site
@@ -56,10 +61,16 @@ jobs:
       - name: Cache Rust builds
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: |
-            app/ext/pixwit-native
+          # NSH generates its workspaces later and puts their builds in app/target.
+          # Use the checked-in crate for metadata and keep NSH artifacts separately.
+          prefix-key: v1-rust-nsh-0.10.0
+          workspaces: app/ext/pixwit-native
+          cache-directories: |
+            app/target
             app/.nsh/rust
             app/.nsh/rust-describe
+          # The generated runner uses crates outside the native crate's lockfile.
+          cache-all-crates: true
       - name: Install NSH 0.10.0
         run: |
           $archive = Join-Path $env:RUNNER_TEMP 'nsh-windows-x86_64.zip'
