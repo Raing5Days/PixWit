@@ -11,7 +11,7 @@ npm run build     # 生成静态站点到 docs/.vitepress/dist
 npm run preview   # 本地预览构建产物
 ```
 
-站点 `base` 在 `docs/.vitepress/config.ts` 中配置为 `/PixWit/`，对应 GitHub Pages 项目页 `https://raing5days.github.io/PixWit/`。
+站点 `base` 在 `docs/.vitepress/config.ts` 中配置为 `/PixWit/`，方便以项目子路径运行预览。
 
 ## 内容结构
 
@@ -33,9 +33,9 @@ npm run preview   # 本地预览构建产物
 
 旧版 Qt/CMake/Inno Setup 构建发布脚本、旧网站静态页、百度 OCR/云端 AI/翻译/表格提取/智能解读页面，以及 `F1`/`F3`/`F6`/`F7` 快捷键说明均已从当前分支移除。当前功能以应用实际实现和 [KANBAN.md](KANBAN.md) 为准。
 
-## 部署
+## 版本发布
 
-`.github/workflows/deploy.yml` 在推送到 `perf/optimization` 时构建并部署到 GitHub Pages。发布新版本时，请同步更新：
+发布新版本时，请同步更新：
 
 1. `docs/public/latest.json` 与 `package.json` 中对应版本信息（如有）；
 2. README、`docs/download.md`、`docs/USER_GUIDE.md` 与相关手册页；
