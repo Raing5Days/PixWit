@@ -48,4 +48,4 @@ description: PixWit 图片查看器快捷键、导出、调尺寸压缩、快速
 
 ## 当前范围
 
-图片能力已包含多格式导出、比例压缩和快速裁剪的预览后保存、系统打印、本地离线图像解读与包含基础 Markdown/LaTeX 结构的离线 OCR。OCR 内嵌图片提取与类飞书版面分析、在线翻译/云端 AI 解读尚未实现。
+图片能力已包含多格式导出、比例压缩和快速裁剪的预览后保存、系统打印、本地离线图像解读，以及启发式 Markdown、基础 LaTeX、表格和图区块导出的离线 OCR。OCR 复杂版面与公式质量仍需改进，分别由 [#5](https://github.com/Raing5Days/PixWit/issues/5)、[#19](https://github.com/Raing5Days/PixWit/issues/19) 延期跟踪。当前不提供在线翻译或云端 AI 解读。

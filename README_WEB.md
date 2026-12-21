@@ -31,7 +31,7 @@ npm run preview   # 本地预览构建产物
 - `docs/USER_GUIDE.md`：仓库内的完整中文使用手册
 - `docs/public/latest.json`：下载页版本与链接数据（结构说明见 `docs/public/README.md`）
 
-旧版 Qt/CMake/Inno Setup 构建发布脚本、旧网站静态页、百度 OCR/云端 AI/翻译/表格提取/智能解读页面，以及 `F1`/`F3`/`F6`/`F7` 快捷键说明均已从当前分支移除。当前功能以应用实际实现和 [KANBAN.md](KANBAN.md) 为准。
+旧版 Qt/CMake/Inno Setup 构建发布脚本、旧网站静态页、百度 OCR/云端 AI/翻译/表格提取/智能解读页面，以及 `F1`/`F3`/`F6`/`F7` 快捷键说明均已从当前分支移除。当前功能见使用手册，缺陷、需求与优化进度统一在 [GitHub Issues](https://github.com/Raing5Days/PixWit/issues) 跟踪。
 
 ## 版本发布
 

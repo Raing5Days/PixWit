@@ -32,7 +32,7 @@ description: PixWit v2.1.7-nsh.2 使用手册导航与快速上手
 - **图片/视频统一查看**：打开媒体默认查看或原生播放，不自动启动编辑器；点击「编辑」或按 `E` 才进入剪辑。
 - **文件关联**：图片 7 项 + 视频 6 项共 13 种后缀，写入 HKCU，无需管理员权限。
 - **本地离线优先**：OCR 不联网；不包含二维码/条码扫描和云端 AI 服务。
-- **当前未覆盖**：GIF 逐帧编辑、OCR 内嵌图片提取与类飞书版面分析、完整翻译链路/在线多语言翻译、云端 AI 解读与全窗口完整 i18n。其余本批新增能力（原子录屏、自定义快捷键、OCR Markdown/基础 LaTeX、系统打印与预览后保存、多段删减/波形关键帧/倍速、明暗主题与本地离线图像解读）已实现，部分尚待实机验收，状态以 [KANBAN.md](https://github.com/Raing5Days/PixWit/blob/perf/optimization/KANBAN.md) 或 GitHub Issues 为准。
+- 原子录屏、自定义快捷键、系统打印、编辑预览后保存、多段视频剪辑、异步波形/关键帧、倍速和 GIF 逐帧编辑均已实现。OCR 文档化输出与质量由 [#5](https://github.com/Raing5Days/PixWit/issues/5)、[#19](https://github.com/Raing5Days/PixWit/issues/19) 延期跟踪，视频打开体验由 [#22](https://github.com/Raing5Days/PixWit/issues/22) 跟踪，完整翻译链路由 [#37](https://github.com/Raing5Days/PixWit/issues/37) 跟踪，通用性能优化由 [#43](https://github.com/Raing5Days/PixWit/issues/43) 汇总。部分界面尚未完整接入中英文切换。
 
 ## 进一步阅读
 
@@ -40,4 +40,4 @@ description: PixWit v2.1.7-nsh.2 使用手册导航与快速上手
 - [快捷键总表](/guide/shortcuts)
 - [使用技巧](/guide/tips)
 - [常见问题](/guide/faq)
-- 仓库完整手册与项目看板：[USER_GUIDE.md](https://github.com/Raing5Days/PixWit/blob/perf/optimization/docs/USER_GUIDE.md)、[KANBAN.md](https://github.com/Raing5Days/PixWit/blob/perf/optimization/KANBAN.md)
+- [仓库完整手册](https://github.com/Raing5Days/PixWit/blob/perf/optimization/docs/USER_GUIDE.md) 与 [GitHub Issues](https://github.com/Raing5Days/PixWit/issues)
