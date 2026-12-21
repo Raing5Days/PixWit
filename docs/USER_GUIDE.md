@@ -1,6 +1,6 @@
 # PixWit 使用手册
 
-适用版本：`v2.1.7-nsh.1`（Windows 10 1809+ x64 / Windows 11 x64）
+适用版本：`v2.1.7-nsh.2`（Windows 10 1809+ x64 / Windows 11 x64）
 
 PixWit 是 Windows 平台的截图、录屏与高性能媒体查看器。本分支采用 NSH（TSX）界面与 Rust 原生引擎，当前版本的主要功能为：`Alt+W` 截图与标注、滚动长截图、桌面贴图、WGC/WASAPI 录屏、SQLite 历史画廊、统一图片/视频查看器、按需内嵌视频剪辑与本地离线 OCR。
 
@@ -8,7 +8,7 @@ PixWit 是 Windows 平台的截图、录屏与高性能媒体查看器。本分�
 
 ## 1. 安装与首次运行
 
-1. 从 [GitHub Releases](https://github.com/Raing5Days/PixWit/releases/tag/v2.1.7-nsh.1) 下载 `PixWit-v2.1.7-nsh.1-windows-x64.zip` 并解压到普通目录。
+1. 从 [GitHub Releases](https://github.com/Raing5Days/PixWit/releases/tag/v2.1.7-nsh.2) 下载 `PixWit-v2.1.7-nsh.2-windows-x64.zip` 并解压到普通目录。
 2. 运行 `PixWit.exe`。程序启动后驻留系统托盘，默认不显示主窗口；是否显示悬浮胶囊由持久化设置 `showFloatingCapsule` 决定。
 3. 按当前截图快捷键（默认 `Alt+W`）截图，或右键托盘图标打开菜单。
 

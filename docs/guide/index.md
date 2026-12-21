@@ -1,11 +1,11 @@
 ---
 title: 使用手册
-description: PixWit v2.1.7-nsh.1 使用手册导航与快速上手
+description: PixWit v2.1.7-nsh.2 使用手册导航与快速上手
 ---
 
 # 使用手册
 
-本手册适用于 **PixWit `v2.1.7-nsh.1`**（Windows 10 1809+ x64 / Windows 11 x64）。PixWit 使用 NSH 界面与 Rust 原生引擎，提供 `Alt+W` 截图、滚动长截图、贴图、WGC/WASAPI 录屏、高性能历史画廊、统一图片/视频查看器与本地离线 OCR。
+本手册适用于 **PixWit `v2.1.7-nsh.2`**（Windows 10 1809+ x64 / Windows 11 x64）。PixWit 使用 NSH 界面与 Rust 原生引擎，提供 `Alt+W` 截图、滚动长截图、贴图、WGC/WASAPI 录屏、高性能历史画廊、统一图片/视频查看器与本地离线 OCR。
 
 ## 30 秒上手
 

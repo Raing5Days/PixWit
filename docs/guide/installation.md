@@ -7,7 +7,7 @@ description: PixWit 下载、解压运行、本地依赖与数据目录
 
 ## 下载与启动
 
-1. 打开 [下载页](/download)，在 Release 页面下载 `PixWit-v2.1.7-nsh.1-windows-x64.zip`。
+1. 打开 [下载页](/download)，在 Release 页面下载 `PixWit-v2.1.7-nsh.2-windows-x64.zip`。
 2. 解压到普通目录（不要直接在 ZIP 内运行）。
 3. 双击 `PixWit.exe`。程序启动后驻留系统托盘，默认不显示主窗口。
 4. 按当前截图快捷键（默认 `Alt+W`）截图，或右键托盘图标使用截图、录屏、历史画廊、偏好设置等功能。
@@ -55,6 +55,6 @@ description: PixWit 下载、解压运行、本地依赖与数据目录
 - 新版本从 [GitHub Releases](https://github.com/Raing5Days/PixWit/releases) 获取；本版本 ZIP SHA-256 为 `a03073451acab18277bc2cc7c78880ccd925711f1d29d7a3407d421fe243e085`。
 - 可用 PowerShell 校验：
   ```powershell
-  Get-FileHash .\PixWit-v2.1.7-nsh.1-windows-x64.zip -Algorithm SHA256
+  Get-FileHash .\PixWit-v2.1.7-nsh.2-windows-x64.zip -Algorithm SHA256
   ```
 - 本分支不兼容旧版 Qt/闭源安装目录结构；如系统里残留旧关联路径，请在「偏好设置 → 文件关联」重新应用并刷新。

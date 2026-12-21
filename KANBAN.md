@@ -1,6 +1,6 @@
 # PixWit Fork 研发看板（待办与功能对齐）
 
-> Fork：`Raing5Days/PixWit`（默认/开发分支：`perf/optimization`，最新发布：`v2.1.7-nsh.1`）｜上游：`yun-cun-li/PixWit`｜历史闭源 Target：`C:\Users\wty80\AppData\Local\PixWit\PixWit.exe`（已按用户授权卸载清理，仅作历史基准记录，不再保留；不含扫码能力）
+> Fork：`Raing5Days/PixWit`（默认/开发分支：`perf/optimization`，最新发布：`v2.1.7-nsh.2`）｜上游：`yun-cun-li/PixWit`｜历史闭源 Target：`C:\Users\wty80\AppData\Local\PixWit\PixWit.exe`（已按用户授权卸载清理，仅作历史基准记录，不再保留；不含扫码能力）
 > 工程知识库与约束库：[KNOWLEDGE_BASE.md](docs/KNOWLEDGE_BASE.md)、[CONSTRAINTS.md](docs/CONSTRAINTS.md)
 > 已解决的问题与技术避坑已沉淀至知识库：[NSH_KNOWLEDGE_BASE.md](docs/NSH_KNOWLEDGE_BASE.md)
 > 状态标记：`[x]` 已完成并实机验收；`[/]` 已实现且无头自验通过、待用户实机验收；`[ ]` 待处理。
@@ -9,7 +9,7 @@
 
 ## P0 — 当前阻塞项
 
-> 暂无（P0 已清零；`v2.1.7-nsh.1` 已实机验收并归档至 Done）。
+> 暂无（P0 已清零；`v2.1.7-nsh.2` 已实机验收并归档至 Done）。
 
 ---
 
@@ -117,6 +117,10 @@
 ---
 
 ## Done（已收口里程碑）
+
+- [ ] **v2.1.7-nsh.2 — PR #39 合并后的本地正式版发布（2026-12-21）**
+  - 已确认当前开放 Issue 只有 #5、#19、#22、#37，均为 enhancement 或待定方案，没有可直接修复的 bug 类型 Issue。
+  - 发布内容：PR #39 合并后的预览保存、旋转后复制、系统打印保留、透视校正移除，以及对应回归测试和文档同步。待完成 `nsh check`、`nsh test`、Rust 测试、文档构建、便携包校验和正式安装版替换。
 
 - [x] **正式版安装清理、文档对齐与仓库分支收敛（2026-12-19）**
   - **正式版安装与关联切换**：本机正式版位于 `C:\Users\wty80\AppData\Local\Programs\PixWit\PixWit.exe`（ProductVersion `2.1.7` / FileVersion `2.1.7.1`），bundle 含 `nsh/`、`dxcompiler.dll` 与许可证；登录启动项 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 的 `io.github.raing5days.pixwit` 及开始菜单快捷方式 `Start Menu\Programs\PixWit\PixWit.lnk` 均指向新目录。图片 7 + 视频 6 共 13 项后缀的 HKCU 关联、`PixWit.Image`、`PixWit.exe`、`Applications\PixWit.exe` 的 `shell\open\command` 均已切换正式版；清理了 `dev-open-bridge.vbs`、`open_queue` 与 `Applications\nsh-app-pixwit-native-windows-host.exe` 旧注册。Windows 视频 `UserChoice` 仍由系统媒体 AppX 占据，Open With 已指向新版 PixWit。

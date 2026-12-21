@@ -13,8 +13,8 @@
 
 ```json
 {
-  "version": "2.1.7-nsh.1",
-  "releaseDate": "2026-12-19",
+  "version": "2.1.7-nsh.2",
+  "releaseDate": "2026-12-21",
   "releaseNotes": "版本摘要",
   "sha256": "发布 ZIP 的 SHA-256",
   "releasePage": "GitHub Release 标签页 URL",

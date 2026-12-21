@@ -1,11 +1,11 @@
 ---
 title: 下载
-description: 下载 PixWit v2.1.7-nsh.1 Windows x64 便携包
+description: 下载 PixWit v2.1.7-nsh.2 Windows x64 便携包
 ---
 
 # 下载 PixWit
 
-当前正式版本为 **v2.1.7-nsh.1**，提供 Windows x64 便携 ZIP 包，解压即可运行。
+当前正式版本为 **v2.1.7-nsh.2**，提供 Windows x64 便携 ZIP 包，解压即可运行。
 
 <Download />
 
@@ -37,10 +37,10 @@ description: 下载 PixWit v2.1.7-nsh.1 Windows x64 便携包
 Release 页面附带 ZIP 的 SHA-256。可在 PowerShell 中核对：
 
 ```powershell
-Get-FileHash .\PixWit-v2.1.7-nsh.1-windows-x64.zip -Algorithm SHA256
+Get-FileHash .\PixWit-v2.1.7-nsh.2-windows-x64.zip -Algorithm SHA256
 ```
 
-本版本校验值：`a03073451acab18277bc2cc7c78880ccd925711f1d29d7a3407d421fe243e085`。
+本版本校验值将在发布后更新。
 
-- [查看 GitHub Release](https://github.com/Raing5Days/PixWit/releases/tag/v2.1.7-nsh.1)
+- [查看 GitHub Release](https://github.com/Raing5Days/PixWit/releases/tag/v2.1.7-nsh.2)
 - [全部历史版本](https://github.com/Raing5Days/PixWit/releases)

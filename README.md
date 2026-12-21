@@ -2,10 +2,10 @@
 
 PixWit 是面向 Windows 的截图、录屏与高性能媒体查看器。当前仓库是上游 GPL-3.0 项目的 NSH 混合架构分支：界面使用 TSX，原生能力由 Rust `pixwit-native` 实现，旧 Qt6/C++ 实现已从当前分支代码中移除。
 
-- **当前版本**：`v2.1.7-nsh.1`
+- **当前版本**：`v2.1.7-nsh.2`
 - **开发分支**：`perf/optimization`
-- **下载（Windows x64 便携包）**：[PixWit-v2.1.7-nsh.1-windows-x64.zip](https://github.com/Raing5Days/PixWit/releases/download/v2.1.7-nsh.1/PixWit-v2.1.7-nsh.1-windows-x64.zip)
-- **发布与更新日志**：[GitHub Releases](https://github.com/Raing5Days/PixWit/releases/tag/v2.1.7-nsh.1)
+- **下载（Windows x64 便携包）**：[PixWit-v2.1.7-nsh.2-windows-x64.zip](https://github.com/Raing5Days/PixWit/releases/download/v2.1.7-nsh.2/PixWit-v2.1.7-nsh.2-windows-x64.zip)
+- **发布与更新日志**：[GitHub Releases](https://github.com/Raing5Days/PixWit/releases/tag/v2.1.7-nsh.2)
 - **项目看板**：[KANBAN.md](KANBAN.md)
 - **研发知识库 / 约束库**：[docs/KNOWLEDGE_BASE.md](docs/KNOWLEDGE_BASE.md)（缺陷模式与回归防护）、[docs/CONSTRAINTS.md](docs/CONSTRAINTS.md)（硬约束与 PR 检查单）
 - **完整使用手册**：[docs/USER_GUIDE.md](docs/USER_GUIDE.md)
