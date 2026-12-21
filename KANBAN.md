@@ -15,8 +15,10 @@
 
 ## P1 — 下一阶段功能与体验优化（不含扫码）
 
-- [/] **Windows CI 重复冷编译 NSH 运行器（2026-12-21）** 用户反馈 CI 过慢。run `50769619398` 总计约 29 分 29 秒，测试步骤约 26 分 22 秒，主要耗时为 native crate 构建约 8 分钟与 headless runner 构建约 18 分钟。NSH 0.10.0 在标准 CI 使用 `app/target`，原缓存仅覆盖 native crate 与两个生成 workspace 各自的 `target`，遗漏实际运行器产物。工作流也未在默认分支运行，历史缓存均绑定 PR merge ref，新 PR 无法复用。
-  - 已在独立分支修正缓存路径，保留生成 Cargo.lock 与 NSH 版本键，并让默认分支 push 建立后续 PR 可用的缓存。保留 `nsh check`、全部 NSH 测试和直接 native crate 测试，补充缓存配置回归检查。本机全量测试 148/148 通过，缓存配置检查 5/5 通过。远端冷缓存、热缓存耗时尚未验证，暂不宣称加速幅度。对应 KB-13/C-20。
+- [x] **Windows CI 重复冷编译 NSH 运行器（2026-12-21）** 用户反馈 CI 过慢。run `50769619398` 原 Windows job 约 29 分 29 秒，其中 `nsh test` 约 26 分 22 秒，native crate 构建约 8 分钟、headless runner 构建约 18 分钟。NSH 0.10.0 在标准 CI 使用 `app/target`，原缓存遗漏实际 runner 产物，且默认分支没有运行对应 CI。
+  - PR [#41](https://github.com/Raing5Days/PixWit/pull/41) 已合并，合并提交 `28773d7`。修正实际缓存路径，保留生成 workspace 与 NSH 版本键，让默认分支 push 建立后续运行可复用的缓存，并增加 5 项缓存配置回归测试；移除 GitHub Pages 部署工作流与部署说明。
+  - PR 热缓存 run `50783123934` 完整命中 1.69 GiB 缓存，Windows job 2分24秒；合并后默认分支热缓存 run `50794293811` 再次完整命中，Windows job 2分16秒，其中缓存恢复 72 秒、`nsh check` 15 秒、`nsh test` 17 秒（148/148）、native crate tests 3 秒（101/101），JUnit 报告已上传。两次 Docs build 及 Windows 检查全部通过。对比原约 29分29秒，热缓存 Windows job 约快 13 倍。
+  - 首轮冷缓存 run `50783123934` Windows job 约 33分35秒，其中 `nsh test` 约 23分34秒，包含 runner 全量构建与 1.69 GiB 缓存首次保存。合并后默认分支冷缓存 run `50788986474` job 约 29分41秒，其中 `nsh test` 约 23分48秒。PR 与默认分支缓存相互隔离，各自需要一次冷构建。对应 KB-13/C-20。
 
 - [x] **查看器内图片拖拽剧烈抖动并可能飞出窗口（2026-12-20 实机反馈）**：拖动查看器内图片时发生剧烈高频抖动，有概率瞬间把图片甩出当前窗口/视口。（Issue [#24](https://github.com/Raing5Days/PixWit/issues/24)）
   - 已实现并实机验收（PR [#25](https://github.com/Raing5Days/PixWit/pull/25) / merge `e06fd4c`）：根因是 `viewerPan` 使用相对于命中子视图的 `locationX/Y`，被拖拽图片容器本身带 translate/scale/rotate 变换且参与命中测试，位移被反馈进下一次坐标差形成振荡；改为使用 surface 坐标 `pageX/Y` 计算拖拽偏移、图片变换容器设置 `pointerEvents: "none"` 保持舞台为稳定命中目标，并修复双击缩放后拖拽起点快照刷新；`nsh check` 通过，`nsh test` 125/125 通过（含 surface 坐标回归测试）；用户实机确认普通/缩放/切项后拖拽均流畅、无抖动且不再飞出窗口，条目收口。
