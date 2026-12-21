@@ -71,7 +71,7 @@ Windows 10/11 的 `UserChoice` 由系统管控，写入 PixWit 的 HKCU ProgID �
 
 ### 视频怎么剪辑？支持哪些模式？
 
-按 `E` 或点击「编辑」进入内嵌剪辑面板。支持「保留一段」「删除中间一段」与「多段删减」，可显示音频波形与关键帧刻度并吸附播放头，支持 0.5x/1x/1.5x/2x 倍速预览与导出，导出 MP4 或 GIF；异步显示进度并可取消。GIF 逐帧编辑尚未实现；时间线首次提取同步 FFI 在长视频上的响应待实机验收。
+按 `E` 或点击「编辑」进入内嵌剪辑面板，支持「保留一段」「删除中间一段」与「多段删减」，可显示音频波形与关键帧刻度并吸附播放头，支持 0.5x/1x/1.5x/2x 倍速预览与导出。时间线提取和 MP4/GIF 导出在后台执行，导出显示进度并可取消。GIF 图片另有逐帧编辑面板，支持重排、复制、删除、调整帧延迟和异步导出。
 
 ### 图片能透视矫正或打印吗？
 
@@ -85,7 +85,7 @@ Windows 10/11 的 `UserChoice` 由系统管控，写入 PixWit 的 HKCU ProgID �
 
 ### 有二维码扫描、翻译、表格提取或 AI 解读吗？
 
-没有二维码/条码扫描，也没有在线翻译或云端 AI 解读。本地离线图像解读仅统计尺寸/格式/平均色并附带本地 OCR Markdown；OCR 支持启发式 Markdown/基础 LaTeX 输出与 `.md` 导出，但内嵌图片区块提取、类飞书版面分析与在线翻译尚未实现。请以 [KANBAN.md](https://github.com/Raing5Days/PixWit/blob/perf/optimization/KANBAN.md) 和手册为准。
+当前不提供二维码/条码扫描、在线翻译或云端 AI 解读。本地离线图像解读可输出尺寸、格式、平均色和本地 OCR Markdown。截图选区菜单 OCR 提供纯文本，查看器/编辑器 OCR 支持启发式 Markdown、基础 LaTeX、表格及图区块裁剪导出，复杂版面准确度仍需改进。OCR 后续工作由 [#5](https://github.com/Raing5Days/PixWit/issues/5)、[#19](https://github.com/Raing5Days/PixWit/issues/19) 延期跟踪，翻译完整链路由 [#37](https://github.com/Raing5Days/PixWit/issues/37) 跟踪。缺陷、需求和优化进度统一见 [GitHub Issues](https://github.com/Raing5Days/PixWit/issues)。
 
 ### 如何反馈问题？
 

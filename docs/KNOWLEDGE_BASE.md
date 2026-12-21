@@ -1,7 +1,7 @@
 # PixWit 本地研发知识库
 
 > 适用范围：`D:\Proj\PixWit_2开`（`perf/optimization` 及后续分支）。
-> 配套硬约束见 [CONSTRAINTS.md](CONSTRAINTS.md)，NSH 平台细节见 [NSH_KNOWLEDGE_BASE.md](https://github.com/Raing5Days/PixWit/blob/perf/optimization/docs/NSH_KNOWLEDGE_BASE.md)，任务状态见 [KANBAN.md](https://github.com/Raing5Days/PixWit/blob/perf/optimization/KANBAN.md)。
+> 配套硬约束见 [CONSTRAINTS.md](CONSTRAINTS.md)，NSH 平台细节见 [NSH_KNOWLEDGE_BASE.md](https://github.com/Raing5Days/PixWit/blob/perf/optimization/docs/NSH_KNOWLEDGE_BASE.md)，任务状态与验收记录统一见 [GitHub Issues](https://github.com/Raing5Days/PixWit/issues)。
 > 最近更新于 2026-12-21。
 
 ## 1. 使用方式
@@ -13,7 +13,7 @@
    - 补充可复现该根因的回归测试（纯函数或状态机测试优先）；
    - 实机可见行为必须给出用户实机验收步骤，无头测试通过不能替代实机验收；
    - 如果一条新约束能防止同类问题再次发生，同步写入 `CONSTRAINTS.md`，而不是只留在聊天记录里。
-4. **收口后**：在对应条目的「证据」中补充 Issue/PR/commit 与测试数，并更新 [KANBAN.md](https://github.com/Raing5Days/PixWit/blob/perf/optimization/KANBAN.md)。
+4. 收口时在对应条目的「证据」中补充 Issue、PR、commit 与测试数，并同步 GitHub Issue 中的进度和验收记录。
 
 ## 2. 缺陷模式索引
 
@@ -206,7 +206,7 @@
   - 日常无头验证：`Set-Location app; nsh check; nsh test`；涉及 Rust 改动补 `cargo test`；不依赖真实 HWND/焦点/输入循环的结论必须用纯函数/契约测试补足；
   - 可见 UI/互动性能只能在用户明确要求时 `nsh run` 做实机验收，不做无头假验收；
   - 修复 Bug 必须补回归测试并在 PR 中写清根因、修法、未测范围；
-  - Issue 关闭前完成实机验收并更新 KANBAN；PR 合并后确认分支/远程状态与本地正式版/开发版区分。
+  - Issue 关闭前完成实机验收，并将结果记录在对应 Issue 或 PR。任务状态统一在 GitHub Issues 维护，文档链接到对应事项。PR 合并后确认分支、远程状态与本地正式版和开发版的区别。
   - PowerShell 调用 `git diff --quiet`、`git diff --exit-code` 等可能不输出文本的原生命令时，必须立即保存并检查 `$LASTEXITCODE`，不得用 `-not (<命令输出>)` 推断 Git 成功或失败。对于 `git diff --exit-code`，退出码 0 表示无差异、1 表示存在差异；其他非零退出码按命令失败处理。错误消息应区分“检查到内容差异”与“Git 命令执行失败”。
   - 排查 CI 耗时先拆分缓存恢复、Rust 编译、运行器构建与测试执行。NSH 0.10.0 的标准 Cargo 构建写入 `app/target`，生成 workspace 位于 `app/.nsh/rust` 与 `app/.nsh/rust-describe`。缓存恢复时这些 workspace 尚不存在，`rust-cache` 的 metadata 使用已提交的 native crate，生成目录与 `app/target` 通过 `cache-directories` 保留，并在缓存键中包含 NSH 版本。默认分支 push 也运行检查，以生成后续 PR 可以恢复的缓存。PR merge ref 下的缓存仅可供同一 PR 复用。
 - **CI 证据与回归**
@@ -214,6 +214,9 @@
   - 本机 NSH 0.10.0 热缓存：`nsh build --release` 0.89s；`nsh check` 1.75–1.83s；`nsh test` 4.97–5.03s，148/148；Rust 单测 101/101，用时 4.04s。冷启动样本为 build 4.75s、check 13.94s、test 14.23s。本机 Cargo 有独立 target 路由，不能用本机 `.nsh/*/target` 的目录位置推断标准 CI 的构建位置。
   - PR [#41](https://github.com/Raing5Days/PixWit/pull/41) 与合并后默认分支 `workflow_dispatch` 两次热缓存验证均命中完整 1.69 GiB 缓存，Windows job 分别 2分24秒、2分16秒。默认分支热跑步骤为缓存恢复 72s、`nsh check` 15s、`nsh test` 17s（148/148）、native crate tests 3s（101/101），完整 JUnit 报告上传成功。相较原 Windows job 29分29秒，热跑约快 13 倍。首次冷缓存运行需上传 1.69 GiB 缓存，Windows job 33分35秒，其中 `nsh test` 23分34秒；PR merge ref 和默认分支的冷缓存分别独立保存。
   - `.github/tests/ci-cache.test.mjs` 覆盖默认分支缓存来源、metadata workspace 存在性、NSH 实际产物路径、版本键与完整验证命令。缓存配置检查 5/5、VitePress build 与 `git diff --check` 通过。
+- **任务跟踪维护与回归**
+  - 2026-12-21 核对所有遗留任务后统一使用 GitHub Issues。未完成事项由 #5、#19、#22、#37、#43 跟踪。#7 的用户验收见 [验收评论](https://github.com/Raing5Days/PixWit/issues/7#issuecomment-7880184649)，#21 的修复验收见 [验收评论](https://github.com/Raing5Days/PixWit/issues/21#issuecomment-7888809126)。
+  - `.github/tests/docs-tracking.test.mjs` 检查已移除的任务文件及其引用不再存在，并检查中英文 README 保留 Issues 入口和全部延期事项的链接。
 
 ## 4. 维护规则
 

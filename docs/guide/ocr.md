@@ -30,4 +30,4 @@ PixWit 的 OCR 仅在本地运行：使用 PaddleOCR ONNX 模型与 `onnxruntime
 - 尽量只框选文字区域，减少复杂背景或装饰字体干扰。
 - 黑字白底等高对比度文本通常更稳定。
 
-手写字体、艺术字体、过于模糊或过小文字准确率会下降。当前主要提供本地文字识别、Markdown 结构化输出与查看器 `.md` 导出（启发式，非通用公式/版面识别模型）；内嵌图片区块裁剪与类飞书文档级版面分析、在线翻译或云端 AI 图像解读尚未实现。不包含二维码/条码扫描。
+手写字体、艺术字体、过于模糊或过小文字会影响识别准确率。截图选区菜单 OCR 当前提供纯文本，查看器/编辑器 OCR 提供启发式 Markdown、基础 LaTeX、表格及图区块裁剪导出，复杂公式、表格和图文混排质量仍需改进。文档化输出和质量分别由 [#5](https://github.com/Raing5Days/PixWit/issues/5)、[#19](https://github.com/Raing5Days/PixWit/issues/19) 跟踪，按用户决定延期。完整翻译链路由 [#37](https://github.com/Raing5Days/PixWit/issues/37) 跟踪。当前不提供在线翻译、云端 AI 图像解读或二维码/条码扫描。

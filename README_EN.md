@@ -6,7 +6,7 @@ PixWit is a Windows screenshot, screen recording, and high-performance media vie
 - **Development branch**: `perf/optimization`
 - **Download (Windows x64 portable ZIP)**: [PixWit-v2.1.7-nsh.2-windows-x64.zip](https://github.com/Raing5Days/PixWit/releases/download/v2.1.7-nsh.2/PixWit-v2.1.7-nsh.2-windows-x64.zip)
 - **Release notes**: [GitHub Releases](https://github.com/Raing5Days/PixWit/releases/tag/v2.1.7-nsh.2)
-- **Project board**: [KANBAN.md](KANBAN.md)
+- Track bugs, feature requests and optimization progress in [GitHub Issues](https://github.com/Raing5Days/PixWit/issues)
 - **Engineering knowledge base & constraints**: [docs/KNOWLEDGE_BASE.md](docs/KNOWLEDGE_BASE.md) (recurring defect patterns and regression guards), [docs/CONSTRAINTS.md](docs/CONSTRAINTS.md) (hard constraints and PR checklist; Chinese)
 - **User guide (Chinese)**: [docs/USER_GUIDE.md](docs/USER_GUIDE.md)
 - **License**: [GPL-3.0](LICENSE), retaining upstream attribution to `yun-cun-li/PixWit`
@@ -60,8 +60,10 @@ Release finalization lives in `app/scripts/finalize-release.ps1`; see [app/READM
 
 ## Current scope
 
-- Implemented on this development branch (some items still pending live verification; see [KANBAN.md](KANBAN.md)): recording staging under `.pixwit-tmp` with validation and atomic promotion, configurable single global capture shortcut, OCR Markdown/basic LaTeX with `.md` export, system printing and preview-before-save for resize/quick crop, multi-segment cut removal/waveform + keyframe snapping/speed control, dark/light/system theme modes, partial zh-CN/en-US Preferences strings, and fully offline local image insight (dimensions/average color plus local OCR Markdown). Perspective correction has been removed. Not yet covered: frame-by-frame GIF editing, embedded image-region OCR extraction/Feishu-level layout analysis, the complete screenshot translation flow, online translation/cloud AI analysis, and full-window i18n.
-- The development branch adds a Translate entry between OCR and recording in the selection toolbar. It currently shows a pending-feature notice and preserves the selection. The translation flow is tracked separately and has not been implemented.
+- Implemented features include validated recording staging with atomic promotion, one configurable global capture shortcut, system printing, preview-before-save for resize/quick crop, copying rotated images, multi-segment video cuts, asynchronous waveform/keyframe extraction with snapping, speed control, frame-by-frame GIF editing, dark/light/system themes and offline image insight. Perspective correction has been removed. Some windows still have incomplete Chinese/English localization.
+- Selection-toolbar OCR currently provides plain text. Viewer/editor OCR supports heuristic Markdown, basic LaTeX, tables and figure-region export, with further quality work needed. Document output is tracked in [#5](https://github.com/Raing5Days/PixWit/issues/5) and output quality in [#19](https://github.com/Raing5Days/PixWit/issues/19). Both are deferred at the user's request.
+- The Translate entry appears between OCR and recording in the selection toolbar. It currently shows a pending-feature notice and preserves the selection. The complete flow is tracked in [#37](https://github.com/Raing5Days/PixWit/issues/37), with the provider and interaction design still to be decided.
+- Opening a video takes under one second in local acceptance testing but still feels uneven. Further work remains tracked in [#22](https://github.com/Raing5Days/PixWit/issues/22). General memory and interaction-response optimization is collected in [#43](https://github.com/Raing5Days/PixWit/issues/43).
 - No QR/barcode scanning, no Baidu OCR, and no cloud AI services.
 - Exactly one global capture shortcut is kept (default `Alt+W`, user-recordable in Preferences); failed registration falls back to `Alt+W`.
 - Documentation site source lives in `docs/.vitepress`; see [README_WEB.md](README_WEB.md).

@@ -22,5 +22,5 @@ Synthetic unit tests can pass while real desktop UX fails (blurry downsampled ba
    - Any feature using timers or Win32 input simulation (e.g., auto-scroll / manual-scroll capture) must have tests proving failure, consecutive no-change, or `ESC` immediately stops the loop—never rely solely on pure math tests.
 4. **Actual Output Image Inspection**:
    - Generate the rendered PNG artifact into `<artifact-dir>\scratch\` (never inside the repository), open it with `read_file`, and visually verify zero torn seams, zero duplicated floating buttons/footers, zero text blur, and zero black margins.
-5. **Kanban Honesty Rule**:
-   - Do **not** mark an interactive desktop feature `[x]` in `KANBAN.md` until both automated gates and real desktop behavior are verified.
+5. **Completion Evidence**
+   - Verify both automated gates and real desktop behavior before marking an interactive desktop feature complete. Record the results in the corresponding GitHub Issue or PR.

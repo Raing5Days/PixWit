@@ -39,6 +39,8 @@ jobs:
           cache: npm
       - name: Check CI cache configuration
         run: node --test .github/tests/ci-cache.test.mjs
+      - name: Check documentation issue tracking
+        run: node --test .github/tests/docs-tracking.test.mjs
       - name: Install dependencies
         run: npm ci
       - name: Build VitePress site
