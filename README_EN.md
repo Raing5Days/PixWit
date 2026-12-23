@@ -66,7 +66,6 @@ Release finalization lives in `app/scripts/finalize-release.ps1`; see [app/READM
 - Opening a video takes under one second in local acceptance testing but still feels uneven. Further work remains tracked in [#22](https://github.com/Raing5Days/PixWit/issues/22). General memory and interaction-response optimization is collected in [#43](https://github.com/Raing5Days/PixWit/issues/43).
 - No QR/barcode scanning, no Baidu OCR, and no cloud AI services.
 - Exactly one global capture shortcut is kept (default `Alt+W`, user-recordable in Preferences); failed registration falls back to `Alt+W`.
-- Documentation site source lives in `docs/.vitepress`; see [README_WEB.md](README_WEB.md).
 
 ## Feedback and upstream attribution
 

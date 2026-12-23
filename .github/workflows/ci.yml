@@ -18,7 +18,7 @@ concurrency:
 
 jobs:
   docs:
-    name: Docs build
+    name: Docs and CI checks
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -36,15 +36,10 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 20
-          cache: npm
       - name: Check CI cache configuration
         run: node --test .github/tests/ci-cache.test.mjs
       - name: Check documentation issue tracking
         run: node --test .github/tests/docs-tracking.test.mjs
-      - name: Install dependencies
-        run: npm ci
-      - name: Build VitePress site
-        run: npm run build
 
   app:
     name: Windows headless checks

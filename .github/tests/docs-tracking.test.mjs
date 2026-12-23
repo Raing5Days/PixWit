@@ -34,3 +34,24 @@ test("the READMEs link to Issues and retain every deferred work item", () => {
     }
   }
 });
+
+test("the retired VitePress documentation site is absent", () => {
+  for (const retired of [
+    "README_WEB.md",
+    "package.json",
+    "package-lock.json",
+    "docs/.vitepress",
+    "docs/index.md",
+    "docs/download.md",
+    "docs/guide",
+    "docs/public",
+  ]) {
+    assert.equal(existsSync(new URL(retired, repository)), false, `${retired} should be removed`);
+  }
+  for (const path of markdownFiles) {
+    assert.doesNotMatch(read(path), /README_WEB\.md/i, path);
+  }
+  for (const path of ["README.md", "README_EN.md", ".github/workflows/ci.yml"]) {
+    assert.doesNotMatch(read(path), /vitepress/i, path);
+  }
+});

@@ -216,7 +216,7 @@
   - `.github/tests/ci-cache.test.mjs` 覆盖默认分支缓存来源、metadata workspace 存在性、NSH 实际产物路径、版本键与完整验证命令。缓存配置检查 5/5、VitePress build 与 `git diff --check` 通过。
 - **任务跟踪维护与回归**
   - 2026-12-21 核对所有遗留任务后统一使用 GitHub Issues。未完成事项由 #5、#19、#22、#37、#43 跟踪。#7 的用户验收见 [验收评论](https://github.com/Raing5Days/PixWit/issues/7#issuecomment-7880184649)，#21 的修复验收见 [验收评论](https://github.com/Raing5Days/PixWit/issues/21#issuecomment-7888809126)。
-  - `.github/tests/docs-tracking.test.mjs` 检查已移除的任务文件及其引用不再存在，并检查中英文 README 保留 Issues 入口和全部延期事项的链接。
+  - `.github/tests/docs-tracking.test.mjs` 检查已移除的任务文件与 VitePress 文档站（站点配置、指南、静态资源、站点入口与说明文档及根目录 Node 包配置）及其引用不再存在，并检查中英文 README 保留 Issues 入口和全部延期事项的链接。仓库文档仅保留 README、用户手册（`docs/USER_GUIDE.md`）、基准归档与研发知识库/约束库，CI 不再执行 VitePress 构建。
 
 ## 4. 维护规则
 
