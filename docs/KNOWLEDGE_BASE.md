@@ -2,7 +2,7 @@
 
 > 适用范围：`D:\Proj\PixWit_2开`（`perf/optimization` 及后续分支）。
 > 配套硬约束见 [CONSTRAINTS.md](CONSTRAINTS.md)，NSH 平台细节见 [NSH_KNOWLEDGE_BASE.md](https://github.com/Raing5Days/PixWit/blob/perf/optimization/docs/NSH_KNOWLEDGE_BASE.md)，任务状态与验收记录统一见 [GitHub Issues](https://github.com/Raing5Days/PixWit/issues)。
-> 最近更新于 2026-12-21。
+> 最近更新于 2026-12-23。
 
 ## 1. 使用方式
 
@@ -106,8 +106,8 @@
   - `onLoad` 回写保持幂等，仅在宽高/时长变化时更新，不在无条件 `seek(0)`；
   - 查看模式不触发 ffprobe、抽帧、胶片、波形；只有用户明确进入编辑/点击编辑后才启动重资源；
   - 切换视频、暂停/播放、离开查看器时清理 seek/时间线状态，保持 Viewer 与 MediaEditor 解耦。
-- **回归防护**：视频源稳定性测试；切换媒体状态清理测试；打开→首帧→起播耗时基线。
-- **证据**：`v2.1.7` 视频重载死循环修复（知识库 §7）；Issue #22（起播性能待优化）。
+- **回归防护**：视频源稳定性测试；切换媒体状态清理测试；`videoOpenTiming` 阶段耗时纯函数单测；Media Foundation 预热幂等非阻塞单测；录制/剪辑/导出 MP4 `-movflags +faststart`（`moov` 位于 `mdat` 之前）单测；打开→首帧→起播耗时实机日志基线。
+- **证据**：`v2.1.7` 视频重载死循环修复（知识库 §7）；Issue #22（分支 `perf/video-open-startup` 已合入分段打点、后台 `MFStartup`/`CLSID_MFMediaEngineClassFactory` 预热、录制与导出 MP4 `-movflags +faststart`、已有缓存封面直显与 180ms 延迟加载提示、画廊索引延后；2026-12-23 开发版实机观测：冷启动首开 `444 ms → 369 ms`，同进程热直开 `193–196 ms`，同节点切视频 8 次平均 `164.8 ms`，其中 `onLoadStart → onLoad` 平均 `156.4 ms`；剩余热切换与首开下限源自上游 NSH Windows `VideoItem::open()` 每次切换都 `Shutdown()` 并重建 `IMFMediaEngine`，已提交上游 Issue [longbridge/nsh#7489](https://github.com/longbridge/nsh/issues/7489) 持续跟踪，#22 保留打开等待上游修复）。
 
 ### KB-06 主题响应式与成对语义 token
 

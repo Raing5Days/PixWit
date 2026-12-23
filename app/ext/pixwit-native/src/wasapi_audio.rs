@@ -91,6 +91,8 @@ pub fn build_mux_args(video: &Path, wav: &Path, out: &Path) -> Vec<String> {
         "-b:a".to_owned(),
         "192k".to_owned(),
         "-shortest".to_owned(),
+        "-movflags".to_owned(),
+        "+faststart".to_owned(),
         out.to_string_lossy().into_owned(),
     ]
 }
@@ -757,6 +759,7 @@ mod tests {
         assert!(joined.contains("-c:v copy"));
         assert!(joined.contains("-c:a aac"));
         assert!(joined.contains("-shortest"));
+        assert!(joined.contains("-movflags +faststart"));
         assert!(joined.contains("out.mp4"));
     }
 
