@@ -68,7 +68,6 @@ nsh package --target windows
 - 视频打开实际不到 1 秒但仍有顿挫感，优化由 [#22](https://github.com/Raing5Days/PixWit/issues/22) 保留跟踪。内存占用与交互响应的通用优化由 [#43](https://github.com/Raing5Days/PixWit/issues/43) 汇总。
 - 不包含二维码/条码扫描；不提供百度 OCR 或云端 AI 服务。
 - 始终只保留一个全局捕获快捷键（默认 `Alt+W`，可在偏好设置中录制替换）；新快捷键被占用或注册失败时提示并回退 `Alt+W`。
-- 文档站源码位于 `docs/.vitepress`，说明见 [README_WEB.md](README_WEB.md)。
 
 ## 贡献、反馈与上游归属
 
