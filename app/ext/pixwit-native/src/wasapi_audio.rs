@@ -293,7 +293,6 @@ mod imp {
     use std::sync::atomic::Ordering;
     use std::thread;
     use std::time::Duration;
-    use windows::Win32::Foundation::S_OK;
     use windows::Win32::Media::Audio::{
         AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
         AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, IAudioCaptureClient,
@@ -303,6 +302,46 @@ mod imp {
     use windows::Win32::System::Com::{
         CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
     };
+
+    struct ComApartment {
+        initialized: bool,
+        uninitialize: fn(),
+        _thread_bound: std::marker::PhantomData<std::rc::Rc<()>>,
+    }
+    fn uninitialize_com() { unsafe { CoUninitialize() } }
+    impl ComApartment {
+        fn initialize() -> Result<Self, String> {
+            let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+            Self::from_hresult(hr, uninitialize_com)
+        }
+        fn from_hresult(hr: windows::core::HRESULT, uninitialize: fn()) -> Result<Self, String> {
+            if hr.is_ok() {
+                Ok(Self { initialized: true, uninitialize, _thread_bound: std::marker::PhantomData })
+            } else { Err(format!("CoInitializeEx failed: {hr}")) }
+        }
+    }
+    impl Drop for ComApartment {
+        fn drop(&mut self) { if self.initialized { (self.uninitialize)(); } }
+    }
+
+    #[cfg(test)]
+    mod apartment_tests {
+        use super::*;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        #[test]
+        fn apartment_drop_balances_s_ok_s_false_and_skips_failed_init() {
+            static UNINITIALIZES: AtomicUsize = AtomicUsize::new(0);
+            fn uninitialize() { UNINITIALIZES.fetch_add(1, Ordering::SeqCst); }
+            UNINITIALIZES.store(0, Ordering::SeqCst);
+            for raw in [0, 1, 0x80010106u32 as i32, 0x80004005u32 as i32] {
+                let before = UNINITIALIZES.load(Ordering::SeqCst);
+                let result = ComApartment::from_hresult(windows::core::HRESULT(raw), uninitialize);
+                assert_eq!(result.is_ok(), raw >= 0);
+                drop(result);
+                assert_eq!(UNINITIALIZES.load(Ordering::SeqCst) - before, usize::from(raw >= 0));
+            }
+        }
+    }
 
     struct CaptureStream {
         client: IAudioClient,
@@ -508,8 +547,10 @@ mod imp {
         out_wav: PathBuf,
     ) -> Option<PathBuf> {
         unsafe {
-            let init_hr = CoInitializeEx(None, COINIT_MULTITHREADED);
-            let should_uninit = init_hr == S_OK;
+            let _com = match ComApartment::initialize() {
+                Ok(guard) => guard,
+                Err(_) => { gate.arrive(); return None; }
+            };
 
             let mut opened: Vec<CaptureStream> = Vec::new();
             if system {
@@ -531,9 +572,6 @@ mod imp {
             }
             if streams.is_empty() {
                 gate.arrive();
-                if should_uninit {
-                    CoUninitialize();
-                }
                 return None;
             }
 
@@ -543,9 +581,6 @@ mod imp {
                 Err(_) => {
                     gate.arrive();
                     drop(streams);
-                    if should_uninit {
-                        CoUninitialize();
-                    }
                     return None;
                 }
             };
@@ -554,9 +589,6 @@ mod imp {
                 gate.arrive();
                 drop(streams);
                 let _ = std::fs::remove_file(&out_wav);
-                if should_uninit {
-                    CoUninitialize();
-                }
                 return None;
             }
 
@@ -652,9 +684,6 @@ mod imp {
             }
 
             drop(streams);
-            if should_uninit {
-                CoUninitialize();
-            }
             if write_failed || data_bytes_written == 0 {
                 let _ = std::fs::remove_file(&out_wav);
                 return None;

@@ -1,3 +1,4 @@
+import { clearTimer, createWindowOwner } from "./lifecycle";
 import { Canvas, Image, mount, Notifications, PanResponder, Scroll, signal, Text, View, type ViewRef } from "nsh";
 import { Button, Input } from "nsh/base";
 import {
@@ -295,7 +296,9 @@ const THICKNESS_DOTS: ReadonlyArray<{ label: string; value: number; dotSize: num
 
 // Shared reactive state across windows
 const statusHint = signal<string>("就绪");
-const previewUrl = signal<string>("");
+const pinPreviewUrl = signal<string>("");
+const pinWidth = signal<number>(0);
+const pinHeight = signal<number>(0);
 const annotatedUrl = signal<string>("");
 const imgWidth = signal<number>(0);
 const imgHeight = signal<number>(0);
@@ -392,7 +395,13 @@ let recWindowLogicalRect: { x: number; y: number; width: number; height: number 
 let recFrameBlinkTimer: number | undefined;
 let scrollStatusPollTimer: number | undefined;
 let toastTimer: number | undefined;
-let suppressCancelRestore = false;
+const overlayWindow = createWindowOwner<WindowRef>();
+const stickyWindow = createWindowOwner<WindowRef>();
+const recordingBar = createWindowOwner<WindowRef>();
+const annotationWindow = createWindowOwner<WindowRef>();
+const scrollBar = createWindowOwner<WindowRef>();
+let overlayOcrTimer: number | undefined;
+let finalizeBarDismissed = false;
 
 let lastControlProbeKey = "";
 let lastControlProbePos = { x: 0, y: 0 };
@@ -732,20 +741,63 @@ function openWindowSafely(
   }
 }
 
-function closeOverlaySilently(restoreCapsule: boolean) {
+function clearOverlayFrontendState() {
   stopControlProbeWait();
-  suppressCancelRestore = true;
-  try {
-    if (isAvailable) {
-      Window.get("region-selector")?.close();
-    }
-    if (restoreCapsule) {
-      PixWitCore.clearCaptureBuffers();
-      showCapsule();
-    }
-  } finally {
-    suppressCancelRestore = false;
+  overlayOcrTimer = clearTimer(overlayOcrTimer, clearTimeout);
+  overlayOcrText.set(null);
+  frozenUrl.set("");
+  detectedWindows.set([]);
+  hoverWindowRect.set(null);
+  hoverControlHover.set(null);
+  pendingControlSnap = null;
+  annotatedUrl.set("");
+  imgWidth.set(0);
+  imgHeight.set(0);
+  frozenWidth.set(0);
+  frozenHeight.set(0);
+  regionCommitted.set(false);
+  activeTool.set("none");
+  undoDepth.set(0);
+  freehandPoints.set([]);
+  polylinePoints.set([]);
+}
+
+function openStickyNoteWindow(x: number, y: number, width: number, height: number, errorHint: string) {
+  if (!PixWitCore.adoptPin()) {
+    pinPreviewUrl.set("");
+    statusHint.set(errorHint);
+    showCapsule();
+    return null;
   }
+  const win = openWindowSafely(StickyNoteView, createStickyWindowOptions(x, y, width, height), errorHint);
+  if (!win) {
+    pinPreviewUrl.set("");
+    PixWitCore.releasePin();
+    return null;
+  }
+  stickyWindow.bind(win, () => {
+    stickyRootRef = null;
+    stickyDragStart = null;
+    lastStickyTapTs = 0;
+    stickyCropMode.set(false);
+    stickyCropRect.set(null);
+    stickyCropOrigin = null;
+    pinPreviewUrl.set("");
+    pinWidth.set(0);
+    pinHeight.set(0);
+    stickyLayoutSize.set({ width: 0, height: 0 });
+    PixWitCore.releasePin();
+    if (!overlayWindow.current() && !scrollBar.current() && !recState().recording) showCapsule();
+  });
+  return win;
+}
+
+function closeOverlaySilently(restoreCapsule: boolean, keepLastCapture = false) {
+  overlayWindow.close();
+  clearOverlayFrontendState();
+  if (keepLastCapture) PixWitCore.releaseOverlayBuffers();
+  else PixWitCore.clearCaptureBuffers();
+  if (restoreCapsule) showCapsule();
 }
 
 let altWStartTs = 0;
@@ -754,6 +806,7 @@ let altWOpenEndTs = 0;
 let altWLayoutLogged = false;
 
 function executeFreezeAndOpenOverlay(preselectFullScreen = false) {
+  if (overlayWindow.current() || scrollBar.current()) return;
   altWStartTs = Date.now();
   altWLayoutLogged = false;
   const res = parseJson<FreezeResult>(PixWitCore.freezeScreen(), {
@@ -827,13 +880,13 @@ function executeFreezeAndOpenOverlay(preselectFullScreen = false) {
     if (overlayWin) {
       altWOpenEndTs = Date.now();
       overlayScreenOrigin.set({ x: mb.origin.x, y: mb.origin.y });
-      overlayWin.focus();
-      overlayWin.on("close", () => {
-        if (!suppressCancelRestore) {
-          statusHint.set("已取消");
-          showCapsule();
-        }
+      overlayWindow.bind(overlayWin, () => {
+        statusHint.set("已取消");
+        closeOverlaySilently(true);
       });
+      overlayWin.focus();
+    } else {
+      closeOverlaySilently(true);
     }
   }
 }
@@ -884,7 +937,6 @@ function ensureRegionCommitted(): boolean {
 
   imgWidth.set(res.width);
   imgHeight.set(res.height);
-  previewUrl.set(res.previewUrl);
   annotatedUrl.set(res.previewUrl);
   regionCommitted.set(true);
   undoDepth.set(0);
@@ -927,7 +979,6 @@ function commitPolyline() {
     { ok: false, previewUrl: "", undoDepth: 0, elapsedMs: 0, message: "折线标注失败" },
   );
   if (res.ok) {
-    previewUrl.set(res.previewUrl);
     annotatedUrl.set(res.previewUrl);
     undoDepth.set(res.undoDepth);
     statusHint.set(res.message);
@@ -943,7 +994,6 @@ function applyWatermarkNow() {
     { ok: false, previewUrl: "", undoDepth: 0, elapsedMs: 0, message: "水印失败" },
   );
   if (res.ok) {
-    previewUrl.set(res.previewUrl);
     annotatedUrl.set(res.previewUrl);
     undoDepth.set(res.undoDepth);
     statusHint.set(res.message);
@@ -961,7 +1011,6 @@ function handleUndo() {
     message: "撤销失败",
   });
   if (res.ok) {
-    previewUrl.set(res.previewUrl);
     annotatedUrl.set(res.previewUrl);
     undoDepth.set(res.undoDepth);
     statusHint.set("已撤销");
@@ -1023,13 +1072,12 @@ function handleOverlayPin() {
   stickyCropRect.set(null);
   stickyCropOrigin = null;
 
-  closeOverlaySilently(false);
+  pinPreviewUrl.set(annotatedUrl());
+  pinWidth.set(imgWidth());
+  pinHeight.set(imgHeight());
+  closeOverlaySilently(false, true);
   if (isAvailable) {
-    openWindowSafely(
-      StickyNoteView,
-      createStickyWindowOptions(stickyX, stickyY, r.w, r.h),
-      "贴图窗口打开失败",
-    );
+    if (!openStickyNoteWindow(stickyX, stickyY, r.w, r.h, "贴图窗口打开失败")) return;
   }
   statusHint.set("已贴图");
 }
@@ -1040,7 +1088,7 @@ function handleCancelRegion() {
 }
 
 function handleStickyCopy() {
-  const res = parseJson<CopyResult>(PixWitCore.copyLastCapture(), {
+  const res = parseJson<CopyResult>(PixWitCore.copyPin(), {
     ok: false,
     deduplicated: false,
     elapsedMs: 0,
@@ -1050,7 +1098,7 @@ function handleStickyCopy() {
 }
 
 function handleStickySave() {
-  const res = parseJson<SaveResult>(PixWitCore.saveCurrentPng(), {
+  const res = parseJson<SaveResult>(PixWitCore.savePinPng(), {
     ok: false,
     filePath: "",
     message: "保存失败",
@@ -1107,10 +1155,16 @@ function stopRecordFinalizePoll() {
 }
 
 function ensureFinalizeBarVisible() {
-  if (!isAvailable) return;
-  if (!Window.get("recording-bar")) {
-    openWindowSafely(RecordingBarView, createRecordingBarWindowOptions(), "录屏状态条打开失败");
-  }
+  if (!isAvailable || finalizeBarDismissed || recordingBar.current()) return;
+  const bar = openWindowSafely(RecordingBarView, createRecordingBarWindowOptions(), "录屏状态条打开失败");
+  const onDismiss = () => {
+    finalizeBarDismissed = true;
+    if (recState().recording) stopActiveRecording();
+    // Closing the bar does not cancel the finalization poll.
+    else if (recFinalizeTimer === undefined) stopRecordFinalizePoll();
+  };
+  if (bar) recordingBar.bind(bar, onDismiss);
+  else onDismiss();
 }
 
 function closeFinalizeBarLater(delayMs: number) {
@@ -1120,7 +1174,7 @@ function closeFinalizeBarLater(delayMs: number) {
   recFinalizeHideTimer = setTimeout(() => {
     recFinalizeHideTimer = undefined;
     if (!recState().recording && !recFinalizeTimer) {
-      Window.get("recording-bar")?.close();
+      recordingBar.close();
       recFinalizeActive.set(false);
       recFinalizeMessage.set("");
       recFinalizeRequestAt = undefined;
@@ -1283,13 +1337,49 @@ function closeRecordingWindows(keepBar = false) {
   recAnnotStrokes.set([]);
   recCurrentStroke.set([]);
   recAnnotRevision.update((n) => n + 1);
+  recAnnotViewRef = null;
   if (isAvailable) {
-    Window.get("recording-annot")?.set({ pointerEvents: "none", focusable: false });
-    Window.get("recording-annot")?.close();
+    annotationWindow.close();
     Window.get("recording-frame")?.close();
-    if (!keepBar) {
-      Window.get("recording-bar")?.close();
-    }
+    if (!keepBar) recordingBar.close();
+  }
+}
+
+function stopActiveRecording() {
+  if (!isAvailable || !recState().recording) return;
+  if (recPollTimer !== undefined) {
+    clearInterval(recPollTimer);
+    recPollTimer = undefined;
+  }
+  const requestAt = performance.now();
+  const res = parseJson<RecordStatusResult>(PixWitCore.stopRecording(), {
+    ok: false,
+    recording: false,
+    paused: false,
+    elapsedSec: 0,
+    filePath: "",
+    message: tr("停止失败", "Stop failed"),
+  });
+  applyRecPollState(false, false, 0);
+  recMeta.set({ captureMode: "", encoder: "", audio: "" });
+  closeRecordingWindows(true);
+  showCapsule();
+  if (res.ok) {
+    statusHint.set(res.message || tr("正在保存录屏…", "Saving recording..."));
+    startRecordFinalizePoll(res.filePath || "", requestAt, performance.now());
+  } else {
+    statusHint.set(res.message);
+    PixWitCore.logViewerEvent(
+      formatRecordingFinalizeUiLog({
+        outcome: "failure",
+        requestAt,
+        responseAt: performance.now(),
+        uiDoneAt: performance.now(),
+        nativeResult: res.message,
+      }),
+    );
+    closeRecordingWindows(false);
+    notifyRecordingDone(tr("PixWit 录屏停止失败", "PixWit recording stop failed"), res.message || tr("停止录屏失败", "Failed to stop recording"));
   }
 }
 
@@ -1314,6 +1404,14 @@ function setRecordingAnnotationActive(next: boolean) {
         ),
         "录制实时标注层打开失败",
       );
+      if (annotWin) annotationWindow.bind(annotWin, () => {
+        recAnnotViewRef = null;
+        exitRecordingAnnotation();
+      });
+      else {
+        exitRecordingAnnotation();
+        return;
+      }
     }
     annotWin?.set({ pointerEvents: "auto" });
   } else {
@@ -1331,6 +1429,7 @@ function exitRecordingAnnotation() {
 function startScreenRecording(x: number, y: number, w: number, h: number) {
   // Drain a completed older cleanup warning before the next recording resets
   // finalize state. The independent native warning queue also survives resets.
+  if (recFinalizeTimer !== undefined) { showCapsule(); return; }
   if (recCleanupPending) pollRecordingCleanupWarnings();
   const audioCfg = getConfiguredRecordAudio();
   const res = parseJson<RecordStatusResult>(
@@ -1371,7 +1470,8 @@ function startScreenRecording(x: number, y: number, w: number, h: number) {
       createRecordingFrameWindowOptions(logical.x, logical.y, logical.width, logical.height),
       "录制红框打开失败",
     );
-    openWindowSafely(RecordingBarView, createRecordingBarWindowOptions(), "录屏状态条打开失败");
+    finalizeBarDismissed = false;
+    ensureFinalizeBarVisible();
   }
 }
 
@@ -1402,6 +1502,15 @@ function stopScrollStatusPoller() {
     clearInterval(scrollStatusPollTimer);
     scrollStatusPollTimer = undefined;
   }
+}
+
+function closeScrollCaptureWindows(cancel: boolean) {
+  stopScrollStatusPoller();
+  if (cancel) PixWitCore.cancelScrollCapture();
+  scrollState.set({ ...scrollState(), active: false, autoRunning: false, previewUrl: "" });
+  scrollBar.close();
+  if (isAvailable) Window.get("scroll-frame")?.close();
+  if (cancel) showCapsule();
 }
 
 function startScrollStatusPoller() {
@@ -1494,7 +1603,9 @@ function startScrollCaptureFlow(
       belowY + barH <= vb.origin.y + vb.size.height - 8
         ? belowY
         : Math.max(vb.origin.y + 12, aboveY);
-    openWindowSafely(ScrollCaptureBarView, createScrollCaptureBarWindowOptions({ x: barX, y: barY }), "长截图控制条打开失败");
+    const bar = openWindowSafely(ScrollCaptureBarView, createScrollCaptureBarWindowOptions({ x: barX, y: barY }), "长截图控制条打开失败");
+    if (bar) scrollBar.bind(bar, () => closeScrollCaptureWindows(true));
+    else closeScrollCaptureWindows(true);
   }
 }
 
@@ -1518,7 +1629,9 @@ function handleOverlayOcr() {
     return;
   }
   statusHint.set("正在离线识别文字...");
-  setTimeout(() => {
+  overlayOcrTimer = clearTimer(overlayOcrTimer, clearTimeout);
+  overlayOcrTimer = setTimeout(() => {
+    overlayOcrTimer = undefined;
     const res = parseJson<OcrResult>(PixWitCore.ocrCurrentCapture(), {
       ok: false,
       text: "",
@@ -1573,6 +1686,7 @@ function openImageFileInViewer(filePath: string) {
 }
 
 function pinImageFileToSticky(filePath: string) {
+  if (overlayWindow.current() || scrollBar.current()) return;
   if (!isAvailable || !filePath) return;
   const res = parseJson<{ ok: boolean; width: number; height: number; previewUrl: string; error?: string | null }>(
     PixWitCore.loadImageFileAsCapture(filePath),
@@ -1600,9 +1714,9 @@ function pinImageFileToSticky(filePath: string) {
   const x = (primary?.bounds.origin.x ?? 0) + Math.round((screenW - w) * 0.5);
   const y = (primary?.bounds.origin.y ?? 0) + Math.round((screenH - h) * 0.5);
 
-  imgWidth.set(res.width);
-  imgHeight.set(res.height);
-  previewUrl.set(res.previewUrl);
+  pinWidth.set(res.width);
+  pinHeight.set(res.height);
+  pinPreviewUrl.set(res.previewUrl);
   stickyBaseSize.set({ width: w, height: h });
   stickyZoom.set(1.0);
   stickyOpacity.set(1.0);
@@ -1610,10 +1724,11 @@ function pinImageFileToSticky(filePath: string) {
   stickyCropMode.set(false);
   stickyCropRect.set(null);
   stickyCropOrigin = null;
-  openWindowSafely(StickyNoteView, createStickyWindowOptions(x, y, w, h), "贴图窗口打开失败");
+  openStickyNoteWindow(x, y, w, h, "贴图窗口打开失败");
 }
 
 function pinClipboardToSticky() {
+  if (overlayWindow.current() || scrollBar.current()) return;
   if (!isAvailable) return;
   const res = parseJson<{
     ok: boolean;
@@ -1652,9 +1767,9 @@ function pinClipboardToSticky() {
   const x = (primary?.bounds.origin.x ?? 0) + Math.round((screenW - w) * 0.5);
   const y = (primary?.bounds.origin.y ?? 0) + Math.round((screenH - h) * 0.5);
 
-  imgWidth.set(res.width);
-  imgHeight.set(res.height);
-  previewUrl.set(res.previewUrl);
+  pinWidth.set(res.width);
+  pinHeight.set(res.height);
+  pinPreviewUrl.set(res.previewUrl);
   stickyBaseSize.set({ width: w, height: h });
   stickyZoom.set(1.0);
   stickyOpacity.set(1.0);
@@ -1662,7 +1777,7 @@ function pinClipboardToSticky() {
   stickyCropMode.set(false);
   stickyCropRect.set(null);
   stickyCropOrigin = null;
-  openWindowSafely(StickyNoteView, createStickyWindowOptions(x, y, w, h), "剪贴板贴图打开失败");
+  openStickyNoteWindow(x, y, w, h, "剪贴板贴图打开失败");
 }
 
 function openSettingsWindow() {
@@ -2123,7 +2238,6 @@ function RegionSelectorOverlay() {
           message: "标注失败",
         });
         if (res.ok) {
-          previewUrl.set(res.previewUrl);
           annotatedUrl.set(res.previewUrl);
           undoDepth.set(res.undoDepth);
           statusHint.set(res.message);
@@ -3456,7 +3570,7 @@ function applyStickyZoom(nextZoom: number) {
 }
 
 function enterStickyCropMode() {
-  if (imgWidth() <= 0 || imgHeight() <= 0) {
+  if (pinWidth() <= 0 || pinHeight() <= 0) {
     showToast("暂无可裁剪图像");
     return;
   }
@@ -3502,11 +3616,11 @@ function makeStickyCropRect(origin: { x: number; y: number }, x: number, y: numb
 function applyStickyCropNow(rect: Rect | null) {
   const layout = stickyCropLayoutSize();
   const mapped = rect
-    ? mapStickyCropToPixels(rect, layout.width, layout.height, imgWidth(), imgHeight())
+    ? mapStickyCropToPixels(rect, layout.width, layout.height, pinWidth(), pinHeight())
     : null;
   if (!mapped) {
     PixWitCore.logViewerEvent(
-      `sticky crop invalid rect=${JSON.stringify(rect)} layout=${layout.width}x${layout.height} img=${imgWidth()}x${imgHeight()}`,
+      `sticky crop invalid rect=${JSON.stringify(rect)} layout=${layout.width}x${layout.height} img=${pinWidth()}x${pinHeight()}`,
     );
     showToast("裁剪区域过小，请重新框选");
     stickyCropRect.set(null);
@@ -3524,23 +3638,22 @@ function applyStickyCropNow(rect: Rect | null) {
   });
   if (!res.ok || !res.previewUrl) {
     PixWitCore.logViewerEvent(
-      `sticky crop failed rect=${JSON.stringify(rect)} layout=${layout.width}x${layout.height} img=${imgWidth()}x${imgHeight()} mapped=${mapped.x},${mapped.y},${mapped.width}x${mapped.height} raw=${raw.slice(0, 240)}`,
+      `sticky crop failed rect=${JSON.stringify(rect)} layout=${layout.width}x${layout.height} img=${pinWidth()}x${pinHeight()} mapped=${mapped.x},${mapped.y},${mapped.width}x${mapped.height} raw=${raw.slice(0, 240)}`,
     );
     showToast(res.message || "裁剪失败");
     stickyCropRect.set(null);
     return;
   }
-  const oldW = imgWidth();
-  const oldH = imgHeight();
+  const oldW = pinWidth();
+  const oldH = pinHeight();
   const win = isAvailable ? Window.get("sticky-note") : null;
   const curSize = win?.state()?.bounds.size ?? {
     width: Math.round(stickyBaseSize().width * stickyZoom()),
     height: Math.round(stickyBaseSize().height * stickyZoom()),
   };
-  previewUrl.set(res.previewUrl);
-  annotatedUrl.set(res.previewUrl);
-  imgWidth.set(res.width);
-  imgHeight.set(res.height);
+  pinPreviewUrl.set(res.previewUrl);
+  pinWidth.set(res.width);
+  pinHeight.set(res.height);
   undoDepth.set(res.undoDepth);
   const nextSize = computeCroppedStickySize(curSize.width, curSize.height, oldW, oldH, res.width, res.height);
   const zoom = Math.max(0.25, stickyZoom());
@@ -3715,9 +3828,9 @@ function StickyNoteView() {
         }}
         style={{ flex: 1, cursor: stickyCropMode() ? "crosshair" : "move", opacity: stickyOpacity() }}
       >
-        {previewUrl() ? (
+        {pinPreviewUrl() ? (
           <Image
-            src={previewUrl()}
+            src={pinPreviewUrl()}
             style={{
               width: "100%",
               height: "100%",
@@ -3758,8 +3871,8 @@ function StickyNoteView() {
               );
             }
             const mask = "rgba(9, 9, 14, 0.56)";
-            const pixW = Math.max(1, Math.round((cr.w * imgWidth()) / Math.max(1, lay.width)));
-            const pixH = Math.max(1, Math.round((cr.h * imgHeight()) / Math.max(1, lay.height)));
+            const pixW = Math.max(1, Math.round((cr.w * pinWidth()) / Math.max(1, lay.width)));
+            const pixH = Math.max(1, Math.round((cr.h * pinHeight()) / Math.max(1, lay.height)));
             const pillLeft = Math.max(0, Math.min(Math.round(cr.x), Math.max(0, lay.width - 124)));
             let pillTop = cr.y >= 26 ? Math.round(cr.y) - 24 : Math.round(cr.y + cr.h) + 4;
             if (pillTop + 20 > lay.height) {
@@ -3891,7 +4004,7 @@ function StickyNoteView() {
                   message: "去底失败",
                 });
                 if (res.ok && res.previewUrl) {
-                  previewUrl.set(res.previewUrl);
+                  pinPreviewUrl.set(res.previewUrl);
                 }
                 showToast(res.message);
               }}
@@ -4186,44 +4299,7 @@ function RecordingBarView() {
               </Button>
 
               <Button
-                onPress={() => {
-                  if (recPollTimer !== undefined) {
-                    clearInterval(recPollTimer);
-                    recPollTimer = undefined;
-                  }
-                  const requestAt = performance.now();
-                  const res = parseJson<RecordStatusResult>(PixWitCore.stopRecording(), {
-                    ok: false,
-                    recording: false,
-                    paused: false,
-                    elapsedSec: 0,
-                    filePath: "",
-                    message: tr("停止失败", "Stop failed"),
-                  });
-                  applyRecPollState(false, false, 0);
-                  recMeta.set({ captureMode: "", encoder: "", audio: "" });
-                  // Keep the floating bar alive to show mux/validate/save stages
-                  // and the final success/failure result after capture overlays close.
-                  closeRecordingWindows(true);
-                  showCapsule();
-                  if (res.ok) {
-                    statusHint.set(res.message || tr("正在保存录屏…", "Saving recording..."));
-                    startRecordFinalizePoll(res.filePath || "", requestAt, performance.now());
-                  } else {
-                    statusHint.set(res.message);
-                    PixWitCore.logViewerEvent(
-                      formatRecordingFinalizeUiLog({
-                        outcome: "failure",
-                        requestAt,
-                        responseAt: performance.now(),
-                        uiDoneAt: performance.now(),
-                        nativeResult: res.message,
-                      }),
-                    );
-                    closeRecordingWindows(false);
-                    notifyRecordingDone(tr("PixWit 录屏停止失败", "PixWit recording stop failed"), res.message || tr("停止录屏失败", "Failed to stop recording"));
-                  }
-                }}
+                onPress={stopActiveRecording}
                 hoverStyle={{ backgroundColor: "#E11D48" }}
                 style={{
                   height: 26,
@@ -4437,17 +4513,6 @@ function ScrollFrameOverlay() {
 
 // 5b. 滚动长截图控制条（后台自动监听手动滚屏 + 三重安全自动滚 + 实时拼接尺寸 + 完成贴图/复制）
 function ScrollCaptureBarView() {
-  const closeScrollBar = (restore: boolean) => {
-    stopScrollStatusPoller();
-    if (isAvailable) {
-      Window.get("scroll-frame")?.close();
-      Window.get("scroll-bar")?.close();
-    }
-    if (restore) {
-      showCapsule();
-    }
-  };
-
   const completeAndOutput = (asSticky: boolean) => {
     stopScrollStatusPoller();
     const res = parseJson<ScrollCaptureStatus>(PixWitCore.finishScrollCapture(), {
@@ -4462,7 +4527,7 @@ function ScrollCaptureBarView() {
       previewUrl: "",
       message: "完成长截图失败",
     });
-    closeScrollBar(!asSticky);
+    closeScrollCaptureWindows(false);
     if (!res.ok) {
       statusHint.set(res.message);
       showCapsule();
@@ -4479,10 +4544,9 @@ function ScrollCaptureBarView() {
       const sw = Math.max(100, Math.round(rawW * fitScale));
       const sh = Math.max(80, Math.round(rawH * fitScale));
 
-      imgWidth.set(res.width);
-      imgHeight.set(res.height);
-      previewUrl.set(res.previewUrl);
-      annotatedUrl.set(res.previewUrl);
+      pinWidth.set(res.width);
+      pinHeight.set(res.height);
+      pinPreviewUrl.set(res.previewUrl);
       stickyBaseSize.set({ width: sw, height: sh });
       stickyZoom.set(1.0);
       stickyOpacity.set(1.0);
@@ -4491,12 +4555,19 @@ function ScrollCaptureBarView() {
       stickyCropRect.set(null);
       stickyCropOrigin = null;
       if (isAvailable) {
-        openWindowSafely(StickyNoteView, createStickyWindowOptions(180, 100, sw, sh), "长截图贴图失败");
+        if (!openStickyNoteWindow(180, 100, sw, sh, "长截图贴图失败")) return;
       }
       statusHint.set(res.message);
     } else {
-      PixWitCore.copyLastCapture();
-      statusHint.set(`已复制长截图 ${res.width}×${res.height}`);
+      try {
+        const copy = parseJson<CopyResult>(PixWitCore.copyLastCapture(), {
+          ok: false, deduplicated: false, elapsedMs: 0, message: "复制长截图失败",
+        });
+        statusHint.set(copy.ok ? `已复制长截图 ${res.width}×${res.height}` : copy.message);
+      } finally {
+        PixWitCore.clearCaptureBuffers();
+        showCapsule();
+      }
     }
   };
 
@@ -4508,8 +4579,7 @@ function ScrollCaptureBarView() {
           if (scrollState().autoRunning) {
             toggleAutoScroll();
           } else {
-            PixWitCore.cancelScrollCapture();
-            closeScrollBar(true);
+            closeScrollCaptureWindows(true);
           }
         }
       }}
@@ -4613,8 +4683,7 @@ function ScrollCaptureBarView() {
               </Button>
               <Button
                 onPress={() => {
-                  PixWitCore.cancelScrollCapture();
-                  closeScrollBar(true);
+                  closeScrollCaptureWindows(true);
                 }}
                 hoverStyle={{ backgroundColor: T.dangerHover }}
                 style={{ height: 28, paddingLeft: 7, paddingRight: 7, borderRadius: 6, justifyContent: "center" }}

@@ -1,6 +1,6 @@
 import { Image, Scroll, signal, Text, View } from "nsh";
 import { Button, Input } from "nsh/base";
-import { isAvailable, Window } from "nsh/desktop";
+import { isAvailable, Window, type WindowRef } from "nsh/desktop";
 import { PixWitCore } from "pixwit-native";
 
 import closeIcon from "./assets/icons/close.svg";
@@ -53,6 +53,31 @@ const newFolderName = signal<string>("");
 const createFolderError = signal<string | null>(null);
 
 let activeOnSelect: ((folder: string) => void) | null = null;
+let pickerBoundWindow: WindowRef | null = null;
+let pickerCloseUnsubscribe: (() => void) | null = null;
+
+function cleanupFolderPicker() {
+  activeOnSelect = null;
+  quickFolders.set([]);
+  dirEntries.set([]);
+  currentPath.set("");
+  parentPath.set("");
+  listError.set(null);
+  selectedPath.set("");
+  pickerCloseUnsubscribe?.();
+  pickerCloseUnsubscribe = null;
+  pickerBoundWindow = null;
+  showNewFolderRow.set(false);
+  newFolderName.set("");
+  createFolderError.set(null);
+}
+
+function bindFolderPickerClose(win: WindowRef) {
+  if (pickerBoundWindow === win) return;
+  pickerCloseUnsubscribe?.();
+  pickerBoundWindow = win;
+  pickerCloseUnsubscribe = win.on("close", cleanupFolderPicker);
+}
 
 function parseJson<T>(raw: string, fallback: T): T {
   try {
@@ -105,10 +130,7 @@ function navigateTo(targetPath: string) {
 }
 
 function closePickerWindow() {
-  activeOnSelect = null;
-  showNewFolderRow.set(false);
-  newFolderName.set("");
-  createFolderError.set(null);
+  cleanupFolderPicker();
   if (isAvailable) {
     Window.get("folder-picker")?.close();
   }
@@ -161,6 +183,7 @@ export function openFolderPicker(options: {
 
   if (isAvailable) {
     const win = Window.open(FolderPickerWindow, createFolderPickerWindowOptions());
+    bindFolderPickerClose(win);
     win.focus();
     setTimeout(() => {
       try {

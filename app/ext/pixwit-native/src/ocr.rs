@@ -10,7 +10,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -70,6 +70,46 @@ struct OcrEngine {
 }
 
 static OCR_ENGINE: OnceLock<Mutex<Option<OcrEngine>>> = OnceLock::new();
+static OCR_ENGINE_LAST_USED: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+static OCR_IDLE_REAPER_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn record_ocr_engine_use() {
+    if let Ok(mut last_used) = OCR_ENGINE_LAST_USED.get_or_init(|| Mutex::new(None)).lock() {
+        *last_used = Some(Instant::now());
+    }
+}
+
+fn start_ocr_idle_reaper() {
+    use std::sync::atomic::Ordering;
+    if OCR_IDLE_REAPER_STARTED.swap(true, Ordering::AcqRel) { return; }
+    let spawned = thread::Builder::new().name("pixwit-ocr-idle".to_owned()).spawn(|| loop {
+        thread::sleep(Duration::from_secs(5));
+        if let (Some(engine), Some(last_used)) = (OCR_ENGINE.get(), OCR_ENGINE_LAST_USED.get()) {
+            unload_idle_engine(engine, last_used, Instant::now());
+        }
+    });
+    if spawned.is_err() { OCR_IDLE_REAPER_STARTED.store(false, Ordering::Release); }
+}
+
+/// Uses the same engine-to-timestamp lock order as inference. A busy engine
+/// keeps its timestamp so the next reaper tick can retry.
+fn unload_idle_engine<T>(engine: &Mutex<Option<T>>, last_used: &Mutex<Option<Instant>>, now: Instant) -> bool {
+    let Ok(mut engine) = engine.try_lock() else { return false; };
+    let Ok(mut last_used) = last_used.try_lock() else { return false; };
+    if !ocr_idle_expired(*last_used, now) { return false; }
+    let retired = engine.take();
+    *last_used = None;
+    drop(last_used);
+    drop(engine);
+    drop(retired);
+    true
+}
+
+struct OcrEngineUse;
+
+impl Drop for OcrEngineUse {
+    fn drop(&mut self) { record_ocr_engine_use(); }
+}
 
 fn engine_slot() -> &'static Mutex<Option<OcrEngine>> {
     OCR_ENGINE.get_or_init(|| Mutex::new(None))
@@ -122,10 +162,10 @@ fn load_dict(path: &Path) -> Result<Vec<String>, String> {
 }
 
 fn ensure_engine_loaded() -> Result<(), String> {
-    let mut guard = engine_slot()
-        .lock()
-        .map_err(|_| "OCR 引擎锁异常".to_owned())?;
+    let mut guard = engine_slot().lock().map_err(|_| "OCR 引擎锁异常".to_owned())?;
     if guard.is_some() {
+        record_ocr_engine_use();
+        start_ocr_idle_reaper();
         return Ok(());
     }
 
@@ -162,6 +202,8 @@ fn ensure_engine_loaded() -> Result<(), String> {
         rec_session,
         dict,
     });
+    record_ocr_engine_use();
+    start_ocr_idle_reaper();
     Ok(())
 }
 
@@ -414,6 +456,9 @@ pub fn ocr_bgra_bottom_up(width: i32, height: i32, bgra: &[u8]) -> OcrResult {
     let Some(engine) = guard.as_mut() else {
         return empty_failure(t0, "OCR 引擎未初始化".to_owned());
     };
+    // Declared after the engine guard so all returns and unwinds refresh the
+    // shared idle clock before the inference mutex is released.
+    let _engine_use = OcrEngineUse;
 
     let (dw, dh, det_data) = prepare_det_tensor(&img);
     let det_tensor = match Tensor::from_array((vec![1usize, 3, dh, dw], det_data)) {
@@ -768,6 +813,12 @@ struct OcrWorker {
     pair: Arc<(Mutex<OcrWorkerState>, Condvar)>,
 }
 
+const OCR_ENGINE_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+fn ocr_idle_expired(last_used: Option<Instant>, now: Instant) -> bool {
+    last_used.is_some_and(|at| now.saturating_duration_since(at) >= OCR_ENGINE_IDLE_TIMEOUT)
+}
+
 static OCR_WORKER: OnceLock<OcrWorker> = OnceLock::new();
 
 fn ocr_worker() -> &'static OcrWorker {
@@ -804,10 +855,7 @@ fn ocr_worker() -> &'static OcrWorker {
                         let res = ocr_image_file_internal(db.as_deref(), &path);
                         if let Ok(mut st) = lock.lock() {
                             st.busy = st.pending.is_some();
-                            let should_store = st
-                                .latest_done
-                                .as_ref()
-                                .is_none_or(|prev| req_id >= prev.request_id);
+                            let should_store = req_id == st.latest_seq;
                             if should_store {
                                 st.latest_done = Some(AsyncOcrResult {
                                     ready: req_id >= st.latest_seq && !st.busy,
@@ -822,6 +870,23 @@ fn ocr_worker() -> &'static OcrWorker {
             });
         OcrWorker { pair }
     })
+}
+
+/// Drops viewer OCR state and invalidates any in-progress worker publication.
+/// Does not create the worker when OCR has never been requested.
+pub fn release_viewer_resources() {
+    if let Some(worker) = OCR_WORKER.get() {
+        if let Ok(mut state) = worker.pair.0.lock() {
+            invalidate_ocr_session(&mut state);
+        }
+    }
+}
+
+fn invalidate_ocr_session(state: &mut OcrWorkerState) {
+    state.latest_seq = state.latest_seq.saturating_add(1);
+    state.pending = None;
+    state.latest_done = None;
+    state.busy = false;
 }
 
 pub fn request_ocr_image_async(path: &Path, persist_to_history: bool) -> OcrToken {
@@ -876,6 +941,47 @@ pub fn poll_ocr_image() -> AsyncOcrResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ocr_idle_timeout_helper_does_not_load_engine() {
+        let now = Instant::now();
+        assert!(!ocr_idle_expired(None, now));
+        assert!(!ocr_idle_expired(Some(now - Duration::from_secs(59)), now));
+        assert!(ocr_idle_expired(Some(now - Duration::from_secs(60)), now));
+    }
+
+    #[test]
+    fn capture_only_idle_unload_retries_busy_engine_and_preserves_recent_use() {
+        // Exercise the shared reaper helper without an OCR worker or model.
+        let now = Instant::now();
+        let engine = Mutex::new(Some(vec![1u8, 2, 3]));
+        let last_used = Mutex::new(Some(now - OCR_ENGINE_IDLE_TIMEOUT));
+        let busy = engine.lock().unwrap();
+        assert!(!unload_idle_engine(&engine, &last_used, now));
+        assert!(last_used.lock().unwrap().is_some());
+        drop(busy);
+        assert!(unload_idle_engine(&engine, &last_used, now));
+        assert!(engine.lock().unwrap().is_none());
+        assert!(last_used.lock().unwrap().is_none());
+
+        *engine.lock().unwrap() = Some(vec![4]);
+        *last_used.lock().unwrap() = Some(now);
+        assert!(!unload_idle_engine(&engine, &last_used, now));
+        assert_eq!(*engine.lock().unwrap(), Some(vec![4]));
+        assert!(unload_idle_engine(&engine, &last_used, now + OCR_ENGINE_IDLE_TIMEOUT));
+    }
+
+    #[test]
+    fn ocr_release_invalidates_in_progress_result() {
+        let mut state = OcrWorkerState {
+            latest_seq: 4, busy: true, pending: Some((4, PathBuf::from("old.png"), None)),
+            latest_done: None,
+        };
+        invalidate_ocr_session(&mut state);
+        assert!(!state.busy && state.pending.is_none());
+        assert_eq!(state.latest_seq, 5);
+        assert!(state.latest_done.is_none());
+    }
 
     #[test]
     fn test_ctc_greedy_decode_dedup_and_blank() {

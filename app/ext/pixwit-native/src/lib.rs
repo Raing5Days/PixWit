@@ -80,6 +80,175 @@ static UNDO_STACK: OnceLock<Mutex<Vec<Vec<u8>>>> = OnceLock::new();
 
 const MAX_UNDO_DEPTH: usize = 20;
 
+// A pin can outlive multiple overlay/scroll sessions. Move, never clone, its
+// pixels at handoff; pin tools and overlay tools must not share undo history.
+static PIN_PIXELS: Mutex<Option<LastCaptureState>> = Mutex::new(None);
+static PIN_UNDO: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+
+fn move_to_pin(source: &Mutex<Option<LastCaptureState>>, pin: &Mutex<Option<LastCaptureState>>,
+               undo: &Mutex<Vec<Vec<u8>>>) -> bool {
+    let Some(pixels) = source.lock().unwrap_or_else(|err| err.into_inner()).take() else { return false; };
+    *pin.lock().unwrap_or_else(|err| err.into_inner()) = Some(pixels);
+    *undo.lock().unwrap_or_else(|err| err.into_inner()) = Vec::new();
+    true
+}
+
+// Shared by DIB and text allocations. Only a successful SetClipboardData transfers ownership.
+struct ClipboardAllocation<H: Copy, F: FnMut(H)> {
+    handle: Option<H>,
+    release: F,
+}
+
+impl<H: Copy, F: FnMut(H)> Drop for ClipboardAllocation<H, F> {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() { (self.release)(handle); }
+    }
+}
+
+impl<H: Copy, F: FnMut(H)> ClipboardAllocation<H, F> {
+    fn commit_with<T>(
+        mut self,
+        open: impl FnOnce() -> bool,
+        empty: impl FnOnce() -> bool,
+        set: impl FnOnce(H) -> Result<T, String>,
+        close: impl FnOnce(),
+    ) -> Result<T, String> {
+        if !open() { return Err("OpenClipboard failed".to_owned()); }
+        let result = if empty() {
+            let result = set(self.handle.expect("clipboard allocation is still owned"));
+            if result.is_ok() { self.handle = None; }
+            result
+        } else {
+            Err("EmptyClipboard failed".to_owned())
+        };
+        close();
+        result
+    }
+}
+
+fn release_capture_state(
+    frozen: &Mutex<Option<FrozenFrame>>,
+    undo: &Mutex<Vec<Vec<u8>>>,
+    capture: Option<&Mutex<Option<LastCaptureState>>>,
+) -> bool {
+    // Recover poisoned locks so lifecycle cleanup still releases every allocation.
+    *frozen.lock().unwrap_or_else(|error| error.into_inner()) = None;
+    *undo.lock().unwrap_or_else(|error| error.into_inner()) = Vec::new();
+    if let Some(capture) = capture {
+        *capture.lock().unwrap_or_else(|error| error.into_inner()) = None;
+    }
+    true
+}
+
+fn save_current_png_from(pixels: &Mutex<Option<LastCaptureState>>) -> String {
+    let guard = match pixels.lock() {
+        Ok(g) => g,
+        Err(_) => {
+            return serde_json::to_string(&SaveResult {
+                ok: false,
+                file_path: String::new(),
+                message: "内部状态锁异常".to_owned(),
+            })
+            .unwrap_or_default();
+        }
+    };
+
+    let Some(state) = guard.as_ref() else {
+        return serde_json::to_string(&SaveResult {
+            ok: false,
+            file_path: String::new(),
+            message: "尚无最近截图，请先截图".to_owned(),
+        })
+        .unwrap_or_default();
+    };
+
+    let dir = saved_pictures_dir();
+    if let Err(e) = fs::create_dir_all(&dir) {
+        return serde_json::to_string(&SaveResult {
+            ok: false,
+            file_path: String::new(),
+            message: format!("创建保存目录失败: {e}"),
+        })
+        .unwrap_or_default();
+    }
+
+    let file_path = dir.join(format!("screenshot_{}.png", Local::now().format("%Y%m%d_%H%M%S_%3f")));
+    match encode_bgra_bottom_up_to_png(state.width as u32, state.height as u32, &state.bgra_bottom_up)
+        .and_then(|bytes| fs::write(&file_path, bytes).map_err(|e| format!("写入失败: {e}")))
+    {
+        Ok(()) => serde_json::to_string(&SaveResult {
+            ok: true,
+            file_path: file_path.to_string_lossy().into_owned(),
+            message: "已保存 PNG 到图片目录".to_owned(),
+        })
+        .unwrap_or_default(),
+        Err(err) => serde_json::to_string(&SaveResult {
+            ok: false,
+            file_path: String::new(),
+            message: err,
+        })
+        .unwrap_or_default(),
+    }
+}
+
+fn copy_last_capture_from(pixels: &Mutex<Option<LastCaptureState>>) -> String {
+    let t0 = Instant::now();
+    let mut guard = match pixels.lock() {
+        Ok(g) => g,
+        Err(_) => {
+            return serde_json::to_string(&CopyResult {
+                ok: false,
+                deduplicated: false,
+                elapsed_ms: 0.0,
+                message: "内部状态锁异常".to_owned(),
+            })
+            .unwrap_or_default();
+        }
+    };
+
+    let Some(state) = guard.as_mut() else {
+        return serde_json::to_string(&CopyResult {
+            ok: false,
+            deduplicated: false,
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            message: "尚无最近截图，请先截图".to_owned(),
+        })
+        .unwrap_or_default();
+    };
+
+    let current_seq = win32::clipboard_sequence();
+    if should_skip_clipboard_copy(state.clipboard_seq, current_seq, state.modified, true) {
+        return serde_json::to_string(&CopyResult {
+            ok: true,
+            deduplicated: true,
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            message: "截图未修改且剪贴板有效，已去重跳过写入".to_owned(),
+        })
+        .unwrap_or_default();
+    }
+
+    match win32::write_dib_to_clipboard(state.width, state.height, &state.bgra_bottom_up) {
+        Ok(seq) => {
+            state.clipboard_seq = seq;
+            state.modified = false;
+            serde_json::to_string(&CopyResult {
+                ok: true,
+                deduplicated: false,
+                elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                message: "已写入系统剪贴板 (CF_DIB)".to_owned(),
+            })
+            .unwrap_or_default()
+        }
+        Err(err) => serde_json::to_string(&CopyResult {
+            ok: false,
+            deduplicated: false,
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            message: err,
+        })
+        .unwrap_or_default(),
+    }
+}
+
 fn frozen_state() -> &'static Mutex<Option<FrozenFrame>> {
     FROZEN_FRAME.get_or_init(|| Mutex::new(None))
 }
@@ -1938,29 +2107,43 @@ mod win32 {
         }
     }
 
-    pub(crate) struct PreparedClipboardDib(HGLOBAL);
+    pub(crate) struct PreparedClipboardDib(super::ClipboardAllocation<HGLOBAL, fn(HGLOBAL)>);
 
-    impl Drop for PreparedClipboardDib {
-        fn drop(&mut self) {
-            if !self.0.is_null() { unsafe { GlobalFree(self.0); } }
-        }
+    fn free_clipboard_allocation(handle: HGLOBAL) {
+        unsafe { GlobalFree(handle); }
     }
 
     impl PreparedClipboardDib {
-        pub(crate) fn commit(mut self) -> Result<u32, String> {
-            unsafe {
-                if OpenClipboard(null_mut()) == 0 { return Err("OpenClipboard failed".to_owned()); }
-                if EmptyClipboard() == 0 {
-                    CloseClipboard();
-                    return Err("EmptyClipboard failed".to_owned());
-                }
-                let set_res = SetClipboardData(CF_DIB_FORMAT, self.0);
-                let sequence = GetClipboardSequenceNumber();
-                CloseClipboard();
-                if set_res.is_null() { return Err("SetClipboardData(CF_DIB) failed".to_owned()); }
-                self.0 = null_mut(); // Windows owns the allocation after successful hand-off.
-                Ok(sequence)
-            }
+        fn allocate(byte_len: usize) -> Result<Self, String> {
+            let handle = unsafe { GlobalAlloc(GMEM_MOVEABLE, byte_len) };
+            if handle.is_null() { return Err("GlobalAlloc failed".to_owned()); }
+            Ok(Self(super::ClipboardAllocation {
+                handle: Some(handle),
+                release: free_clipboard_allocation,
+            }))
+        }
+
+        fn handle(&self) -> HGLOBAL {
+            self.0.handle.expect("clipboard allocation is still owned")
+        }
+
+        fn commit_format(self, format: u32, name: &str) -> Result<u32, String> {
+            self.0.commit_with(
+                || unsafe { OpenClipboard(null_mut()) != 0 },
+                || unsafe { EmptyClipboard() != 0 },
+                |handle| unsafe {
+                    if SetClipboardData(format, handle).is_null() {
+                        Err(format!("SetClipboardData({name}) failed"))
+                    } else {
+                        Ok(GetClipboardSequenceNumber())
+                    }
+                },
+                || unsafe { CloseClipboard(); },
+            )
+        }
+
+        pub(crate) fn commit(self) -> Result<u32, String> {
+            self.commit_format(CF_DIB_FORMAT, "CF_DIB")
         }
     }
 
@@ -1974,9 +2157,8 @@ mod win32 {
         unsafe {
             let header_size = std::mem::size_of::<BITMAPINFOHEADER>();
             let total_size = header_size.checked_add(bgra_bottom_up.len()).ok_or("Clipboard image is too large")?;
-            let dib = PreparedClipboardDib(GlobalAlloc(GMEM_MOVEABLE, total_size));
-            if dib.0.is_null() { return Err("GlobalAlloc failed".to_owned()); }
-            let ptr = GlobalLock(dib.0) as *mut u8;
+            let dib = PreparedClipboardDib::allocate(total_size)?;
+            let ptr = GlobalLock(dib.handle()) as *mut u8;
             if ptr.is_null() { return Err("GlobalLock failed".to_owned()); }
             let header = BITMAPINFOHEADER {
                 biSize: header_size as u32, biWidth: width, biHeight: height,
@@ -1986,7 +2168,7 @@ mod win32 {
             };
             std::ptr::copy_nonoverlapping((&header as *const BITMAPINFOHEADER).cast::<u8>(), ptr, header_size);
             std::ptr::copy_nonoverlapping(bgra_bottom_up.as_ptr(), ptr.add(header_size), bgra_bottom_up.len());
-            GlobalUnlock(dib.0);
+            GlobalUnlock(dib.handle());
             Ok(dib)
         }
     }
@@ -1999,27 +2181,14 @@ mod win32 {
         let utf16: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
         let byte_len = utf16.len() * std::mem::size_of::<u16>();
         unsafe {
-            let h_mem: HGLOBAL = GlobalAlloc(GMEM_MOVEABLE, byte_len);
-            if h_mem.is_null() {
-                return Err("GlobalAlloc failed".to_owned());
-            }
-            let ptr = GlobalLock(h_mem) as *mut u16;
+            let allocation = PreparedClipboardDib::allocate(byte_len)?;
+            let ptr = GlobalLock(allocation.handle()) as *mut u16;
             if ptr.is_null() {
                 return Err("GlobalLock failed".to_owned());
             }
             std::ptr::copy_nonoverlapping(utf16.as_ptr(), ptr, utf16.len());
-            GlobalUnlock(h_mem);
-
-            if OpenClipboard(null_mut()) == 0 {
-                return Err("OpenClipboard failed".to_owned());
-            }
-            EmptyClipboard();
-            let set_res = SetClipboardData(CF_UNICODETEXT_FORMAT, h_mem);
-            CloseClipboard();
-            if set_res.is_null() {
-                return Err("SetClipboardData(CF_UNICODETEXT) failed".to_owned());
-            }
-            Ok(())
+            GlobalUnlock(allocation.handle());
+            allocation.commit_format(CF_UNICODETEXT_FORMAT, "CF_UNICODETEXT").map(|_| ())
         }
     }
 
@@ -3361,7 +3530,7 @@ impl PixWitCore {
     /// Toggles chroma-key transparency on the current sticky capture based on its top-left corner color.
     pub fn toggle_pin_chroma_key() -> String {
         let t0 = Instant::now();
-        let mut guard = match capture_state().lock() {
+        let mut guard = match PIN_PIXELS.lock() {
             Ok(g) => g,
             Err(_) => {
                 return serde_json::to_string(&AnnotationResult {
@@ -3392,7 +3561,7 @@ impl PixWitCore {
             .unwrap_or(255)
             == 0;
         if already_transparent {
-            if let Ok(mut stack) = undo_stack().lock()
+            if let Ok(mut stack) = PIN_UNDO.lock()
                 && let Some(prev) = stack.pop()
             {
                 state.bgra_bottom_up = prev;
@@ -3410,7 +3579,7 @@ impl PixWitCore {
         }
         let snapshot = state.bgra_bottom_up.clone();
         let _ = toggle_chroma_key_bgra(&mut state.bgra_bottom_up, state.width, state.height);
-        let undo_depth = if let Ok(mut stack) = undo_stack().lock() {
+        let undo_depth = if let Ok(mut stack) = PIN_UNDO.lock() {
             if stack.len() >= MAX_UNDO_DEPTH {
                 stack.remove(0);
             }
@@ -3447,7 +3616,7 @@ impl PixWitCore {
             message: String,
         }
         let t0 = Instant::now();
-        let mut guard = match capture_state().lock() {
+        let mut guard = match PIN_PIXELS.lock() {
             Ok(g) => g,
             Err(_) => {
                 return serde_json::to_string(&PinCropResult {
@@ -3485,7 +3654,7 @@ impl PixWitCore {
             height,
         ) {
             Ok((crop_w, crop_h, cropped)) => {
-                let undo_depth = if let Ok(mut stack) = undo_stack().lock() {
+                let undo_depth = if let Ok(mut stack) = PIN_UNDO.lock() {
                     if stack.len() >= MAX_UNDO_DEPTH {
                         stack.remove(0);
                     }
@@ -3598,113 +3767,22 @@ impl PixWitCore {
 
     /// Saves the current (possibly annotated) capture as a PNG in Pictures/PixWit.
     pub fn save_current_png() -> String {
-        let guard = match capture_state().lock() {
-            Ok(g) => g,
-            Err(_) => {
-                return serde_json::to_string(&SaveResult {
-                    ok: false,
-                    file_path: String::new(),
-                    message: "内部状态锁异常".to_owned(),
-                })
-                .unwrap_or_default();
-            }
-        };
+        save_current_png_from(capture_state())
+    }
 
-        let Some(state) = guard.as_ref() else {
-            return serde_json::to_string(&SaveResult {
-                ok: false,
-                file_path: String::new(),
-                message: "尚无最近截图，请先截图".to_owned(),
-            })
-            .unwrap_or_default();
-        };
-
-        let dir = saved_pictures_dir();
-        if let Err(e) = fs::create_dir_all(&dir) {
-            return serde_json::to_string(&SaveResult {
-                ok: false,
-                file_path: String::new(),
-                message: format!("创建保存目录失败: {e}"),
-            })
-            .unwrap_or_default();
-        }
-
-        let file_path = dir.join(format!("screenshot_{}.png", Local::now().format("%Y%m%d_%H%M%S_%3f")));
-        match encode_bgra_bottom_up_to_png(state.width as u32, state.height as u32, &state.bgra_bottom_up)
-            .and_then(|bytes| fs::write(&file_path, bytes).map_err(|e| format!("写入失败: {e}")))
-        {
-            Ok(()) => serde_json::to_string(&SaveResult {
-                ok: true,
-                file_path: file_path.to_string_lossy().into_owned(),
-                message: "已保存 PNG 到图片目录".to_owned(),
-            })
-            .unwrap_or_default(),
-            Err(err) => serde_json::to_string(&SaveResult {
-                ok: false,
-                file_path: String::new(),
-                message: err,
-            })
-            .unwrap_or_default(),
-        }
+    /// Saves the pin independently of the active selection.
+    pub fn save_pin_png() -> String {
+        save_current_png_from(&PIN_PIXELS)
     }
 
     /// Copies the last captured image to the clipboard, skipping if unchanged and still current.
     pub fn copy_last_capture() -> String {
-        let t0 = Instant::now();
-        let mut guard = match capture_state().lock() {
-            Ok(g) => g,
-            Err(_) => {
-                return serde_json::to_string(&CopyResult {
-                    ok: false,
-                    deduplicated: false,
-                    elapsed_ms: 0.0,
-                    message: "内部状态锁异常".to_owned(),
-                })
-                .unwrap_or_default();
-            }
-        };
+        copy_last_capture_from(capture_state())
+    }
 
-        let Some(state) = guard.as_mut() else {
-            return serde_json::to_string(&CopyResult {
-                ok: false,
-                deduplicated: false,
-                elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
-                message: "尚无最近截图，请先截图".to_owned(),
-            })
-            .unwrap_or_default();
-        };
-
-        let current_seq = win32::clipboard_sequence();
-        if should_skip_clipboard_copy(state.clipboard_seq, current_seq, state.modified, true) {
-            return serde_json::to_string(&CopyResult {
-                ok: true,
-                deduplicated: true,
-                elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
-                message: "截图未修改且剪贴板有效，已去重跳过写入".to_owned(),
-            })
-            .unwrap_or_default();
-        }
-
-        match win32::write_dib_to_clipboard(state.width, state.height, &state.bgra_bottom_up) {
-            Ok(seq) => {
-                state.clipboard_seq = seq;
-                state.modified = false;
-                serde_json::to_string(&CopyResult {
-                    ok: true,
-                    deduplicated: false,
-                    elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
-                    message: "已写入系统剪贴板 (CF_DIB)".to_owned(),
-                })
-                .unwrap_or_default()
-            }
-            Err(err) => serde_json::to_string(&CopyResult {
-                ok: false,
-                deduplicated: false,
-                elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
-                message: err,
-            })
-            .unwrap_or_default(),
-        }
+    /// Copies the pin independently of the active selection.
+    pub fn copy_pin() -> String {
+        copy_last_capture_from(&PIN_PIXELS)
     }
 
     /// Counts PNG files in `%LOCALAPPDATA%/PixWit/ScreenshotHistory/images`.
@@ -4751,15 +4829,39 @@ impl PixWitCore {
         writeln!(f, "[{ts}] {msg}").is_ok()
     }
 
-    /// Releases frozen screen & annotation undo buffers to reclaim memory when overlay closes.
+    /// Releases all capture pixels, including the active capture.
     pub fn clear_capture_buffers() -> bool {
-        if let Ok(mut frozen) = frozen_state().lock() {
-            *frozen = None;
-        }
-        if let Ok(mut stack) = undo_stack().lock() {
-            stack.clear();
-            stack.shrink_to_fit();
-        }
+        release_capture_state(frozen_state(), undo_stack(), Some(capture_state()))
+    }
+
+    /// Releases overlay pixels while preserving the active capture for desktop pinning.
+    pub fn release_overlay_buffers() -> bool {
+        release_capture_state(frozen_state(), undo_stack(), None)
+    }
+
+    /// Transfers the last committed pixels to the sticky window.
+    pub fn adopt_pin() -> bool {
+        move_to_pin(capture_state(), &PIN_PIXELS, &PIN_UNDO)
+    }
+
+    /// Drops the sticky pixels and their undo history.
+    pub fn release_pin() {
+        *PIN_PIXELS.lock().unwrap_or_else(|err| err.into_inner()) = None;
+        *PIN_UNDO.lock().unwrap_or_else(|err| err.into_inner()) = Vec::new();
+    }
+
+    /// Invalidates thumbnail work for the current gallery session.
+    pub fn reset_thumbnail_session() -> bool {
+        gallery::reset_thumbnail_session();
+        true
+    }
+
+    /// Invalidates viewer work and releases session resources without joining workers.
+    pub fn release_viewer_resources() -> bool {
+        gallery::release_viewer_resources();
+        media::release_viewer_resources();
+        ocr::release_viewer_resources();
+        if IMAGE_COPY_WORKER.get().is_some() { invalidate_image_copy(0); }
         true
     }
 
@@ -5031,7 +5133,106 @@ impl PixWitCore {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pinned_pixels_survive_next_overlay_cancel_and_have_independent_undo() {
+        use super::*;
+        let pixels = |color| LastCaptureState { width: 1, height: 1,
+            bgra_bottom_up: vec![color; 4], clipboard_seq: 0, modified: true };
+        let source = Mutex::new(Some(pixels(42)));
+        let pin = Mutex::new(None);
+        let pin_undo = Mutex::new(vec![vec![0; 4]]);
+        assert!(move_to_pin(&source, &pin, &pin_undo));
+        assert!(source.lock().unwrap().is_none());
+        assert!(pin_undo.lock().unwrap().is_empty());
+        *source.lock().unwrap() = Some(pixels(99));
+        release_capture_state(&Mutex::new(None), &Mutex::new(Vec::new()), Some(&source));
+        assert!(!move_to_pin(&source, &pin, &pin_undo));
+        assert_eq!(pin.lock().unwrap().as_ref().unwrap().bgra_bottom_up, vec![42; 4]);
+    }
+
     use super::*;
+
+    #[test]
+    fn capture_cleanup_clears_every_buffer_or_preserves_active_capture() {
+        for keep_capture in [false, true] {
+            let frozen = Mutex::new(Some(FrozenFrame {
+                origin_x: 0, origin_y: 0, width: 1, height: 1,
+                bgra_bottom_up: vec![1, 2, 3, 255],
+            }));
+            let undo = Mutex::new(vec![vec![4, 5, 6, 255]]);
+            let capture = Mutex::new(Some(LastCaptureState {
+                width: 1, height: 1, bgra_bottom_up: vec![7, 8, 9, 255],
+                clipboard_seq: 42, modified: true,
+            }));
+            for _ in 0..2 {
+                assert!(release_capture_state(&frozen, &undo, if keep_capture { None } else { Some(&capture) }));
+                assert!(frozen.lock().unwrap().is_none());
+                let undo = undo.lock().unwrap();
+                assert!(undo.is_empty());
+                assert_eq!(undo.capacity(), 0);
+                let capture = capture.lock().unwrap();
+                assert_eq!(capture.is_some(), keep_capture);
+                if let Some(capture) = capture.as_ref() {
+                    assert_eq!((capture.width, capture.height, capture.clipboard_seq, capture.modified), (1, 1, 42, true));
+                    assert_eq!(capture.bgra_bottom_up, [7, 8, 9, 255]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn clipboard_allocation_releases_on_prepare_failure() {
+        let released = std::cell::Cell::new(0);
+        let result: Result<(), String> = (|| {
+            let _allocation = ClipboardAllocation {
+                handle: Some(7usize),
+                release: |handle| { assert_eq!(handle, 7); released.set(released.get() + 1); },
+            };
+            Err("GlobalLock failed".to_owned())
+        })();
+        assert_eq!(result.unwrap_err(), "GlobalLock failed");
+        assert_eq!(released.get(), 1);
+    }
+
+    #[test]
+    fn clipboard_ownership_transfers_only_after_successful_set() {
+        use std::cell::Cell;
+        // Fail at open, empty, set, then allow a successful transfer.
+        for stage in 0..4 {
+            let released = Cell::new(0);
+            let emptied = Cell::new(0);
+            let sets = Cell::new(0);
+            let closed = Cell::new(0);
+            let allocation = ClipboardAllocation {
+                handle: Some(7usize),
+                release: |handle| { assert_eq!(handle, 7); released.set(released.get() + 1); },
+            };
+            let result = allocation.commit_with(
+                || stage != 0,
+                || { emptied.set(emptied.get() + 1); stage != 1 },
+                |handle| {
+                    assert_eq!(handle, 7);
+                    sets.set(sets.get() + 1);
+                    if stage == 2 { Err("SetClipboardData(CF_UNICODETEXT) failed".to_owned()) } else { Ok(42) }
+                },
+                || {
+                    // Successful hand-off has already relinquished local ownership before close.
+                    assert_eq!(released.get(), 0);
+                    closed.set(closed.get() + 1);
+                },
+            );
+            assert_eq!(released.get(), if stage == 3 { 0 } else { 1 });
+            assert_eq!(emptied.get(), if stage == 0 { 0 } else { 1 });
+            assert_eq!(sets.get(), if stage < 2 { 0 } else { 1 });
+            assert_eq!(closed.get(), if stage == 0 { 0 } else { 1 });
+            match stage {
+                0 => assert_eq!(result.unwrap_err(), "OpenClipboard failed"),
+                1 => assert_eq!(result.unwrap_err(), "EmptyClipboard failed"),
+                2 => assert_eq!(result.unwrap_err(), "SetClipboardData(CF_UNICODETEXT) failed"),
+                _ => assert_eq!(result.unwrap(), 42),
+            }
+        }
+    }
 
     #[test]
     fn test_image_copy_cancellation_and_latest_request_gate_clipboard_commit() {

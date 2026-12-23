@@ -6,6 +6,28 @@
 //! frames to the ffmpeg rawvideo pipe. `capture_mode` is reported back to the
 //! recording status so the UI can show whether WGC or the GDI fallback is active.
 
+struct DropGuard<T, F: FnMut(T)> {
+    value: Option<T>,
+    drop_value: F,
+    _thread_bound: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+impl<T, F: FnMut(T)> DropGuard<T, F> {
+    fn new(value: T, drop_value: F) -> Self {
+        Self { value: Some(value), drop_value, _thread_bound: std::marker::PhantomData }
+    }
+    fn get(&self) -> &T { self.value.as_ref().expect("guard owns value") }
+    fn take(mut self) -> T { self.value.take().expect("guard owns value") }
+}
+impl<T, F: FnMut(T)> Drop for DropGuard<T, F> {
+    fn drop(&mut self) {
+        if let Some(value) = self.value.take() { (self.drop_value)(value); }
+    }
+}
+
+fn com_guard<F: FnMut(())>(initialized: bool, uninitialize: F) -> Option<DropGuard<(), F>> {
+    initialized.then(|| DropGuard::new((), uninitialize))
+}
+
 #[cfg(windows)]
 mod imp {
     use std::time::{Duration, Instant};
@@ -30,12 +52,34 @@ mod imp {
     use windows::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
     };
-    use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+    use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+
+    type ComApartment = super::DropGuard<(), fn(())>;
+    use super::DropGuard as CloseGuard;
+
+    fn initialize_com() -> Result<ComApartment, String> {
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let uninitialize: fn(()) = |_| unsafe { CoUninitialize() };
+        if hr.is_ok() {
+            Ok(super::com_guard(hr.is_ok(), uninitialize).expect("successful HRESULT"))
+        } else if hr.0 == 0x80010106u32 as i32 {
+            // An existing STA is usable by free-threaded WGC. This failed
+            // initialization adds no obligation to uninitialize that apartment.
+            Ok(super::DropGuard::new((), |_| {}))
+        } else {
+            Err(format!("CoInitializeEx failed: {hr}"))
+        }
+    }
     use windows::Win32::System::WinRT::Direct3D11::{
         CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
     };
     use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
     use windows::Win32::System::WinRT::RoGetActivationFactory;
+
+    struct MappedGuard<'a> { context: &'a ID3D11DeviceContext, resource: &'a ID3D11Resource }
+    impl Drop for MappedGuard<'_> {
+        fn drop(&mut self) { unsafe { self.context.Unmap(self.resource, 0) } }
+    }
 
     pub struct WgcFrameGrabber {
         _device: ID3D11Device,
@@ -54,6 +98,7 @@ mod imp {
         copy_w: i32,
         copy_h: i32,
         frame_wait: Duration,
+        _com: ComApartment,
     }
 
     impl WgcFrameGrabber {
@@ -61,8 +106,8 @@ mod imp {
             if width <= 0 || height <= 0 {
                 return Err("WGC 区域无效".to_owned());
             }
+            let com = initialize_com()?;
             unsafe {
-                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
                 let center = POINT {
                     x: x.saturating_add(width / 2),
                     y: y.saturating_add(height / 2),
@@ -172,14 +217,18 @@ mod imp {
                     },
                 )
                 .map_err(|e| format!("创建 WGC 帧池失败: {e}"))?;
-                let session = pool
+                let pool = CloseGuard::new(pool, |pool| { let _ = pool.Close(); });
+                let session = pool.get()
                     .CreateCaptureSession(&item)
                     .map_err(|e| format!("创建 WGC 会话失败: {e}"))?;
-                let _ = session.SetIsCursorCaptureEnabled(true);
-                let _ = session.SetIsBorderRequired(false);
-                session
+                let session = CloseGuard::new(session, |session| { let _ = session.Close(); });
+                let _ = session.get().SetIsCursorCaptureEnabled(true);
+                let _ = session.get().SetIsBorderRequired(false);
+                session.get()
                     .StartCapture()
                     .map_err(|e| format!("启动 WGC 捕获失败: {e}"))?;
+                let session = session.take();
+                let pool = pool.take();
 
                 Ok(Self {
                     _device: device,
@@ -198,6 +247,7 @@ mod imp {
                     copy_w,
                     copy_h,
                     frame_wait: Duration::from_millis(30),
+                    _com: com,
                 })
             }
         }
@@ -230,6 +280,8 @@ mod imp {
             let Some(frame) = frame_opt else {
                 return false;
             };
+            let frame = CloseGuard::new(frame, |frame| { let _ = frame.Close(); });
+            let frame = frame.get();
 
             unsafe {
                 let surface = match frame.Surface() {
@@ -280,9 +332,9 @@ mod imp {
                 {
                     return false;
                 }
+                let mapped_guard = MappedGuard { context: &self.context, resource: &staging_res };
                 let pdata = mapped.pData;
                 if pdata.is_null() {
-                    self.context.Unmap(&staging_res, 0);
                     return false;
                 }
                 let row_pitch = mapped.RowPitch as usize;
@@ -301,7 +353,7 @@ mod imp {
                         );
                     }
                 }
-                self.context.Unmap(&staging_res, 0);
+                drop(mapped_guard);
                 true
             }
         }
@@ -311,12 +363,66 @@ mod imp {
         fn drop(&mut self) {
             let _ = self.session.Close();
             let _ = self.pool.Close();
+            // Struct fields are dropped in declaration order, with `_com` last.
         }
     }
 }
 
 #[cfg(windows)]
 pub use imp::WgcFrameGrabber;
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::DropGuard;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[cfg(windows)]
+    #[test]
+    fn com_guard_balances_success_including_s_false_and_skips_failures() {
+        use windows::core::HRESULT;
+        let drops = AtomicUsize::new(0);
+        for raw in [0, 1, 0x80010106u32 as i32, 0x80004005u32 as i32] {
+            let before = drops.load(Ordering::SeqCst);
+            let hr = HRESULT(raw);
+            let guard = super::com_guard(hr.is_ok(), |_| { drops.fetch_add(1, Ordering::SeqCst); });
+            assert_eq!(guard.is_some(), raw >= 0);
+            drop(guard);
+            assert_eq!(drops.load(Ordering::SeqCst) - before, usize::from(raw >= 0));
+        }
+    }
+
+    #[test]
+    fn failed_capture_setup_closes_session_then_pool_before_com() {
+        use std::cell::RefCell;
+        let events = RefCell::new(Vec::new());
+        let setup = |failure: u8| -> Result<(), ()> {
+            let _com = DropGuard::new("com", |name| events.borrow_mut().push(name));
+            let _pool = DropGuard::new("pool", |name| events.borrow_mut().push(name));
+            if failure == 1 { return Err(()); }
+            let _session = DropGuard::new("session", |name| events.borrow_mut().push(name));
+            if failure == 2 { return Err(()); }
+            Ok(())
+        };
+        assert!(setup(1).is_err());
+        assert_eq!(*events.borrow(), vec!["pool", "com"]);
+        events.borrow_mut().clear();
+        assert!(setup(2).is_err());
+        assert_eq!(*events.borrow(), vec!["session", "pool", "com"]);
+    }
+
+    #[test]
+    fn close_guard_closes_on_failure_and_preserves_transferred_value() {
+        static DROPS: AtomicUsize = AtomicUsize::new(0);
+        DROPS.store(0, Ordering::SeqCst);
+        {
+            let _guard = DropGuard::new(7, |_| { DROPS.fetch_add(1, Ordering::SeqCst); });
+        }
+        assert_eq!(DROPS.load(Ordering::SeqCst), 1);
+        let value = DropGuard::new(9, |_| { DROPS.fetch_add(1, Ordering::SeqCst); }).take();
+        assert_eq!(value, 9);
+        assert_eq!(DROPS.load(Ordering::SeqCst), 1);
+    }
+}
 
 #[cfg(not(windows))]
 pub struct WgcFrameGrabber;
