@@ -213,6 +213,7 @@ let activePreviewReqId = 0;
 let activeFilmstripReqId = 0;
 let activeTimelineToken = 0;
 let activeTimelineReqId = 0;
+let editorLifecycleGeneration = 0;
 let timelineTrackOriginPageX: number | null = null;
 let previewBusy = false;
 let lastLoopSeekTs = 0;
@@ -735,6 +736,7 @@ export function prepareEditorSession(
   const trimmed = path.trim();
   if (!trimmed) return;
 
+  const sessionGeneration = ++editorLifecycleGeneration;
   stopAllEditorWorkers();
   if (exportJob()?.active) {
     const cancelled = parseJson<ExportJobStatus>(PixWitCore.cancelMediaExport(), {
@@ -794,6 +796,10 @@ export function prepareEditorSession(
   activeProbeReqId = tok.requestId;
   stopProbePollTimer();
   probePollTimer = setInterval(() => {
+    if (sessionGeneration !== editorLifecycleGeneration) {
+      stopProbePollTimer();
+      return;
+    }
     const res = parseJson<AsyncVideoProbeResult>(PixWitCore.pollVideoProbe(), {
       ready: false,
       inFlight: false,
@@ -841,7 +847,7 @@ export function prepareEditorSession(
       studioStatus.set(tr("已就绪：可拖动时间轴或播放预览，确认区间后导出", "Ready: drag the timeline or preview, then export"));
 
       setTimeout(() => {
-        if (videoPath() !== trimmed) return;
+        if (sessionGeneration !== editorLifecycleGeneration || videoPath() !== trimmed) return;
         requestFilmstripAsync(trimmed, probe.durationSec);
         requestVideoTimeline(trimmed, probe.durationSec);
       }, 10);
@@ -978,6 +984,7 @@ function formatFileSize(bytes: number): string {
  * background work running.
  */
 export function cleanupEditorSession(cancelExportIfBusy = true) {
+  editorLifecycleGeneration += 1;
   if (cancelExportIfBusy && exportJob()?.active) {
     try {
       PixWitCore.cancelMediaExport();
@@ -987,11 +994,27 @@ export function cleanupEditorSession(cancelExportIfBusy = true) {
   }
   stopAllEditorWorkers();
   editorExitHandler = null;
+  videoPath.set("");
+  probeInfo.set(null);
+  previewFrameUrl.set("");
+  previewError.set(null);
+  filmstripFrames.set([]);
+  timelineKeyframes.set([]);
+  timelineAudioPeaks.set([]);
+  timelinePeaksPerSec.set(20);
+  undoHistory.set([]);
+  redoHistory.set([]);
+  extraCuts.set([]);
+  exportJob.set(null);
+  outputName.set("");
   activeProbeReqId = 0;
   activePreviewReqId = 0;
   activeFilmstripReqId = 0;
   activeTimelineToken += 1;
   activeTimelineReqId = 0;
+  activeDragTarget = "playhead";
+  pendingNativeSeekSec = null;
+  lastLoopSeekTs = 0;
   stopTimelinePollTimer();
   timelineExtracting.set(false);
   previewBusy = false;

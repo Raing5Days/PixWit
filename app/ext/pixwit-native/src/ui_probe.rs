@@ -9,6 +9,7 @@
 use serde::Serialize;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
+use std::time::Duration;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -183,6 +184,7 @@ mod win_cache {
 
     struct Cache {
         com_ready: bool,
+        owns_com: bool,
         uia: Option<IUIAutomation>,
         rect_req: Option<IUIAutomationCacheRequest>,
         meta_req: Option<IUIAutomationCacheRequest>,
@@ -193,12 +195,28 @@ mod win_cache {
         static CACHE: RefCell<Cache> = const {
             RefCell::new(Cache {
                 com_ready: false,
+                owns_com: false,
                 uia: None,
                 rect_req: None,
                 meta_req: None,
                 true_cond: None,
             })
         };
+    }
+
+    pub fn clear_if_idle() {
+        CACHE.with(|cell| {
+            let mut cache = cell.borrow_mut();
+            cache.true_cond = None;
+            cache.meta_req = None;
+            cache.rect_req = None;
+            cache.uia = None;
+            if cache.owns_com {
+                unsafe { windows::Win32::System::Com::CoUninitialize() };
+                cache.owns_com = false;
+            }
+            cache.com_ready = false;
+        });
     }
 
     pub fn with_uia<R>(
@@ -212,13 +230,16 @@ mod win_cache {
         CACHE.with(|cell| {
             let mut cache = cell.borrow_mut();
             if !cache.com_ready {
-                // COM is process/thread scoped and lives for the host thread;
-                // a failed call usually means the caller already initialized
-                // COM with another apartment model, which is still usable.
-                unsafe {
-                    let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                // A successful call, including S_FALSE, adds one matching
+                // uninitialize obligation to this worker thread. A failed call
+                // leaves the cache unavailable for this probe.
+                let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+                if hr.is_ok() {
+                    cache.owns_com = true;
+                    cache.com_ready = true;
+                } else {
+                    return None;
                 }
-                cache.com_ready = true;
             }
             if cache.uia.is_none() {
                 let uia: IUIAutomation =
@@ -426,6 +447,10 @@ mod tree_cache {
             height: rect.3,
             source: "uia".to_owned(),
         });
+    }
+
+    pub fn clear_all() {
+        CACHES.with(|cell| cell.borrow_mut().clear());
     }
 
     pub fn probe_window(
@@ -813,11 +838,29 @@ fn probe_worker() -> &'static ProbeWorker {
                         let Ok(mut st) = lock.lock() else {
                             return;
                         };
-                        while st.pending.is_none() {
-                            st = match cvar.wait(st) {
-                                Ok(guard) => guard,
+                        if st.pending.is_none() {
+                            let (guard, timeout) = match cvar.wait_timeout_while(
+                                st, Duration::from_millis(650), |s| s.pending.is_none(),
+                            ) {
+                                Ok(result) => result,
                                 Err(_) => return,
                             };
+                            st = guard;
+                            if timeout.timed_out() && st.pending.is_none() {
+                                drop(st);
+                                #[cfg(windows)]
+                                {
+                                    // Release all tree interfaces before their apartment.
+                                    tree_cache::clear_all();
+                                    win_cache::clear_if_idle();
+                                }
+                                // Check for requests that arrived during cleanup before sleeping.
+                                let Ok(guard) = lock.lock() else { return; };
+                                st = match cvar.wait_while(guard, |s| s.pending.is_none()) {
+                                    Ok(guard) => guard,
+                                    Err(_) => return,
+                                };
+                            }
                         }
                         st.busy = true;
                         st.pending.take()
@@ -842,7 +885,7 @@ fn probe_worker() -> &'static ProbeWorker {
 pub fn request_ui_probe(hwnd: usize, screen_x: i32, screen_y: i32) -> UiProbeRequestToken {
     let worker = probe_worker();
     let (lock, cvar) = &*worker.pair;
-    let Ok(mut st) = lock.lock() else {
+    let Ok(mut st) = lock.try_lock() else {
         return UiProbeRequestToken { request_id: 0 };
     };
     st.latest_seq = st.latest_seq.saturating_add(1);
@@ -861,7 +904,7 @@ pub fn request_ui_probe(hwnd: usize, screen_x: i32, screen_y: i32) -> UiProbeReq
 pub fn poll_ui_probe() -> AsyncUiProbeResult {
     let worker = probe_worker();
     let (lock, _) = &*worker.pair;
-    let Ok(st) = lock.lock() else {
+    let Ok(st) = lock.try_lock() else {
         return AsyncUiProbeResult {
             request_id: 0,
             in_flight: false,

@@ -336,6 +336,8 @@ function bindSettingsWindowLifecycle() {
     shortcutHint.set("");
     setCaptureShortcutStatus(null);
     settingsRootRef = null;
+    settingsCloseUnsubscribe = null;
+    settingsBoundWindow = null;
   });
 }
 

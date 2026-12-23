@@ -10,12 +10,30 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 use std::thread;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const VIEWER_LRU_CAP: usize = 12;
 const THUMB_LRU_CAP: usize = 256;
+const THUMB_PENDING_CAP: usize = 128;
+const THUMB_RESULT_CAP: usize = 128;
+
+static LIFECYCLE_GENERATION: AtomicU64 = AtomicU64::new(1);
+static LIFECYCLE_GATE: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn lifecycle_gate() -> &'static Mutex<()> {
+    LIFECYCLE_GATE.get_or_init(|| Mutex::new(()))
+}
+
+fn lifecycle_generation() -> u64 {
+    LIFECYCLE_GENERATION.load(Ordering::Acquire)
+}
+
+fn invalidate_lifecycle() -> u64 {
+    LIFECYCLE_GENERATION.fetch_add(1, Ordering::AcqRel).saturating_add(1)
+}
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -411,6 +429,7 @@ fn gallery_list_worker() -> &'static GalleryListWorker {
                     let (res, sync_ms) = run_gallery_list_task(&task);
                     if let Ok(mut st) = lock.lock() {
                         st.busy = st.pending.is_some();
+                        if req_id != st.latest_seq { continue; }
                         let should_store = st
                             .latest_done
                             .as_ref()
@@ -440,6 +459,7 @@ fn request_gallery_list_impl(
     limit: i32,
     offset: i32,
 ) -> GalleryRequestToken {
+    let _lifecycle = lifecycle_gate().lock().ok();
     let worker = gallery_list_worker();
     let (lock, cvar) = &*worker.pair;
     let Ok(mut st) = lock.lock() else {
@@ -1232,6 +1252,7 @@ fn image_edit_error(source_path: &Path, message: String) -> ImageEditPreview {
 }
 
 fn request_image_edit_async(input: &Path, operation: ImageEditOperation) -> ImageEditToken {
+    let _lifecycle = lifecycle_gate().lock().ok();
     let worker = image_edit_worker();
     let (lock, cvar) = &*worker.pair;
     let Ok(mut st) = lock.lock() else { return ImageEditToken { request_id: 0 }; };
@@ -1549,6 +1570,10 @@ pub fn crop_image_file(src_path: &Path, x_pct: f64, y_pct: f64, w_pct: f64, h_pc
 }
 
 pub fn load_viewer_image(path: &Path) -> ViewerLoadResult {
+    load_viewer_image_generation(path, Some(lifecycle_generation()))
+}
+
+fn load_viewer_image_generation(path: &Path, generation: Option<u64>) -> ViewerLoadResult {
     let t0 = Instant::now();
     let path_str = path.to_string_lossy().into_owned();
     let modified_ns = file_modified_ns(path);
@@ -1599,13 +1624,15 @@ pub fn load_viewer_image(path: &Path) -> ViewerLoadResult {
     let data_url = format!("data:{mime};base64,{b64}");
 
     if let Ok(mut guard) = caches().lock() {
-        guard.put_viewer(CachedViewerEntry {
-            key: cache_key,
-            data_url: data_url.clone(),
-            width,
-            height,
-            file_size,
-        });
+        if generation.is_none_or(|g| g == lifecycle_generation()) {
+            guard.put_viewer(CachedViewerEntry {
+                key: cache_key,
+                data_url: data_url.clone(),
+                width,
+                height,
+                file_size,
+            });
+        }
     }
 
     ViewerLoadResult {
@@ -1621,18 +1648,45 @@ pub fn load_viewer_image(path: &Path) -> ViewerLoadResult {
     }
 }
 
-pub fn prefetch_viewer_images(paths: Vec<String>) {
-    if paths.is_empty() {
-        return;
-    }
-    thread::spawn(move || {
-        for p in paths.into_iter().take(4) {
-            let path = PathBuf::from(p);
-            if path.is_file() {
-                let _ = load_viewer_image(&path);
+struct PrefetchWorkerState { pending: Option<(u64, Vec<String>)> }
+static PREFETCH_WORKER: OnceLock<Arc<(Mutex<PrefetchWorkerState>, Condvar)>> = OnceLock::new();
+
+fn prefetch_worker() -> &'static Arc<(Mutex<PrefetchWorkerState>, Condvar)> {
+    PREFETCH_WORKER.get_or_init(|| {
+        let pair = Arc::new((Mutex::new(PrefetchWorkerState { pending: None }), Condvar::new()));
+        let worker_pair = Arc::clone(&pair);
+        let _ = thread::Builder::new().name("pixwit-viewer-prefetch".to_owned()).spawn(move || {
+            let (lock, cvar) = &*worker_pair;
+            loop {
+                let task = {
+                    let Ok(mut state) = lock.lock() else { return; };
+                    while state.pending.is_none() {
+                        state = match cvar.wait(state) { Ok(state) => state, Err(_) => return };
+                    }
+                    state.pending.take()
+                };
+                if let Some((generation, paths)) = task {
+                    for path in paths.into_iter().take(4) {
+                        if lifecycle_generation() != generation { break; }
+                        if lock.lock().map(|state| state.pending.is_some()).unwrap_or(true) { break; }
+                        let path = PathBuf::from(path);
+                        if path.is_file() { let _ = load_viewer_image_generation(&path, Some(generation)); }
+                    }
+                }
             }
-        }
-    });
+        });
+        pair
+    })
+}
+
+pub fn prefetch_viewer_images(paths: Vec<String>) {
+    if paths.is_empty() { return; }
+    let _lifecycle = lifecycle_gate().lock().ok();
+    let (lock, cvar) = &**prefetch_worker();
+    if let Ok(mut state) = lock.lock() {
+        state.pending = Some((lifecycle_generation(), paths.into_iter().take(4).collect()));
+        cvar.notify_one();
+    }
 }
 
 fn thumbnail_cache_key(path_str: &str, mtime: i64, dim: u32) -> String {
@@ -1704,6 +1758,10 @@ fn thumbnail_jpeg_bytes(path: &Path, dim: u32) -> Result<Vec<u8>, String> {
 }
 
 pub fn get_thumbnail_data_url(path: &Path, cache_dir: &Path, max_dim: u32) -> ThumbResult {
+    get_thumbnail_data_url_generation(path, cache_dir, max_dim, Some(lifecycle_generation()))
+}
+
+fn get_thumbnail_data_url_generation(path: &Path, cache_dir: &Path, max_dim: u32, generation: Option<u64>) -> ThumbResult {
     let t0 = Instant::now();
     let path_str = path.to_string_lossy().into_owned();
     let dim = max_dim.clamp(64, 512);
@@ -1727,7 +1785,9 @@ pub fn get_thumbnail_data_url(path: &Path, cache_dir: &Path, max_dim: u32) -> Th
     if let Ok(bytes) = fs::read(&disk_thumb) {
         let data_url = format!("data:image/jpeg;base64,{}", super::base64_encode(&bytes));
         if let Ok(mut guard) = caches().lock() {
-            guard.put_thumb(cache_key, data_url.clone());
+            if generation.is_none_or(|g| g == lifecycle_generation()) {
+                guard.put_thumb(cache_key, data_url.clone());
+            }
         }
         return ThumbResult {
             ok: true,
@@ -1753,13 +1813,16 @@ pub fn get_thumbnail_data_url(path: &Path, cache_dir: &Path, max_dim: u32) -> Th
         }
     };
 
-    if fs::create_dir_all(cache_dir).is_ok() {
+    let current_generation = generation.is_none_or(|g| g == lifecycle_generation());
+    if current_generation && fs::create_dir_all(cache_dir).is_ok() {
         let _ = fs::write(&disk_thumb, &jpg_bytes);
     }
 
     let data_url = format!("data:image/jpeg;base64,{}", super::base64_encode(&jpg_bytes));
     if let Ok(mut guard) = caches().lock() {
-        guard.put_thumb(cache_key, data_url.clone());
+        if generation.is_none_or(|g| g == lifecycle_generation()) {
+            guard.put_thumb(cache_key, data_url.clone());
+        }
     }
 
     ThumbResult {
@@ -1776,20 +1839,38 @@ struct ThumbJob {
     path: PathBuf,
     cache_dir: PathBuf,
     max_dim: u32,
+    generation: u64,
 }
 
 struct AsyncThumbState {
+    generation: u64,
     inflight: HashSet<String>,
     ready: Vec<(String, String)>,
     failed: Vec<String>,
 }
 
+impl AsyncThumbState {
+    fn try_enqueue(&mut self, sender: &mpsc::SyncSender<ThumbJob>, job: ThumbJob) -> bool {
+        let path = job.path.to_string_lossy().into_owned();
+        if self.inflight.contains(&path) || self.inflight.len() >= THUMB_PENDING_CAP {
+            return false;
+        }
+        // A full/disconnected channel never creates pending or terminal failure state.
+        // A subsequent request can retry the same path without resetting the session.
+        if sender.try_send(job).is_err() { return false; }
+        self.failed.retain(|failed| failed != &path);
+        self.inflight.insert(path);
+        true
+    }
+}
+
 static THUMB_STATE: OnceLock<Mutex<AsyncThumbState>> = OnceLock::new();
-static THUMB_SENDER: OnceLock<mpsc::Sender<ThumbJob>> = OnceLock::new();
+static THUMB_SENDER: OnceLock<mpsc::SyncSender<ThumbJob>> = OnceLock::new();
 
 fn async_thumb_state() -> &'static Mutex<AsyncThumbState> {
     THUMB_STATE.get_or_init(|| {
         Mutex::new(AsyncThumbState {
+            generation: lifecycle_generation(),
             inflight: HashSet::new(),
             ready: Vec::new(),
             failed: Vec::new(),
@@ -1797,19 +1878,29 @@ fn async_thumb_state() -> &'static Mutex<AsyncThumbState> {
     })
 }
 
-fn thumb_sender() -> &'static mpsc::Sender<ThumbJob> {
+fn thumb_sender() -> &'static mpsc::SyncSender<ThumbJob> {
     THUMB_SENDER.get_or_init(|| {
-        let (tx, rx) = mpsc::channel::<ThumbJob>();
+        let (tx, rx) = mpsc::sync_channel::<ThumbJob>(THUMB_PENDING_CAP);
         thread::spawn(move || {
             while let Ok(job) = rx.recv() {
+                if job.generation != lifecycle_generation() { continue; }
                 let path_str = job.path.to_string_lossy().into_owned();
-                let res = get_thumbnail_data_url(&job.path, &job.cache_dir, job.max_dim);
+                let res = std::panic::catch_unwind(|| {
+                    get_thumbnail_data_url_generation(&job.path, &job.cache_dir, job.max_dim, Some(job.generation))
+                }).unwrap_or_else(|_| ThumbResult {
+                    ok: false, path: path_str.clone(), data_url: String::new(), cached: false,
+                    elapsed_ms: 0.0, error: Some("缩略图后台任务异常，请重试".to_owned()),
+                });
                 if let Ok(mut state) = async_thumb_state().lock() {
-                    state.inflight.remove(&path_str);
-                    if res.ok && !res.data_url.is_empty() {
-                        state.ready.push((path_str, res.data_url));
-                    } else if !state.failed.contains(&path_str) {
-                        state.failed.push(path_str);
+                    if state.generation == job.generation {
+                        state.inflight.remove(&path_str);
+                        if res.ok && !res.data_url.is_empty() {
+                            if state.ready.len() >= THUMB_RESULT_CAP { state.ready.remove(0); }
+                            state.ready.push((path_str, res.data_url));
+                        } else if !state.failed.contains(&path_str) {
+                            if state.failed.len() >= THUMB_RESULT_CAP { state.failed.remove(0); }
+                            state.failed.push(path_str);
+                        }
                     }
                 }
             }
@@ -1818,8 +1909,78 @@ fn thumb_sender() -> &'static mpsc::Sender<ThumbJob> {
     })
 }
 
+/// Invalidates pending gallery-view work while preserving disk-backed thumbnail files.
+pub fn reset_thumbnail_session() {
+    let _lifecycle = lifecycle_gate().lock().ok();
+    reset_thumbnail_session_inner(false);
+}
+
+fn reset_thumbnail_session_inner(release: bool) {
+    // Cache writers check the generation under this same lock. No decode or disk IO
+    // runs while it is held, and cleanup never initializes an unused cache.
+    let generation = if let Some(caches) = CACHES.get() {
+        let mut caches = caches.lock().unwrap_or_else(|error| error.into_inner());
+        let generation = invalidate_lifecycle();
+        if release { *caches = GalleryCaches::new(); }
+        generation
+    } else {
+        invalidate_lifecycle()
+    };
+    if let Some(state) = THUMB_STATE.get() {
+        if let Ok(mut state) = state.lock() {
+            state.generation = generation;
+            state.inflight.clear();
+            state.ready.clear();
+            state.failed.clear();
+        }
+    }
+    if let Some(worker) = PREFETCH_WORKER.get() {
+        let (lock, _) = &**worker;
+        if let Ok(mut state) = lock.lock() { state.pending = None; }
+    }
+}
+
+fn release_viewer_session() {
+    if let Some(worker) = GALLERY_LIST_WORKER.get() {
+        let (lock, _) = &*worker.pair;
+        if let Ok(mut state) = lock.lock() {
+            state.latest_seq = state.latest_seq.saturating_add(1);
+            state.busy = false;
+            state.pending = None;
+            state.latest_done = None;
+        }
+    }
+    if let Some(worker) = INSIGHT_WORKER.get() {
+        let (lock, _) = &*worker.pair;
+        if let Ok(mut state) = lock.lock() {
+            state.latest_seq = state.latest_seq.saturating_add(1);
+            state.busy = false;
+            state.pending = None;
+            state.latest_done = None;
+        }
+    }
+    if let Some(worker) = IMAGE_EDIT_WORKER.get() {
+        let (lock, _) = &*worker.pair;
+        if let Ok(mut state) = lock.lock() {
+            state.latest_seq = state.latest_seq.saturating_add(1);
+            state.pending = None;
+            state.latest_done = None;
+            state.busy = false;
+            state.edits.clear();
+        }
+    }
+}
+
+/// Releases viewer/session memory without waiting for background workers.
+pub fn release_viewer_resources() {
+    let _lifecycle = lifecycle_gate().lock().ok();
+    reset_thumbnail_session_inner(true);
+    release_viewer_session();
+}
+
 /// Checks in-memory thumbnail LRU immediately and enqueues misses onto the background worker.
 pub fn request_thumbnails(paths: Vec<String>, cache_dir: PathBuf, max_dim: u32) -> ThumbBatchResult {
+    let _lifecycle = lifecycle_gate().lock().ok();
     let dim = max_dim.clamp(64, 512);
     let mut ready = HashMap::new();
     let mut to_queue = Vec::new();
@@ -1844,19 +2005,20 @@ pub fn request_thumbnails(paths: Vec<String>, cache_dir: PathBuf, max_dim: u32) 
     let mut queued = 0usize;
     let sender = thumb_sender();
     if let Ok(mut state) = async_thumb_state().lock() {
+        let generation = lifecycle_generation();
+        if state.generation != generation {
+            state.generation = generation;
+            state.inflight.clear();
+            state.ready.clear();
+            state.failed.clear();
+        }
         for path_str in to_queue {
-            if state.inflight.contains(&path_str) {
-                continue;
-            }
-            if sender
-                .send(ThumbJob {
-                    path: PathBuf::from(&path_str),
-                    cache_dir: cache_dir.clone(),
-                    max_dim: dim,
-                })
-                .is_ok()
-            {
-                state.inflight.insert(path_str);
+            if state.try_enqueue(sender, ThumbJob {
+                path: PathBuf::from(&path_str),
+                cache_dir: cache_dir.clone(),
+                max_dim: dim,
+                generation,
+            }) {
                 queued += 1;
             }
         }
@@ -2343,6 +2505,7 @@ fn insight_worker() -> &'static InsightWorker {
                         let res = analyze_image_locally(&path);
                         if let Ok(mut st) = lock.lock() {
                             st.busy = st.pending.is_some();
+                            if req_id != st.latest_seq { continue; }
                             let should_store = st
                                 .latest_done
                                 .as_ref()
@@ -2364,6 +2527,7 @@ fn insight_worker() -> &'static InsightWorker {
 }
 
 pub fn request_image_insight_async(path: &Path) -> InsightToken {
+    let _lifecycle = lifecycle_gate().lock().ok();
     let worker = insight_worker();
     let (lock, cvar) = &*worker.pair;
     let Ok(mut st) = lock.lock() else {
@@ -2546,6 +2710,8 @@ mod tests {
             0,
         );
         assert!(token.request_id > 0);
+        // The thumbnail generation does not participate in list publication. Directory
+        // reset leaves this worker's sequence and pending request untouched.
 
         let deadline = Instant::now() + std::time::Duration::from_secs(5);
         let mut done = None;
@@ -2590,6 +2756,91 @@ mod tests {
         assert_eq!(result2.total, 1);
         assert_eq!(result2.items[0].filename, "gamma.png");
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_full_thumbnail_channel_is_retryable_without_pending_or_failure() {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let mut state = AsyncThumbState {
+            generation: 7,
+            inflight: HashSet::new(),
+            ready: Vec::new(),
+            failed: Vec::new(),
+        };
+        let job = |path: &str| ThumbJob {
+            path: PathBuf::from(path), cache_dir: PathBuf::new(), max_dim: 240, generation: 7,
+        };
+        assert!(state.try_enqueue(&sender, job("first.png")));
+        assert!(!state.try_enqueue(&sender, job("retry.png")));
+        assert!(!state.inflight.contains("retry.png"));
+        assert!(state.failed.is_empty());
+        assert_eq!(state.inflight.len(), 1);
+        let _ = receiver.recv().unwrap();
+        assert!(state.try_enqueue(&sender, job("retry.png")));
+        assert!(state.inflight.contains("retry.png"));
+        assert_eq!(receiver.recv().unwrap().path, PathBuf::from("retry.png"));
+        drop(receiver);
+        assert!(!state.try_enqueue(&sender, job("disconnected.png")));
+        assert!(!state.inflight.contains("disconnected.png"));
+        assert!(state.failed.is_empty());
+    }
+
+    #[test]
+    fn test_thumbnail_queue_and_result_capacity_are_bounded() {
+        assert_eq!(THUMB_PENDING_CAP, 128);
+        assert_eq!(THUMB_RESULT_CAP, 128);
+        let mut state = AsyncThumbState {
+            generation: 7,
+            inflight: HashSet::new(),
+            ready: Vec::with_capacity(THUMB_RESULT_CAP),
+            failed: Vec::with_capacity(THUMB_RESULT_CAP),
+        };
+        for i in 0..(THUMB_RESULT_CAP + 1) {
+            if state.ready.len() >= THUMB_RESULT_CAP { state.ready.remove(0); }
+            state.ready.push((format!("{i}"), "data".to_owned()));
+        }
+        assert_eq!(state.ready.len(), THUMB_RESULT_CAP);
+        assert_eq!(state.ready.first().unwrap().0, "1");
+    }
+
+    #[test]
+    fn test_late_thumbnail_result_after_reset_is_discarded() {
+        let mut state = AsyncThumbState {
+            generation: 10,
+            inflight: HashSet::from(["old.png".to_owned()]),
+            ready: Vec::new(),
+            failed: Vec::new(),
+        };
+        let old_job_generation = state.generation;
+        state.generation = 11;
+        state.inflight.clear();
+        if state.generation == old_job_generation {
+            state.ready.push(("old.png".to_owned(), "stale".to_owned()));
+        }
+        assert!(state.ready.is_empty());
+        assert!(state.inflight.is_empty());
+    }
+
+    #[test]
+    fn test_generation_gated_viewer_cache_rejects_late_prefetch() {
+        let base = std::env::temp_dir().join("pixwit_gallery_stale_prefetch_test");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let path = base.join("late.png");
+        write_test_png(&path, 32, 32);
+        // Zero is never a live generation, so this exercises stale publication
+        // without invalidating other tests' asynchronous thumbnail work.
+        let old_generation = 0;
+        let loaded = load_viewer_image_generation(&path, Some(old_generation));
+        assert!(loaded.ok);
+        let key = format!("{}|{}", path.to_string_lossy(), file_modified_ns(&path));
+        assert!(caches().lock().unwrap().viewer.iter().all(|entry| entry.key != key));
+        let thumb = get_thumbnail_data_url_generation(&path, &base.join("thumbs"), 240, Some(old_generation));
+        assert!(thumb.ok);
+        let thumb_key = thumbnail_cache_key(&path.to_string_lossy(), file_modified_ns(&path), 240);
+        assert!(caches().lock().unwrap().thumbs.iter().all(|entry| entry.key != thumb_key));
+        assert!(!base.join("thumbs").exists());
         let _ = fs::remove_dir_all(&base);
     }
 

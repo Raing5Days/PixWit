@@ -18,6 +18,7 @@ import { closeGifEditor, GifFrameEditorPanel, gifEditorOpen, openGifEditor } fro
 import { t, tr } from "./i18n";
 import { captureTrackOriginPageX, trackXFromPointer } from "./pointerTrackLogic";
 import { createVideoProgressInteractionPolicy } from "./videoProgressLogic";
+import { boundedRecord } from "./lifecycle";
 import { getTheme, resolveDisabledControlColors } from "./theme";
 import { createViewerImageCopyRequest } from "./viewerCopyLogic";
 import {
@@ -340,6 +341,7 @@ const panStartOffset = signal<{ x: number; y: number }>({ x: 0, y: 0 });
 const panStartPointer = signal<{ x: number; y: number }>({ x: 0, y: 0 });
 
 let initialized = false;
+let viewerWindowClosed = false;
 let thumbPollTimer: number | undefined;
 let galleryPollTimer: number | undefined;
 let activeGalleryRequestId = 0;
@@ -524,7 +526,7 @@ function applyThumbBatch(batch: ThumbBatchResult) {
   const ready = batch.ready ?? {};
   const readyKeys = Object.keys(ready);
   if (readyKeys.length > 0) {
-    thumbUrlMap.update((prev) => ({ ...prev, ...ready }));
+    thumbUrlMap.update((prev) => boundedRecord({ ...prev, ...ready }, 256));
     thumbFailureMap.update((prev) => {
       const next = { ...prev };
       for (const key of readyKeys) delete next[key];
@@ -536,7 +538,7 @@ function applyThumbBatch(batch: ThumbBatchResult) {
     thumbFailureMap.update((prev) => {
       const next = { ...prev };
       for (const path of failed) next[path] = true;
-      return next;
+      return boundedRecord(next, 256);
     });
   }
 }
@@ -652,6 +654,13 @@ function prefetchImageNeighbors(items: ReadonlyArray<GalleryItem>, idx: number, 
   }
 }
 
+function resetThumbnailSession() {
+  thumbUrlMap.set({});
+  thumbFailureMap.set({});
+  thumbPollTimer = clearViewerPollTimer(thumbPollTimer);
+  PixWitCore.resetThumbnailSession();
+}
+
 function clearGalleryPollTimer() {
   if (galleryPollTimer !== undefined) {
     clearTimeout(galleryPollTimer);
@@ -676,6 +685,7 @@ interface GalleryAsyncRequestSpec {
 }
 
 function requestGalleryAsync(spec: GalleryAsyncRequestSpec) {
+  if (viewerWindowClosed) return;
   clearGalleryPollTimer();
   const token = parseJson<GalleryRequestToken>(
     PixWitCore.requestGalleryList(spec.folder, spec.query, spec.favOnly, spec.limit, spec.offset),
@@ -826,7 +836,10 @@ function flushDeferredSiblingGallery() {
   const loader = pendingSiblingGalleryLoader;
   clearDeferredSiblingGallery();
   if (!loader) return;
-  setTimeout(() => loader(), 0);
+  deferredSiblingGalleryTimer = setTimeout(() => {
+    deferredSiblingGalleryTimer = undefined;
+    if (!viewerWindowClosed) loader();
+  }, 0);
 }
 
 function beginViewerVideoOpen(path: string, source: VideoOpenSource) {
@@ -922,6 +935,7 @@ export function openDirectMediaFile(rawPath: string, startSec = 0) {
     cleanupEditorSession(true);
   }
   initialized = true;
+  viewerWindowClosed = false;
   cancelViewerCopyWork();
   clearDeferredSiblingGallery();
   stopViewerVideoPlayback();
@@ -989,6 +1003,7 @@ export function openDirectMediaFile(rawPath: string, startSec = 0) {
   }
 
   const folderParts = parentDir.split(/[/\\]/).filter(Boolean);
+  if (normalizePathKey(parentDir) !== normalizePathKey(currentFolder())) resetThumbnailSession();
   currentFolder.set(parentDir);
   activeFolderLabel.set(folderParts[folderParts.length - 1] ?? (parentDir || (kind === "video" ? "视频" : "图片")));
   if (kind === "video") {
@@ -1330,6 +1345,7 @@ function handlePickFolder() {
     onSelect: (chosen) => {
       const parts = chosen.split(/[/\\]/).filter(Boolean);
       currentFolder.set(chosen);
+      resetThumbnailSession();
       activeFolderLabel.set(parts[parts.length - 1] ?? chosen);
       handleLeaveViewerToList();
       refreshGallery(chosen, searchQuery());
@@ -1338,6 +1354,7 @@ function handlePickFolder() {
 }
 
 function handleSwitchToHistory() {
+  resetThumbnailSession();
   currentFolder.set("");
   activeFolderLabel.set("截图历史");
   handleLeaveViewerToList();
@@ -1860,7 +1877,7 @@ function commitViewerEdit(mode: "overwrite" | "new") {
     viewerSaveRequestId = 0;
     viewerEditSaving.set(false);
     const res = asyncRes.result;
-    galleryStatus.set(res.outputPath ? `${res.message} · ${res.outputPath}` : res.message);
+    if (!viewerWindowClosed) galleryStatus.set(res.outputPath ? `${res.message} · ${res.outputPath}` : res.message);
     if (res.ok) {
       thumbUrlMap.update((map) => { const next = { ...map }; delete next[requestPath]; return next; });
       PixWitCore.logViewerEvent(`Image edit saved: ${res.outputPath}`);
@@ -1877,7 +1894,7 @@ function commitViewerEdit(mode: "overwrite" | "new") {
         const shown = viewerImage();
         if (shown) viewerImage.set({ ...shown, dataUrl: preview.dataUrl, width: preview.width, height: preview.height, fileSize: preview.fileSize, cached: false });
       }
-      if (res.ok) refreshGallery(currentFolder(), searchQuery(), favoritesOnly());
+      if (res.ok && !viewerWindowClosed) refreshGallery(currentFolder(), searchQuery(), favoritesOnly());
       return;
     }
     cancelViewerCopyWork();
@@ -1898,8 +1915,8 @@ function commitViewerEdit(mode: "overwrite" | "new") {
           ? { ...item, width: preview.width, height: preview.height, fileSize: preview.fileSize, ocrText: "" }
           : item
       )));
-      refreshGallery(currentFolder(), searchQuery(), favoritesOnly());
-    } else {
+      if (!viewerWindowClosed) refreshGallery(currentFolder(), searchQuery(), favoritesOnly());
+    } else if (!viewerWindowClosed) {
       openDirectMediaFile(res.outputPath, 0);
     }
   };
@@ -1968,46 +1985,35 @@ function toggleViewerFullscreen() {
   win.setMode(isFs ? "normal" : "fullScreen");
 }
 
-function bindViewerWindowLifecycle() {
-  if (!isAvailable) return;
-  const win = Window.get("gallery-viewer");
-  if (!win || viewerBoundWindow === win) return;
-  viewerCloseUnsubscribe?.();
-  viewerBoundWindow = win;
-  viewerCloseUnsubscribe = win.on("close", () => {
-    resetViewerVideoOpenState();
-    stopViewerVideoPlayback();
-    viewerVideoRef = null;
-    viewerVideoResumeSec.set(0);
-    viewerVideoSeekGate = null;
-    resetViewerToolsState();
-    invalidateGalleryRequests();
-    if (thumbPollTimer !== undefined) {
-      clearTimeout(thumbPollTimer);
-      thumbPollTimer = undefined;
-    }
-    if (deleteConfirmTimer !== undefined) {
-      clearTimeout(deleteConfirmTimer);
-      deleteConfirmTimer = undefined;
-    }
-    if (viewMode() === "editor") {
-      cleanupEditorSession(true);
-      viewMode.set("grid");
-    }
-  });
-}
-
-function closeViewerWindow() {
-  cancelViewerCopyWork();
+function cleanupViewerWindowState() {
+  if (viewerWindowClosed) return;
   resetViewerVideoOpenState();
   stopViewerVideoPlayback();
   viewerVideoRef = null;
+  viewerVideoResumeSec.set(0);
+  viewerVideoSeekGate = null;
+  viewerVideoSrc.set("");
+  viewerShowsVideo.set(false);
+  viewerImage.set(null);
+  viewerVideoPosterUrl.set("");
+  viewerVideoLoaded.set(false);
+  viewerVideoError.set(null);
+  viewerVideoBuffering.set(false);
+  viewerVideoDuration.set(0);
+  viewerVideoTime.set(0);
   resetViewerToolsState();
   invalidateGalleryRequests();
-  if (viewMode() === "editor") {
-    cleanupEditorSession(true);
-    viewMode.set("grid");
-  }
+  thumbUrlMap.set({});
+  thumbFailureMap.set({});
+  galleryItems.set([]);
+  galleryTotal.set(0);
+  viewerWindowClosed = true;
+  pendingDeletePath.set(null);
+  selectedIndex.set(0);
+  viewerBoundWindow = null;
+  viewerCloseUnsubscribe?.();
+  viewerCloseUnsubscribe = null;
+  initialized = false;
   if (thumbPollTimer !== undefined) {
     clearTimeout(thumbPollTimer);
     thumbPollTimer = undefined;
@@ -2016,12 +2022,29 @@ function closeViewerWindow() {
     clearTimeout(deleteConfirmTimer);
     deleteConfirmTimer = undefined;
   }
+  if (viewMode() === "editor") cleanupEditorSession(false);
+  viewMode.set("grid");
+  PixWitCore.releaseViewerResources();
+}
+
+function bindViewerWindowLifecycle() {
+  if (!isAvailable) return;
+  const win = Window.get("gallery-viewer");
+  if (!win || viewerBoundWindow === win) return;
+  viewerCloseUnsubscribe?.();
+  viewerBoundWindow = win;
+  viewerCloseUnsubscribe = win.on("close", cleanupViewerWindowState);
+}
+
+function closeViewerWindow() {
+  cleanupViewerWindowState();
   if (isAvailable) Window.get("gallery-viewer")?.close();
 }
 
 export function ViewerWindow() {
   bindViewerWindowLifecycle();
   if (!initialized) {
+    viewerWindowClosed = false;
     initialized = true;
     if (isAvailable) {
       setTimeout(() => refreshGallery(currentFolder(), searchQuery()), 0);

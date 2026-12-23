@@ -665,6 +665,16 @@ pub fn validate_mp4_container(path: &Path) -> Result<u64, String> {
     Ok(len)
 }
 
+struct RemovePartialOnDrop(Option<PathBuf>);
+
+impl Drop for RemovePartialOnDrop {
+    fn drop(&mut self) {
+        if let Some(path) = &self.0 {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
 fn partial_sibling_path(final_path: &Path) -> PathBuf {
     let name = final_path
         .file_name()
@@ -2998,10 +3008,7 @@ fn preview_worker() -> &'static PreviewWorker {
                     let res = extract_video_frame(&path, time_sec, max_width);
                     if let Ok(mut st) = lock.lock() {
                         st.busy = st.pending.is_some();
-                        let should_store = st
-                            .latest_done
-                            .as_ref()
-                            .is_none_or(|prev| req_id >= prev.request_id);
+                        let should_store = req_id == st.latest_seq;
                         if should_store {
                             st.latest_done = Some(AsyncFramePreviewResult {
                                 ready: req_id >= st.latest_seq && !st.busy,
@@ -3113,10 +3120,7 @@ fn filmstrip_worker() -> &'static FilmstripWorker {
                     let res = extract_video_filmstrip(&path, duration_sec, count);
                     if let Ok(mut st) = lock.lock() {
                         st.busy = st.pending.is_some();
-                        let should_store = st
-                            .latest_done
-                            .as_ref()
-                            .is_none_or(|prev| req_id >= prev.request_id);
+                        let should_store = req_id == st.latest_seq;
                         if should_store {
                             st.latest_done = Some(AsyncFilmstripResult {
                                 ready: req_id >= st.latest_seq && !st.busy,
@@ -3229,10 +3233,7 @@ fn probe_worker() -> &'static ProbeWorker {
                     let res = probe_video(&path);
                     if let Ok(mut st) = lock.lock() {
                         st.busy = st.pending.is_some();
-                        let should_store = st
-                            .latest_done
-                            .as_ref()
-                            .is_none_or(|prev| req_id >= prev.request_id);
+                        let should_store = req_id == st.latest_seq;
                         if should_store {
                             st.latest_done = Some(AsyncVideoProbeResult {
                                 ready: req_id >= st.latest_seq && !st.busy,
@@ -3337,10 +3338,7 @@ fn timeline_worker() -> &'static TimelineWorker {
                         let res = extract_video_timeline(&path, duration);
                         if let Ok(mut st) = lock.lock() {
                             st.busy = st.pending.is_some();
-                            let should_store = st
-                                .latest_done
-                                .as_ref()
-                                .is_none_or(|prev| req_id >= prev.request_id);
+                            let should_store = req_id == st.latest_seq;
                             if should_store {
                                 st.latest_done = Some(AsyncVideoTimelineResult {
                                     ready: req_id >= st.latest_seq && !st.busy,
@@ -3399,6 +3397,27 @@ pub fn poll_video_timeline() -> AsyncVideoTimelineResult {
             result: None,
         }
     }
+}
+
+// Do not start unused workers, wait for decoding, or cancel confirmed exports.
+macro_rules! invalidate_viewer_worker {
+    ($slot:expr) => {
+        if let Some(worker) = $slot.get() {
+            let mut state = worker.pair.0.lock().unwrap_or_else(|err| err.into_inner());
+            state.latest_seq = state.latest_seq.saturating_add(1);
+            state.pending = None;
+            state.latest_done = None;
+            state.busy = false;
+        }
+    };
+}
+
+pub fn release_viewer_resources() {
+    invalidate_viewer_worker!(PREVIEW_WORKER);
+    invalidate_viewer_worker!(FILMSTRIP_WORKER);
+    invalidate_viewer_worker!(PROBE_WORKER);
+    invalidate_viewer_worker!(TIMELINE_WORKER);
+    invalidate_viewer_worker!(GIF_FRAMES_WORKER);
 }
 
 pub const GIF_MAX_DECODE_FRAMES: usize = 240;
@@ -3499,6 +3518,32 @@ pub fn decode_gif_frames(path: &Path) -> GifFramesResult {
     decode_gif_frames_impl(path, true)
 }
 
+fn run_gif_decode(path: &Path, decode: impl FnOnce(&Path) -> GifFramesResult) -> GifFramesResult {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| decode(path)))
+        .unwrap_or_else(|_| GifFramesResult {
+            ok: false,
+            path: path.to_string_lossy().into_owned(),
+            width: 0,
+            height: 0,
+            total_duration_ms: 0,
+            frames: Vec::new(),
+            truncated: false,
+            error: Some("GIF 解码线程异常退出".to_owned()),
+            message: "GIF 解码失败".to_owned(),
+        })
+}
+
+fn run_gif_edit(edit: impl FnOnce() -> GifEditStatus) -> GifEditStatus {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(edit))
+        .unwrap_or_else(|_| GifEditStatus {
+            ok: false,
+            active: false,
+            output_path: String::new(),
+            frame_count: 0,
+            message: "GIF 导出线程异常退出".to_owned(),
+        })
+}
+
 struct GifFramesWorkerState {
     latest_seq: u64,
     busy: bool,
@@ -3543,13 +3588,10 @@ fn gif_frames_worker() -> &'static GifFramesWorker {
                         st.pending.take()
                     };
                     if let Some((req_id, path)) = task {
-                        let res = decode_gif_frames(&path);
+                        let res = run_gif_decode(&path, decode_gif_frames);
                         if let Ok(mut st) = lock.lock() {
                             st.busy = st.pending.is_some();
-                            let should_store = st
-                                .latest_done
-                                .as_ref()
-                                .is_none_or(|prev| req_id >= prev.request_id);
+                            let should_store = req_id == st.latest_seq;
                             if should_store {
                                 st.latest_done = Some(AsyncGifFramesResult {
                                     ready: req_id >= st.latest_seq && !st.busy,
@@ -3724,8 +3766,9 @@ pub fn edit_gif_frames(req: &GifEditRequest) -> GifEditStatus {
     };
     let partial = partial_sibling_path(&out_path);
     let encode_res: Result<(), String> = (|| {
-        let out_file = fs::File::create(&partial)
+        let out_file = fs::OpenOptions::new().write(true).create_new(true).open(&partial)
             .map_err(|e| format!("创建 GIF 临时文件失败: {e}"))?;
+        let mut partial_cleanup = RemovePartialOnDrop(Some(partial.clone()));
         let mut encoder = image::codecs::gif::GifEncoder::new_with_speed(out_file, 10);
         encoder
             .set_repeat(image::codecs::gif::Repeat::Infinite)
@@ -3753,13 +3796,12 @@ pub fn edit_gif_frames(req: &GifEditRequest) -> GifEditStatus {
             return Err("GIF 输出缺少文件头".to_owned());
         }
         if let Err(e) = fs::rename(&partial, &out_path) {
-            let _ = fs::remove_file(&partial);
             return Err(format!("写入最终 GIF 失败: {e}"));
         }
+        partial_cleanup.0 = None;
         Ok(())
     })();
     if let Err(msg) = encode_res {
-        let _ = fs::remove_file(&partial);
         return GifEditStatus {
             ok: false,
             active: false,
@@ -3808,7 +3850,7 @@ pub fn start_gif_frame_export(req: GifEditRequest) -> GifEditStatus {
     let spawn_res = thread::Builder::new()
         .name("pixwit-gif-edit".to_owned())
         .spawn(move || {
-            let result = edit_gif_frames(&req);
+            let result = run_gif_edit(|| edit_gif_frames(&req));
             if let Ok(mut st) = gif_edit_status_slot().lock() {
                 *st = result;
             }
@@ -4673,6 +4715,68 @@ pub fn extract_video_timeline(path: &Path, duration_hint_sec: f64) -> VideoTimel
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gif_partial_cleanup_on_panic_preserves_final_output() {
+        let dir = std::env::temp_dir().join(format!("pixwit-gif-panic-{}-{}", std::process::id(), NEXT_JOB_ID.fetch_add(1, Ordering::Relaxed)));
+        fs::create_dir_all(&dir).unwrap();
+        let output = dir.join("confirmed.gif");
+        let partial = dir.join("partial.gif");
+        fs::write(&output, b"existing output").unwrap();
+        let result = std::panic::catch_unwind(|| {
+            let _cleanup = RemovePartialOnDrop(Some(partial.clone()));
+            let mut file = fs::File::create(&partial).unwrap();
+            file.write_all(b"incomplete GIF").unwrap();
+            panic!("injected GIF encoder panic");
+        });
+        assert!(result.is_err());
+        assert!(!partial.exists());
+        assert_eq!(fs::read(&output).unwrap(), b"existing output");
+
+        // A later successful job promotes and disarms its cleanup guard.
+        let mut cleanup = RemovePartialOnDrop(Some(partial.clone()));
+        fs::write(&partial, b"completed GIF").unwrap();
+        let completed = dir.join("completed.gif");
+        fs::rename(&partial, &completed).unwrap();
+        cleanup.0 = None;
+        drop(cleanup);
+        assert_eq!(fs::read(&completed).unwrap(), b"completed GIF");
+        assert_eq!(fs::read(&output).unwrap(), b"existing output");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn viewer_release_invalidates_late_media_results() {
+        let slot = OnceLock::<PreviewWorker>::new();
+        invalidate_viewer_worker!(slot);
+        assert!(slot.get().is_none());
+        let worker = slot.get_or_init(|| PreviewWorker {
+            pair: Arc::new((Mutex::new(PreviewWorkerState {
+                latest_seq: 12, busy: true,
+                pending: Some((12, PathBuf::from("old.mp4"), 0.0, 96)),
+                latest_done: Some(AsyncFramePreviewResult {
+                    ready: true, in_flight: false, request_id: 11, ok: true,
+                    time_sec: 0.0, data_url: "data:image/png;base64,AAAA".to_owned(), error: None,
+                }),
+            }), Condvar::new())),
+        });
+        invalidate_viewer_worker!(slot);
+        let state = worker.pair.0.lock().unwrap();
+        assert_ne!(state.latest_seq, 12);
+        assert!(!state.busy && state.pending.is_none() && state.latest_done.is_none());
+    }
+
+    #[test]
+    fn gif_worker_panics_return_failures_and_unlock_export() {
+        let path = Path::new("input.gif");
+        let decoded = run_gif_decode(path, |_| panic!("injected decode panic"));
+        assert!(!decoded.ok && decoded.frames.is_empty());
+        assert_eq!(decoded.path, "input.gif");
+        assert!(decoded.error.is_some());
+        let edited = run_gif_edit(|| panic!("injected export panic"));
+        assert!(!edited.active && !edited.ok);
+        assert!(edited.output_path.is_empty());
+    }
 
     #[test]
     fn test_h264_encoder_args_and_fx_overlay_rendering() {

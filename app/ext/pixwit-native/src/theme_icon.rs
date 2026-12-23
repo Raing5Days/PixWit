@@ -227,6 +227,21 @@ pub fn write_theme_ico_file(theme_id: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+struct OwnedResource<T> {
+    value: Option<T>,
+    release: fn(T),
+}
+impl<T> OwnedResource<T> {
+    fn new(value: T, release: fn(T)) -> Self { Self { value: Some(value), release } }
+    fn get(&self) -> &T { self.value.as_ref().expect("owner contains value") }
+    fn take(mut self) -> T { self.value.take().expect("owner contains value") }
+}
+impl<T> Drop for OwnedResource<T> {
+    fn drop(&mut self) {
+        if let Some(value) = self.value.take() { (self.release)(value); }
+    }
+}
+
 #[cfg(windows)]
 mod win_icon {
     use super::{encode_png_rgba, normalize_theme_id, render_theme_icon_rgba};
@@ -234,8 +249,8 @@ mod win_icon {
     use std::sync::{Mutex, OnceLock};
     use windows_sys::Win32::Foundation::{HWND, LPARAM};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateIconFromResourceEx, EnumWindows, GetWindowThreadProcessId, ICON_BIG, ICON_SMALL,
-        LR_DEFAULTCOLOR, SendMessageW, WM_SETICON,
+        CreateIconFromResourceEx, DestroyIcon, EnumWindows, GetWindowThreadProcessId, ICON_BIG,
+        ICON_SMALL, LR_DEFAULTCOLOR, SendMessageW, WM_SETICON,
     };
 
     static HICON_CACHE: OnceLock<Mutex<HashMap<&'static str, (isize, isize)>>> = OnceLock::new();
@@ -244,7 +259,13 @@ mod win_icon {
         HICON_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
     }
 
-    fn create_hicon_for_size(theme_id: &str, size: i32) -> Result<isize, String> {
+    type OwnedHicon = super::OwnedResource<isize>;
+
+    fn destroy_hicon(hicon: isize) {
+        if hicon != 0 { unsafe { DestroyIcon(hicon as _) }; }
+    }
+
+    fn create_hicon_for_size(theme_id: &str, size: i32) -> Result<OwnedHicon, String> {
         let rgba = render_theme_icon_rgba(theme_id, size as u32);
         let png = encode_png_rgba(&rgba, size as u32)?;
         unsafe {
@@ -260,7 +281,7 @@ mod win_icon {
             if hicon.is_null() {
                 Err(format!("CreateIconFromResourceEx failed for size {size}"))
             } else {
-                Ok(hicon as isize)
+                Ok(OwnedHicon::new(hicon as isize, destroy_hicon))
             }
         }
     }
@@ -275,10 +296,16 @@ mod win_icon {
 
         let small = create_hicon_for_size(key, 16)?;
         let big = create_hicon_for_size(key, 32)?;
-        if let Ok(mut guard) = cache().lock() {
-            guard.insert(key, (small, big));
+        let mut guard = cache().lock().map_err(|_| "图标缓存锁异常".to_owned())?;
+        if let Some(&pair) = guard.get(key) {
+            return Ok(pair);
         }
-        Ok((small, big))
+        let pair = (*small.get(), *big.get());
+        guard.insert(key, pair);
+        // The bounded cache keeps these handles alive while any HWND uses them.
+        small.take();
+        big.take();
+        Ok(pair)
     }
 
     struct EnumState {
@@ -368,8 +395,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn owned_icons_release_on_partial_construction_lock_failure_and_duplicate() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static DROPS: AtomicUsize = AtomicUsize::new(0);
+        fn release(_: usize) { DROPS.fetch_add(1, Ordering::SeqCst); }
+        fn construct(fail_big: bool, fail_lock: bool, duplicate: bool) -> Result<(), ()> {
+            let small = OwnedResource::new(1usize, release);
+            if fail_big { return Err(()); }
+            let big = OwnedResource::new(2usize, release);
+            if fail_lock { return Err(()); }
+            if duplicate { return Ok(()); }
+            small.take();
+            big.take();
+            Ok(())
+        }
+        DROPS.store(0, Ordering::SeqCst);
+        assert!(construct(true, false, false).is_err());
+        assert_eq!(DROPS.load(Ordering::SeqCst), 1);
+        assert!(construct(false, true, false).is_err());
+        assert_eq!(DROPS.load(Ordering::SeqCst), 3);
+        assert!(construct(false, false, true).is_ok());
+        assert_eq!(DROPS.load(Ordering::SeqCst), 5);
+        assert!(construct(false, false, false).is_ok());
+        assert_eq!(DROPS.load(Ordering::SeqCst), 5);
+    }
+
+    #[test]
+    fn normalized_theme_cache_has_only_six_keys() {
+        let keys: std::collections::HashSet<_> = [
+            "violet", "cobalt", "emerald", "amber", "rose", "slate",
+            " COBALT ", "user-theme-a", "user-theme-b", "",
+        ].into_iter().map(normalize_theme_id).collect();
+        assert_eq!(keys.len(), 6);
+    }
+
+    #[test]
     fn test_normalize_theme_id_and_distinct_rgb() {
         assert_eq!(normalize_theme_id("  COBALT "), "cobalt");
+        assert_eq!(normalize_theme_id("unbounded-user-theme"), "violet");
         assert_eq!(normalize_theme_id("unknown"), "violet");
         assert_ne!(theme_gradient_rgb("violet"), theme_gradient_rgb("cobalt"));
         assert_ne!(theme_gradient_rgb("emerald"), theme_gradient_rgb("amber"));

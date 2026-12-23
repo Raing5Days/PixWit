@@ -1,6 +1,6 @@
 import { Image, Scroll, signal, Text, View } from "nsh";
 import { Button } from "nsh/base";
-import { isAvailable, Window } from "nsh/desktop";
+import { isAvailable, Window, type WindowRef } from "nsh/desktop";
 import { PixWitCore } from "pixwit-native";
 
 import closeIcon from "./assets/icons/close.svg";
@@ -48,6 +48,31 @@ const listError = signal<string | null>(null);
 let activeOnSelect: ((filePath: string) => void) | null = null;
 let lastVideoTapPath = "";
 let lastVideoTapTs = 0;
+let pickerBoundWindow: WindowRef | null = null;
+let pickerCloseUnsubscribe: (() => void) | null = null;
+
+function cleanupVideoPicker() {
+  activeOnSelect = null;
+  quickFolders.set([]);
+  dirEntries.set([]);
+  currentPath.set("");
+  parentPath.set("");
+  listError.set(null);
+  videoEntries.set([]);
+  selectedVideoPath.set("");
+  lastVideoTapPath = "";
+  lastVideoTapTs = 0;
+  pickerCloseUnsubscribe?.();
+  pickerCloseUnsubscribe = null;
+  pickerBoundWindow = null;
+}
+
+function bindVideoPickerClose(win: WindowRef) {
+  if (pickerBoundWindow === win) return;
+  pickerCloseUnsubscribe?.();
+  pickerBoundWindow = win;
+  pickerCloseUnsubscribe = win.on("close", cleanupVideoPicker);
+}
 
 function parseJson<T>(raw: string, fallback: T): T {
   try {
@@ -85,8 +110,7 @@ function navigateTo(targetPath: string) {
 }
 
 function closeVideoPicker() {
-  activeOnSelect = null;
-  selectedVideoPath.set("");
+  cleanupVideoPicker();
   if (isAvailable) {
     Window.get("video-picker")?.close();
   }
@@ -105,12 +129,15 @@ export function openVideoPicker(options: {
   onSelect: (filePath: string) => void;
 }) {
   activeOnSelect = options.onSelect;
+  lastVideoTapPath = "";
+  lastVideoTapTs = 0;
   const quick = parseJson<QuickFolderItem[]>(PixWitCore.getQuickFolders(), []);
   quickFolders.set(quick);
   navigateTo(options.initialPath ?? "");
 
   if (isAvailable) {
     const win = Window.open(VideoPickerWindow, createVideoPickerWindowOptions());
+    bindVideoPickerClose(win);
     win.focus();
     setTimeout(() => {
       try {
