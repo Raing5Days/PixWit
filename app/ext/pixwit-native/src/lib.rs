@@ -5015,6 +5015,12 @@ impl PixWitCore {
         media::cleanup_stale_recording_temps()
     }
 
+    /// Triggers a one-shot background pre-warm of Windows Media Foundation
+    /// so the first `<Video>` open avoids cold platform initialization.
+    pub fn prewarm_media_foundation() -> bool {
+        media::prewarm_media_foundation()
+    }
+
     /// Generates the theme `.ico`, updates active Win32 top-level window icons
     /// (`WM_SETICON`), and refreshes `PixWit.Image\DefaultIcon` if registered.
     pub fn apply_theme_icon(theme_id: String) -> String {

@@ -1373,6 +1373,7 @@ pub fn spawn_ffmpeg_raw_mp4_encoder(
         "pipe:0",
     ])
     .args(h264_encoder_args(encoder))
+    .args(["-movflags", "+faststart"])
     .arg(out_path)
     .stdin(Stdio::piped())
     .stdout(Stdio::null())
@@ -2397,6 +2398,65 @@ fn emit_finalize_log(result: &RecordStatusResult, timings: &RecordFinalizeTiming
         result.message
     );
     let _ = super::PixWitCore::log_viewer_event(log_message);
+}
+
+static MF_PREWARM_STARTED: AtomicBool = AtomicBool::new(false);
+
+/// Starts a one-shot background pre-warm of Windows Media Foundation and the
+/// `IMFMediaEngineClassFactory` COM server so the first `<Video>` open avoids
+/// cold DLL/runtime initialization on the UI thread.
+pub fn prewarm_media_foundation() -> bool {
+    #[cfg(not(windows))]
+    {
+        false
+    }
+    #[cfg(windows)]
+    {
+        if MF_PREWARM_STARTED.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        let spawned = thread::Builder::new()
+            .name("pixwit-mf-prewarm".to_owned())
+            .spawn(|| {
+                use windows::Win32::Foundation::S_OK;
+                use windows::Win32::Media::MediaFoundation::{
+                    CLSID_MFMediaEngineClassFactory, IMFMediaEngineClassFactory, MFSTARTUP_FULL,
+                    MFStartup, MF_VERSION,
+                };
+                use windows::Win32::System::Com::{
+                    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+                    CoUninitialize,
+                };
+
+                let started = Instant::now();
+                let (mf_ok, factory_ok) = unsafe {
+                    let init_hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+                    let should_uninit = init_hr == S_OK;
+                    // Intentionally keep Media Foundation started for the lifetime of the
+                    // process (matching nsh-platform-windows) so its refcount stays > 0.
+                    let mf_ok = MFStartup(MF_VERSION, MFSTARTUP_FULL).is_ok();
+                    let factory_ok = if mf_ok {
+                        CoCreateInstance::<_, IMFMediaEngineClassFactory>(
+                            &CLSID_MFMediaEngineClassFactory,
+                            None,
+                            CLSCTX_INPROC_SERVER,
+                        )
+                        .is_ok()
+                    } else {
+                        false
+                    };
+                    if should_uninit {
+                        CoUninitialize();
+                    }
+                    (mf_ok, factory_ok)
+                };
+                let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+                let _ = super::PixWitCore::log_viewer_event(format!(
+                    "mf_prewarm ok={mf_ok} factory={factory_ok} elapsed={elapsed_ms:.1}ms"
+                ));
+            });
+        spawned.is_ok()
+    }
 }
 
 fn finish_finalize(outcome: FinalizeOutcome) {
@@ -3822,6 +3882,8 @@ pub fn trim_video(
                 "21",
                 "-pix_fmt",
                 "yuv420p",
+                "-movflags",
+                "+faststart",
             ])
             .arg(&out_path);
     } else {
@@ -3830,7 +3892,18 @@ pub fn trim_video(
         if end_sec > s + 0.05 {
             cmd.args(["-to", &format!("{end_sec:.3}")]);
         }
-        cmd.args(["-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-pix_fmt", "yuv420p"])
+        cmd.args([
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "21",
+            "-pix_fmt",
+            "yuv420p",
+            "-movflags",
+            "+faststart",
+        ])
             .arg(&out_path);
     }
 
@@ -3976,6 +4049,8 @@ fn spawn_export_ffmpeg(
                     "yuv420p",
                     "-c:a",
                     "aac",
+                    "-movflags",
+                    "+faststart",
                 ])
                 .arg(out_path);
         } else {
@@ -3996,6 +4071,8 @@ fn spawn_export_ffmpeg(
                     &crf_str,
                     "-pix_fmt",
                     "yuv420p",
+                    "-movflags",
+                    "+faststart",
                 ])
                 .arg(out_path);
         }
@@ -4027,6 +4104,8 @@ fn spawn_export_ffmpeg(
                     "yuv420p",
                     "-c:a",
                     "aac",
+                    "-movflags",
+                    "+faststart",
                 ])
                 .arg(out_path);
         } else {
@@ -4047,6 +4126,8 @@ fn spawn_export_ffmpeg(
                     &crf_str,
                     "-pix_fmt",
                     "yuv420p",
+                    "-movflags",
+                    "+faststart",
                 ])
                 .arg(out_path);
         }
@@ -4089,7 +4170,7 @@ fn spawn_export_ffmpeg(
             } else {
                 cmd.arg("-an");
             }
-            cmd.arg(out_path);
+            cmd.args(["-movflags", "+faststart"]).arg(out_path);
         }
     }
 
@@ -4826,6 +4907,11 @@ mod tests {
         }
         let status = child.wait().expect("wait ffmpeg");
         assert!(status.success());
+        assert!(validate_mp4_container(&mp4_path).is_ok());
+        let raw_boxes = mp4_top_level_boxes(&mp4_path);
+        let raw_moov = raw_boxes.iter().position(|b| b == b"moov").expect("raw moov");
+        let raw_mdat = raw_boxes.iter().position(|b| b == b"mdat").expect("raw mdat");
+        assert!(raw_moov < raw_mdat, "recorded MP4 should place moov before mdat: {raw_boxes:?}");
 
         let probe = probe_video(&mp4_path);
         assert!(probe.ok, "probe failed: {:?}", probe.error);
@@ -4873,6 +4959,10 @@ mod tests {
             speed: 1.0,
         });
         assert!(mp4_cut.ok, "mp4 cut failed: {}", mp4_cut.message);
+        let cut_boxes = mp4_top_level_boxes(Path::new(&mp4_cut.output_path));
+        let cut_moov = cut_boxes.iter().position(|b| b == b"moov").expect("cut moov");
+        let cut_mdat = cut_boxes.iter().position(|b| b == b"mdat").expect("cut mdat");
+        assert!(cut_moov < cut_mdat, "exported MP4 should place moov before mdat: {cut_boxes:?}");
 
         let gif_cut = wait_job(ExportRequest {
             input_path: mp4_path.to_string_lossy().into_owned(),
@@ -5564,5 +5654,44 @@ mod tests {
             slow_keep.output_duration_sec
         );
         let _ = fs::remove_dir_all(&base);
+    }
+
+    fn mp4_top_level_boxes(path: &Path) -> Vec<[u8; 4]> {
+        use std::io::{Read, Seek, SeekFrom};
+        let len = fs::metadata(path).unwrap().len();
+        let mut file = fs::File::open(path).unwrap();
+        let mut offset = 0u64;
+        let mut header = [0u8; 16];
+        let mut boxes = Vec::new();
+        while offset + 8 <= len {
+            file.seek(SeekFrom::Start(offset)).unwrap();
+            file.read_exact(&mut header[..8]).unwrap();
+            let size32 = u32::from_be_bytes(header[..4].try_into().unwrap()) as u64;
+            let kind: [u8; 4] = header[4..8].try_into().unwrap();
+            let box_size = if size32 == 1 {
+                file.read_exact(&mut header[8..16]).unwrap();
+                u64::from_be_bytes(header[8..16].try_into().unwrap())
+            } else if size32 == 0 {
+                len - offset
+            } else {
+                size32
+            };
+            boxes.push(kind);
+            if box_size < 8 || offset + box_size > len {
+                break;
+            }
+            offset += box_size;
+        }
+        boxes
+    }
+
+    #[test]
+    fn test_prewarm_media_foundation_is_idempotent_and_nonblocking() {
+        let first = prewarm_media_foundation();
+        #[cfg(windows)]
+        assert!(first, "first prewarm call should spawn background thread");
+        #[cfg(not(windows))]
+        assert!(!first);
+        assert!(!prewarm_media_foundation(), "subsequent prewarm calls must be no-op");
     }
 }

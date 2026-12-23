@@ -44,6 +44,19 @@ import {
   type VideoSeekGate,
   VIDEO_PLAYBACK_RATES,
 } from "./videoPlayerLogic";
+import {
+  createVideoOpenTrace,
+  formatVideoOpenTimingLog,
+  markVideoOpenError,
+  markVideoOpenFirstProgress,
+  markVideoOpenLoaded,
+  markVideoOpenLoadStart,
+  markVideoOpenPlayRequested,
+  VIDEO_DEFERRED_GALLERY_FALLBACK_MS,
+  VIDEO_LOADING_PILL_DELAY_MS,
+  type VideoOpenSource,
+  type VideoOpenTrace,
+} from "./videoOpenTiming";
 
 export interface GalleryItem {
   path: string;
@@ -313,6 +326,8 @@ const viewerShowsVideo = signal<boolean>(false);
 const viewerVideoTime = signal<number>(0);
 const viewerVideoDuration = signal<number>(0);
 const viewerVideoLoaded = signal<boolean>(false);
+const viewerVideoLoadingPill = signal<boolean>(false);
+const viewerVideoPosterUrl = signal<string>("");
 const viewerVideoError = signal<string | null>(null);
 const viewerVideoBuffering = signal<boolean>(false);
 const viewerVideoMuted = signal<boolean>(false);
@@ -330,6 +345,11 @@ let galleryPollTimer: number | undefined;
 let activeGalleryRequestId = 0;
 let deleteConfirmTimer: number | undefined;
 let viewerVideoSeekTimer: number | undefined;
+let viewerVideoLoadingPillTimer: number | undefined;
+let deferredSiblingGalleryTimer: number | undefined;
+let pendingSiblingGalleryLoader: (() => void) | null = null;
+let viewerVideoTraceId = 0;
+let viewerVideoOpenTrace: VideoOpenTrace | null = null;
 let viewerVideoDragging = false;
 let viewerVideoTrackOriginPageX: number | null = null;
 let viewerVideoDragTargetSec: number | null = null;
@@ -792,12 +812,53 @@ export function refreshGallery(
   });
 }
 
-function openImageInViewer(idx: number) {
+function clearViewerVideoLoadingPillTimer() {
+  viewerVideoLoadingPillTimer = clearViewerPollTimer(viewerVideoLoadingPillTimer);
+  viewerVideoLoadingPill.set(false);
+}
+
+function clearDeferredSiblingGallery() {
+  deferredSiblingGalleryTimer = clearViewerPollTimer(deferredSiblingGalleryTimer);
+  pendingSiblingGalleryLoader = null;
+}
+
+function flushDeferredSiblingGallery() {
+  const loader = pendingSiblingGalleryLoader;
+  clearDeferredSiblingGallery();
+  if (!loader) return;
+  setTimeout(() => loader(), 0);
+}
+
+function beginViewerVideoOpen(path: string, source: VideoOpenSource) {
+  viewerVideoTraceId += 1;
+  const traceId = viewerVideoTraceId;
+  const poster = thumbUrlMap()[path] ?? "";
+  viewerVideoPosterUrl.set(poster);
+  viewerVideoOpenTrace = createVideoOpenTrace(traceId, path, source, Boolean(poster), Date.now());
+  clearViewerVideoLoadingPillTimer();
+  viewerVideoLoadingPillTimer = setTimeout(() => {
+    viewerVideoLoadingPillTimer = undefined;
+    if (viewerVideoTraceId === traceId && !viewerVideoLoaded() && !viewerVideoError()) {
+      viewerVideoLoadingPill.set(true);
+    }
+  }, VIDEO_LOADING_PILL_DELAY_MS);
+}
+
+function resetViewerVideoOpenState() {
+  viewerVideoTraceId += 1;
+  viewerVideoOpenTrace = null;
+  viewerVideoPosterUrl.set("");
+  clearViewerVideoLoadingPillTimer();
+  clearDeferredSiblingGallery();
+}
+
+function openImageInViewer(idx: number, source: VideoOpenSource = "grid") {
   const items = galleryItems();
   if (idx < 0 || idx >= items.length) return;
   const target = items[idx];
   const kind = itemMediaKind(target);
   cancelViewerCopyWork();
+  clearDeferredSiblingGallery();
   selectedIndex.set(idx);
   viewMode.set("viewer");
   viewerShowsVideo.set(kind === "video");
@@ -821,10 +882,12 @@ function openImageInViewer(idx: number) {
     viewerVideoTime.set(0);
     viewerVideoResumeSec.set(0);
     viewerVideoRate.set(1);
+    beginViewerVideoOpen(target.path, source);
     galleryStatus.set(`原生视频播放 · ${fileExtension(target.path).toUpperCase()}`);
     return;
   }
 
+  resetViewerVideoOpenState();
   viewerVideoSrc.set("");
   viewerVideoLoaded.set(false);
   viewerVideoError.set(null);
@@ -860,6 +923,7 @@ export function openDirectMediaFile(rawPath: string, startSec = 0) {
   }
   initialized = true;
   cancelViewerCopyWork();
+  clearDeferredSiblingGallery();
   stopViewerVideoPlayback();
   viewerVideoRef = null;
   viewerVideoPendingSeek = null;
@@ -889,7 +953,9 @@ export function openDirectMediaFile(rawPath: string, startSec = 0) {
     viewerVideoTime.set(initial);
     viewerVideoResumeSec.set(initial);
     viewerVideoRate.set(1);
+    beginViewerVideoOpen(filePath, "direct");
   } else {
+    resetViewerVideoOpenState();
     viewerVideoSrc.set("");
     viewerVideoLoaded.set(false);
     viewerVideoError.set(null);
@@ -945,35 +1011,49 @@ export function openDirectMediaFile(rawPath: string, startSec = 0) {
   selectedIndex.set(0);
 
   if (!parentDir) return;
-  requestGalleryAsync({
-    folder: parentDir,
-    query: "",
-    favOnly: false,
-    limit: 1000,
-    offset: 0,
-    updateStatus: false,
-    onReady: (imgRes) => {
-      if (!imgRes.ok) return;
-      const imageItems = imgRes.items;
-      const videoEntries = listVideoEntriesForFolder(parentDir);
-      if (imageItems.length === 0 && videoEntries.length === 0) return;
+  const loadSiblingGallery = () => {
+    requestGalleryAsync({
+      folder: parentDir,
+      query: "",
+      favOnly: false,
+      limit: 1000,
+      offset: 0,
+      updateStatus: false,
+      onReady: (imgRes) => {
+        if (!imgRes.ok) return;
+        const imageItems = imgRes.items;
+        const videoEntries = listVideoEntriesForFolder(parentDir);
+        if (imageItems.length === 0 && videoEntries.length === 0) return;
 
-      const targetKey = normalizePathKey(filePath);
-      const merged = mergeFolderMediaItems(imageItems, videoEntries, "");
-      let idx = merged.findIndex((it) => normalizePathKey(it.path) === targetKey);
-      let items = merged;
-      if (idx < 0) {
-        items = [fallbackItem, ...merged];
-        idx = 0;
-      }
-      const resolvedIdx = applyGalleryItemsPreservingViewer(
-        items,
-        Math.max(imgRes.total, items.length),
-        idx,
-      );
-      prefetchImageNeighbors(items, resolvedIdx, [1, -1, 2]);
-    },
-  });
+        const targetKey = normalizePathKey(filePath);
+        const merged = mergeFolderMediaItems(imageItems, videoEntries, "");
+        let idx = merged.findIndex((it) => normalizePathKey(it.path) === targetKey);
+        let items = merged;
+        if (idx < 0) {
+          items = [fallbackItem, ...merged];
+          idx = 0;
+        }
+        const resolvedIdx = applyGalleryItemsPreservingViewer(
+          items,
+          Math.max(imgRes.total, items.length),
+          idx,
+        );
+        prefetchImageNeighbors(items, resolvedIdx, [1, -1, 2]);
+      },
+    });
+  };
+
+  if (kind === "video") {
+    // Defer sibling folder scanning until the video finishes its initial load
+    // (or a short fallback deadline) so startup decoding does not contend with
+    // directory listing and gallery state publication.
+    pendingSiblingGalleryLoader = loadSiblingGallery;
+    deferredSiblingGalleryTimer = setTimeout(() => {
+      flushDeferredSiblingGallery();
+    }, VIDEO_DEFERRED_GALLERY_FALLBACK_MS);
+    return;
+  }
+  loadSiblingGallery();
 }
 
 export function openDirectImageFile(rawPath: string) {
@@ -1057,6 +1137,7 @@ function toggleViewerPlayback() {
   if (isPlaybackAtEnd(viewerVideoTime(), dur)) {
     viewerSeekTo(0, true);
   }
+  viewerVideoOpenTrace = markVideoOpenPlayRequested(viewerVideoOpenTrace, viewerVideoTraceId, Date.now());
   viewerVideoSeekGate = createVideoSeekGate(viewerVideoTime(), Date.now());
   viewerPlaying.set(true);
 }
@@ -1064,26 +1145,24 @@ function toggleViewerPlayback() {
 function handleViewerVideoLoad(e: { duration: number; size: { width: number; height: number } }) {
   const dur = Number.isFinite(e.duration) && e.duration > 0 ? e.duration : viewerVideoDuration();
   if (dur > 0) viewerVideoDuration.set(dur);
+  clearViewerVideoLoadingPillTimer();
   viewerVideoLoaded.set(true);
   viewerVideoError.set(null);
   viewerVideoBuffering.set(false);
 
-  const cur = galleryItems()[selectedIndex()];
-  const w = e.size?.width || cur?.width || 0;
-  const h = e.size?.height || cur?.height || 0;
-  if (
-    cur &&
-    itemMediaKind(cur) === "video" &&
-    (cur.width !== w || cur.height !== h || (dur > 0 && cur.durationSec !== dur))
-  ) {
-    galleryItems.update((list) =>
-      list.map((it) =>
-        it.path === cur.path
-          ? { ...it, width: w, height: h, durationSec: dur > 0 ? dur : it.durationSec }
-          : it,
-      ),
-    );
+  const loadedPath = viewerVideoSrc();
+  const traceId = viewerVideoTraceId;
+  const w = e.size?.width || 0;
+  const h = e.size?.height || 0;
+  viewerVideoOpenTrace = markVideoOpenLoaded(viewerVideoOpenTrace, traceId, Date.now(), {
+    durationSec: dur,
+    width: w,
+    height: h,
+  });
+  if (viewerVideoOpenTrace && viewerVideoOpenTrace.traceId === traceId) {
+    PixWitCore.logViewerEvent(formatVideoOpenTimingLog(viewerVideoOpenTrace, "loaded"));
   }
+
   const resume = viewerVideoResumeSec() > 0.01 ? viewerVideoResumeSec() : viewerVideoTime();
   viewerVideoResumeSec.set(0);
   const desired = clampPlaybackTime(resume, dur);
@@ -1093,9 +1172,42 @@ function handleViewerVideoLoad(e: { duration: number; size: { width: number; hei
     viewerVideoRef?.seek(desired);
   }
   galleryStatus.set(tr("原生视频播放 · Space 播放/暂停 · ←/→ 跳转 1s · E 编辑", "Native video playback · Space play/pause · ←/→ seek 1s · E edit"));
+
+  // Defer non-critical gallery metadata writeback and sibling folder indexing
+  // off the first-frame render tick.
+  if (loadedPath) {
+    setTimeout(() => {
+      if (viewerVideoSrc() !== loadedPath) return;
+      const cur = galleryItems()[selectedIndex()];
+      const nextW = w || cur?.width || 0;
+      const nextH = h || cur?.height || 0;
+      if (
+        cur &&
+        cur.path === loadedPath &&
+        itemMediaKind(cur) === "video" &&
+        (cur.width !== nextW || cur.height !== nextH || (dur > 0 && cur.durationSec !== dur))
+      ) {
+        galleryItems.update((list) =>
+          list.map((it) =>
+            it.path === cur.path
+              ? { ...it, width: nextW, height: nextH, durationSec: dur > 0 ? dur : it.durationSec }
+              : it,
+          ),
+        );
+      }
+    }, 0);
+  }
+  flushDeferredSiblingGallery();
 }
 
 function handleViewerVideoProgress(e: { currentTime: number; duration: number }) {
+  if (viewerPlaying() && viewerVideoOpenTrace && viewerVideoOpenTrace.traceId === viewerVideoTraceId) {
+    const next = markVideoOpenFirstProgress(viewerVideoOpenTrace, viewerVideoTraceId, Date.now());
+    viewerVideoOpenTrace = next.trace;
+    if (next.recorded && next.trace) {
+      PixWitCore.logViewerEvent(formatVideoOpenTimingLog(next.trace, "first_progress"));
+    }
+  }
   if (viewerVideoDragging) return;
   const dur = Number.isFinite(e.duration) && e.duration > 0 ? e.duration : viewerVideoDuration();
   if (dur > 0 && Math.abs(dur - viewerVideoDuration()) > 0.05) {
@@ -1125,11 +1237,17 @@ function handleViewerVideoEnd() {
 
 function handleViewerVideoError(e: { message: string; code?: string }) {
   stopViewerVideoPlayback();
+  clearViewerVideoLoadingPillTimer();
   viewerVideoRef = null;
   viewerVideoLoaded.set(false);
   viewerVideoBuffering.set(false);
   const reason = e.message || e.code || "无法播放该视频";
   viewerVideoError.set(e.code ? `${e.message || reason}（${e.code}）` : reason);
+  viewerVideoOpenTrace = markVideoOpenError(viewerVideoOpenTrace, viewerVideoTraceId, Date.now(), reason);
+  if (viewerVideoOpenTrace && viewerVideoOpenTrace.traceId === viewerVideoTraceId) {
+    PixWitCore.logViewerEvent(formatVideoOpenTimingLog(viewerVideoOpenTrace, "error"));
+  }
+  flushDeferredSiblingGallery();
   galleryStatus.set(`视频播放失败：${reason}`);
 }
 
@@ -1150,6 +1268,7 @@ function exitEditorToViewer(path: string, timeSec: number) {
     viewerVideoTime.set(resume);
     viewerVideoResumeSec.set(resume);
     viewerVideoSeekGate = null;
+    beginViewerVideoOpen(cur.path, "editor-return");
     viewMode.set("viewer");
     viewerShowsVideo.set(true);
     galleryStatus.set(tr("已返回查看 · Space 播放/暂停 · E 编辑", "Back to viewer · Space play/pause · E edit"));
@@ -1175,6 +1294,7 @@ function handleEnterViewerEditor() {
 
 function handleLeaveViewerToList() {
   cancelViewerCopyWork();
+  resetViewerVideoOpenState();
   stopViewerVideoPlayback();
   viewerVideoRef = null;
   viewerVideoResumeSec.set(0);
@@ -1200,7 +1320,7 @@ function stepViewerImage(delta: number) {
   const items = galleryItems();
   if (items.length === 0) return;
   const next = (selectedIndex() + delta + items.length) % items.length;
-  openImageInViewer(next);
+  openImageInViewer(next, "step");
 }
 
 function handlePickFolder() {
@@ -1855,6 +1975,7 @@ function bindViewerWindowLifecycle() {
   viewerCloseUnsubscribe?.();
   viewerBoundWindow = win;
   viewerCloseUnsubscribe = win.on("close", () => {
+    resetViewerVideoOpenState();
     stopViewerVideoPlayback();
     viewerVideoRef = null;
     viewerVideoResumeSec.set(0);
@@ -1878,6 +1999,7 @@ function bindViewerWindowLifecycle() {
 
 function closeViewerWindow() {
   cancelViewerCopyWork();
+  resetViewerVideoOpenState();
   stopViewerVideoPlayback();
   viewerVideoRef = null;
   resetViewerToolsState();
@@ -2628,6 +2750,7 @@ export function ViewerWindow() {
                         viewerVideoBuffering.set(false);
                         viewerVideoResumeSec.set(resume);
                         viewerVideoSeekGate = null;
+                        beginViewerVideoOpen(viewerVideoSrc(), "retry");
                       }}
                       hoverStyle={{ backgroundColor: V.ghostHover }}
                       style={{
@@ -2694,6 +2817,11 @@ export function ViewerWindow() {
                     viewerVideoLoaded.set(false);
                     viewerVideoError.set(null);
                     viewerVideoBuffering.set(false);
+                    viewerVideoOpenTrace = markVideoOpenLoadStart(
+                      viewerVideoOpenTrace,
+                      viewerVideoTraceId,
+                      Date.now(),
+                    );
                   }}
                   onLoad={handleViewerVideoLoad}
                   onProgress={handleViewerVideoProgress}
@@ -2702,7 +2830,24 @@ export function ViewerWindow() {
                   onBuffer={handleViewerVideoBuffer}
                 />
               )}
-              {!viewerVideoError() && !viewerVideoLoaded() ? (
+              {!viewerVideoError() && !viewerVideoLoaded() && viewerVideoPosterUrl() ? (
+                <Image
+                  src={viewerVideoPosterUrl()}
+                  fadeDuration={0}
+                  style={{
+                    position: "absolute",
+                    top: 0,
+                    left: 0,
+                    right: 0,
+                    bottom: 0,
+                    width: "100%",
+                    height: "100%",
+                    objectFit: "contain",
+                    pointerEvents: "none",
+                  }}
+                />
+              ) : null}
+              {!viewerVideoError() && !viewerVideoLoaded() && viewerVideoLoadingPill() ? (
                 <View
                   style={{
                     position: "absolute",
@@ -2714,6 +2859,7 @@ export function ViewerWindow() {
                     paddingBottom: 6,
                     borderRadius: 8,
                     backgroundColor: V.overlaySurface,
+                    pointerEvents: "none",
                   }}
                 >
                   <Text style={{ color: V.overlayForeground, fontSize: 12 }}>{t("viewer.videoLoading")}</Text>

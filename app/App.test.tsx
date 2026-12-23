@@ -69,6 +69,15 @@ import {
 import { classifyMediaPath, extractMediaPathFromArgs, fileExtension, isImagePath, isVideoPath } from "./mediaKinds";
 import { createVideoProgressInteractionPolicy } from "./videoProgressLogic";
 import {
+  createVideoOpenTrace,
+  formatVideoOpenTimingLog,
+  markVideoOpenError,
+  markVideoOpenFirstProgress,
+  markVideoOpenLoaded,
+  markVideoOpenLoadStart,
+  markVideoOpenPlayRequested,
+} from "./videoOpenTiming";
+import {
   clampPlaybackTime,
   createVideoSeekGate,
   formatPlaybackTime,
@@ -1507,4 +1516,49 @@ test("GIF frame timeline clamps delays, preserves at least one frame, and serial
   expect(payload.frames.map((f) => f.sourceIndex)).toEqual([5, 5, 0, 2]);
   expect(payload.frames[0].delayMs).toBe(250);
   expect(buildGifEditRequest("a.gif", frames, "", "", "overwrite").conflictPolicy).toBe("overwrite");
+});
+
+test("videoOpenTiming records open-to-play breakdown and ignores stale traces", () => {
+  let trace = createVideoOpenTrace(3, "C:\\Videos\\demo.mp4", "grid", true, 1000);
+  trace = markVideoOpenLoadStart(trace, 2, 1010)!;
+  expect(trace.loadStartAtMs).toBeNull();
+  trace = markVideoOpenLoaded(trace, 2, 1020, { durationSec: 9.9, width: 640, height: 480 })!;
+  expect(trace.loadedAtMs).toBeNull();
+  trace = markVideoOpenPlayRequested(trace, 2, 1030)!;
+  expect(trace.playRequestedAtMs).toBeNull();
+  expect(markVideoOpenFirstProgress(trace, 2, 1040).recorded).toBe(false);
+  trace = markVideoOpenError(trace, 2, 1050, "stale error")!;
+  expect(trace.error).toBeNull();
+
+  trace = markVideoOpenLoadStart(trace, 3, 1025)!;
+  trace = markVideoOpenLoaded(trace, 3, 1180, { durationSec: 4.2, width: 2160, height: 1440 })!;
+  const loadedLine = formatVideoOpenTimingLog(trace, "loaded");
+  expect(loadedLine).toContain("video_open stage=loaded");
+  expect(loadedLine).toContain("source=grid poster=1");
+  expect(loadedLine).toContain("to_load_start=25ms");
+  expect(loadedLine).toContain("to_loaded=180ms");
+  expect(loadedLine).toContain("load_start_to_loaded=155ms");
+  expect(loadedLine).toContain("to_first_progress=na");
+  expect(loadedLine).toContain("size=2160x1440 dur=4.20s");
+
+  trace = markVideoOpenPlayRequested(trace, 3, 1200)!;
+  const first = markVideoOpenFirstProgress(trace, 3, 1265);
+  expect(first.recorded).toBe(true);
+  const duplicate = markVideoOpenFirstProgress(first.trace, 3, 1365);
+  expect(duplicate.recorded).toBe(false);
+  const progressLine = formatVideoOpenTimingLog(first.trace!, "first_progress");
+  expect(progressLine).toContain("to_play_req=200ms");
+  expect(progressLine).toContain("to_first_progress=265ms");
+
+  const failed = markVideoOpenError(
+    createVideoOpenTrace(4, "C:\\Videos\\broken.mp4", "direct", false, 2000),
+    4,
+    2140,
+    "decoder missing",
+  )!;
+  const errLine = formatVideoOpenTimingLog(failed, "error");
+  expect(errLine).toContain("stage=error");
+  expect(errLine).toContain("source=direct poster=0");
+  expect(errLine).toContain("to_loaded=140ms");
+  expect(errLine).toContain("error=\"decoder missing\"");
 });

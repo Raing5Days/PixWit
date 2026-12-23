@@ -110,6 +110,14 @@
   2. `onLoad` 回调保持幂等：宽高/时长确有变化才回写 `galleryItems`，且仅当恢复位置 > 0 时才 `seek`，避免 `seek(0)` 触发额外加载。
   3. `onLoadStart` 仍重置 `viewerVideoLoaded(false)` 以支持重试/切项，但前提是源与分支稳定；本地绝对路径（含中文/空格）配合 `fs.read: ["/"]` 可直接播放，无需手动转 `file://`。
 
+### 7.2 Windows `<Video>` 首开/切源延迟下限（上游 `IMFMediaEngine` 重建）
+
+- **现象**：排除重载死循环与前端画廊同步阻塞后，本地 SSD 上的小体积 H.264 MP4 在 Windows 11 上仍存在明显起播延迟：首次冷开约 `444 ms`，同进程再次直开约 `193–196 ms`，同 `<Video>` 节点切换 `src` 仍有约 `151–178 ms`（8 次均值 `164.8 ms`）下限，其中 `onLoadStart → onLoad` 占 `143–171 ms`（均值 `156.4 ms`）。
+- **根因**：检查 `longbridge/nsh` `crates/nsh-platform-windows/src/native/video.rs`（`0.10.0` 及 `main` `389e781`），`VideoItem::open()` 每次切换或打开源都会调用 `self.close()`（`Pause()` + `Shutdown()`）并在 UI 线程同步重建 `IMFMediaEngine`（`make_engine()`：`MFStartup` + `IMFDXGIDeviceManager` + `CLSID_MFMediaEngineClassFactory` + `CreateInstance`），因回调对象 `Notify` 在创建时按值捕获了 `serial: u64`。
+- **本地缓解与上游跟踪**：
+  1. PixWit 侧已落地后台异步预热 `MFStartup` + `CLSID_MFMediaEngineClassFactory`（`PixWitCore::prewarm_media_foundation`，幂等不阻塞 UI）与录制/导出 MP4 统一启用 `-movflags +faststart`（`moov` 前置），将首开 `to_loaded` 从 `444 ms` 降至 `369 ms`（`to_load_start` 从 `38 ms` 降至 `23 ms`），`viewer_launch.log` 记录 `video_open` 分段耗时。
+  2. 剩余约 `156 ms` 引擎重建与首次 DXGI/MFT 初始化开销属于 NSH 宿主层限制，已提交上游 Issue [longbridge/nsh#7489](https://github.com/longbridge/nsh/issues/7489) 建议通过共享原子 `serial` 复用 `IMFMediaEngine`。
+
 ---
 
 ## 8. 开发宿主与正式运行时的文件关联差异（Windows）

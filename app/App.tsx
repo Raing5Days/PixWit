@@ -1742,6 +1742,13 @@ function initDesktopIntegrations() {
   } catch (err) {
     PixWitCore.logViewerEvent(`cleanupStaleRecordingTemps error: ${String(err)}`);
   }
+  setTimeout(() => {
+    try {
+      PixWitCore.prewarmMediaFoundation();
+    } catch (err) {
+      PixWitCore.logViewerEvent(`prewarmMediaFoundation error: ${String(err)}`);
+    }
+  }, 300);
   if (!isFloatingCapsuleEnabled()) {
     setTimeout(() => hideCapsule(), 0);
   }
