@@ -1751,6 +1751,7 @@ export function MediaEditorPanel() {
                 );
               })}
               <Input
+                autoCorrect={false}
                 value={editorSpeedText()}
                 onChange={(e: { value: string }) => applySpeedText(e.value)}
                 style={{
@@ -2105,6 +2106,7 @@ export function MediaEditorPanel() {
                 <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
                   <Text style={{ color: M.textSecondary, fontSize: 11.5, width: 62 }}>{tr(`第 ${idx + 1} 段`, `Range ${idx + 1}`)}</Text>
                   <Input
+                    autoCorrect={false}
                     value={cut.startText}
                     onChange={(e: { value: string }) => updateExtraCut(idx, "startText", e.value)}
                     style={{
@@ -2122,6 +2124,7 @@ export function MediaEditorPanel() {
                   />
                   <Text style={{ color: M.textMuted, fontSize: 12 }}>→</Text>
                   <Input
+                    autoCorrect={false}
                     value={cut.endText}
                     onChange={(e: { value: string }) => updateExtraCut(idx, "endText", e.value)}
                     style={{
@@ -2177,6 +2180,7 @@ export function MediaEditorPanel() {
                   {clipMode() === "keep" ? tr("起点(秒):", "Start (s):") : tr("删段起点(秒):", "Cut start (s):")}
                 </Text>
                 <Input
+                  autoCorrect={false}
                   value={clipMode() === "keep" ? startSecText() : cutStartText()}
                   onChange={(e: { value: string }) => {
                     pushUndoSnapshot();
@@ -2209,6 +2213,7 @@ export function MediaEditorPanel() {
                   {clipMode() === "keep" ? tr("终点(秒):", "End (s):") : tr("删段终点(秒):", "Cut end (s):")}
                 </Text>
                 <Input
+                  autoCorrect={false}
                   value={clipMode() === "keep" ? endSecText() : cutEndText()}
                   onChange={(e: { value: string }) => {
                     pushUndoSnapshot();
@@ -2437,6 +2442,7 @@ export function MediaEditorPanel() {
             </Button>
 
             <Input
+              autoCorrect={false}
               value={outputName()}
               placeholder={t("editor.outputName")}
               onChange={(e: { value: string }) => {

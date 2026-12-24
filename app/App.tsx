@@ -3423,6 +3423,7 @@ function RegionSelectorOverlay() {
                 <>
                   <View style={{ width: 1, height: 15, backgroundColor: T.borderDivider }} />
                   <Input
+                    autoCorrect={false}
                     value={watermarkText()}
                     placeholder="输入平铺水印文字"
                     onChange={(e) => watermarkText.set(e.value)}
@@ -3460,6 +3461,7 @@ function RegionSelectorOverlay() {
                 <>
                   <View style={{ width: 1, height: 15, backgroundColor: T.borderDivider }} />
                   <Input
+                    autoCorrect={false}
                     value={annotationText()}
                     placeholder="文字后点击选区放置"
                     onChange={(e) => annotationText.set(e.value)}

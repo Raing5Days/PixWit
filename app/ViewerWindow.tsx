@@ -2429,6 +2429,7 @@ export function ViewerWindow() {
             </Button>
           ) : null}
           <Input
+            autoCorrect={false}
             value={searchQuery()}
             placeholder={t("viewer.searchPlaceholder")}
             onChange={(e) => {
