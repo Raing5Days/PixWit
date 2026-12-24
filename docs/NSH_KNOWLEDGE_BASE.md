@@ -141,7 +141,7 @@
 - **基线变化**（详见 [app/ext/pixwit-native/Cargo.toml](../app/ext/pixwit-native/Cargo.toml)、[.github/workflows/ci.yml](../.github/workflows/ci.yml)）：
   - 原生 crate `nsh-core` `0.10.0 → 0.11.0`；用锁定工具链（`rust-toolchain.toml` 的 `1.100.1`）刷新 `Cargo.lock`：`nsh-core` / `nsh-macros` 到 `0.11.0`，`taffy` `0.16.1 → 0.17.0`（0.11 的传递依赖）。
   - CI 固定安装 NSH v0.11.0：下载 `https://github.com/longbridge/nsh/releases/download/v0.11.0/nsh-windows-x86_64.zip` 并校验 SHA-256 `3872f4cb9644823488c3324f5f98fb683cda577813d0f3163d3d110a228822f6`；`rust-cache` 的 `prefix-key` 更新为 `v1-rust-nsh-0.11.0`（缓存键必须随 NSH 版本变化）。
-- **类型与测试面无破坏**：升级后 `nsh check` 0 errors 0 warnings，`nsh test` 172/172，`cargo +1.100.1 test --locked --manifest-path app/ext/pixwit-native/Cargo.toml` 122/122；`nsh check` 在 0.11 下没有报出任何 TSX/TS 类型错误，唯一的行为差异是下方 9.1 的 `autoCorrect`（已在升级中修掉）与 9.2 的 `tooltip` 告警（未修，另行跟踪）。
+- **类型与测试面无破坏**：升级后 `nsh check` 通过（TS 侧 0 type errors；`pixwit-native` 仍打印既有 Rust 警告，`Checked` 17 条 / `Built` 12 条，均为 `dead_code` / `unused_unsafe` 等既有项，未由本次改动新增），`nsh test` 172/172，`cargo +1.100.1 test --locked --manifest-path app/ext/pixwit-native/Cargo.toml` 122/122；`nsh check` 在 0.11 下没有报出任何 TSX/TS 类型错误。本次需处理的行为差异是下方 9.1 的 `autoCorrect`（已在升级中修掉）与 9.2 的 `tooltip` 告警（未修，另行跟踪）；9.3 的 WIC EXIF 方向为待实机抽查项，升级排查未发现受影响入口。
 
 ### 9.1 Windows `Input` 默认开启即时拼写纠正（[longbridge/nsh #7387](https://github.com/longbridge/nsh/issues/7387)）
 

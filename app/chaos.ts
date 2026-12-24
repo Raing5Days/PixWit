@@ -75,7 +75,8 @@ let capturePresses = 0;
  * 不产生 commit（workCounts 实测不变）。这样 headless 运行不会真的抓屏，也不会往用户目录写任何东西。
  *
  * `PixWitCore.listVisibleWindows` / `PixWitCore.logViewerEvent` 一并打桩：前者是 ok:true 分支与初始化路径
- * 的下一个调用点，后者会向 `%LOCALAPPDATA%/PixWit/viewer_launch.log` 追加内容（pixwit-native.d.ts:228）。
+ * 的下一个调用点，后者会向 `%LOCALAPPDATA%/PixWit/viewer_launch.log` 追加内容（声明见不入库的生成文件
+ * `app/.nsh/types/pixwit-native.d.ts`：`logViewerEvent(msg: string): boolean`）。
  */
 const nativeStubs = {
   // 真实实现会冻结鼠标所在显示器并分配像素缓冲；这里只回一个固定的「抓屏失败」结果。
@@ -237,7 +238,8 @@ const invariants: Invariant[] = [
   {
     // headless 运行不得触碰真实用户数据：open.storage 留空时应用不该自己写入任何存储键，
     // 也不该调用 PixWitCore.logViewerEvent（会向 %LOCALAPPDATA%/PixWit/viewer_launch.log 追加内容，
-    // 见 pixwit-native.d.ts:228）。打桩后该计数必须恒为 0，否则说明有路径绕过了桩。
+    // 声明见生成文件 app/.nsh/types/pixwit-native.d.ts 的 logViewerEvent(msg: string): boolean）。
+    // 打桩后该计数必须恒为 0，否则说明有路径绕过了桩。
     name: "headless-no-side-effects",
     check: ({ app }) => {
       const keys = Object.keys(app.storage());

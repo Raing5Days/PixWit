@@ -213,7 +213,7 @@
   - 修复 Bug 必须补回归测试并在 PR 中写清根因、修法、未测范围；
   - Issue 关闭前完成实机验收，并将结果记录在对应 Issue 或 PR。任务状态统一在 GitHub Issues 维护，文档链接到对应事项。PR 合并后确认分支、远程状态与本地正式版和开发版的区别。
   - PowerShell 调用 `git diff --quiet`、`git diff --exit-code` 等可能不输出文本的原生命令时，必须立即保存并检查 `$LASTEXITCODE`，不得用 `-not (<命令输出>)` 推断 Git 成功或失败。对于 `git diff --exit-code`，退出码 0 表示无差异、1 表示存在差异；其他非零退出码按命令失败处理。错误消息应区分“检查到内容差异”与“Git 命令执行失败”。
-  - 排查 CI 耗时先拆分缓存恢复、Rust 编译、运行器构建与测试执行。NSH 0.10.0 的标准 Cargo 构建写入 `app/target`，生成 workspace 位于 `app/.nsh/rust` 与 `app/.nsh/rust-describe`。缓存恢复时这些 workspace 尚不存在，`rust-cache` 的 metadata 使用已提交的 native crate，生成目录与 `app/target` 通过 `cache-directories` 保留，并在缓存键中包含 NSH 版本。默认分支 push 也运行检查，以生成后续 PR 可以恢复的缓存。PR merge ref 下的缓存仅可供同一 PR 复用。
+  - 排查 CI 耗时先拆分缓存恢复、Rust 编译、运行器构建与测试执行。NSH 0.10.0（当时基线）下的标准 Cargo 构建写入 `app/target`，生成 workspace 位于 `app/.nsh/rust` 与 `app/.nsh/rust-describe`。缓存恢复时这些 workspace 尚不存在，`rust-cache` 的 metadata 使用已提交的 native crate，生成目录与 `app/target` 通过 `cache-directories` 保留，并在缓存键中包含 NSH 版本。默认分支 push 也运行检查，以生成后续 PR 可以恢复的缓存。PR merge ref 下的缓存仅可供同一 PR 复用。
 - **CI 证据与回归**（以下构建/测试耗时均为 **NSH 0.10.0** 时期的观测，保留当时原始数字不改写；0.11.0 的本机验证口径见 KB-15）
   - [run 50769619398](https://github.com/Raing5Days/PixWit/actions/runs/50769619398) 的 Windows job 约 29 分 29 秒，`nsh test` 约 26 分 22 秒，其中 native crate 构建约 8 分 2 秒、headless runner 构建约 17 分 51 秒。原配置遗漏 `app/target`，恢复约 537 MB 缓存后仍重新构建运行器。原有两个生成 workspace 在 metadata 阶段报目录不存在，但其配置的 `target` 路径仍被加入缓存，不能仅凭这两条报错断言缓存目录被跳过。
   - 本机 NSH 0.10.0 热缓存：`nsh build --release` 0.89s；`nsh check` 1.75–1.83s；`nsh test` 4.97–5.03s，148/148；Rust 单测 101/101，用时 4.04s。冷启动样本为 build 4.75s、check 13.94s、test 14.23s。本机 Cargo 有独立 target 路由，不能用本机 `.nsh/*/target` 的目录位置推断标准 CI 的构建位置。
@@ -247,8 +247,9 @@
 - **未覆盖面**（不得据"100/100 全绿"外推）：
   - headless 下 `isAvailable = false`，`freezeScreen` 的 `ok:true` 分支、`hideCapsule` / `showCapsule` 的真实效果、真实桌面集成（托盘/热键/设置持久化）均不可达；
   - 真实抓屏、`Window.open` 多窗口、媒体播放、录屏等仍需按 C-20/C-21 实机验收；
+  - `native-capture-stays-stubbed` 不变量在含 `a11y-explore` 的种子中整体跳过（本次 100 seeds 里有 54 个），这些种子里「区域截图」由应用自身 `app.accessibility()` 随机触发，没有对 `freezeScreen` 桩仍生效的直接断言，目前只能由 coverage 证据（`step:explore:role:button[区域截图]`）与 0 失败间接支撑；这是 `chaos.ts` 的现状，不是已证明的覆盖；
   - 混沌无头通过不能替代实机验收。
-- **证据**：2026-12-25，NSH 0.11.0 + nsh-chaos 0.2.0，`nsh-chaos run app --seeds 100` ⇒ 100/100 通过、0 违规、wall 130.6s（per-seed 0.59–2.03s）；coverage 19 unique features，commits p50 0 / max 5，layouts p50 0 / max 25，requests 0。同期验证：`nsh check` 通过（0 errors 0 warnings）、`nsh test` 172/172、`cargo +1.100.1 test --locked --manifest-path app/ext/pixwit-native/Cargo.toml` 122/122。配置/脚本见提交 `e8a4a4d`，NSH 0.11.0 升级见提交 `4c621ba`；约束见 C-26。
+- **证据**：2026-12-25，NSH 0.11.0 + nsh-chaos 0.2.0，`nsh-chaos run app --seeds 100` ⇒ 100/100 通过、0 违规、wall 130.6s（per-seed 0.59–2.03s）；coverage 19 unique features，commits p50 0 / max 5，layouts p50 0 / max 25，requests 0。同期验证：`nsh check` 通过（TS 侧 0 type errors；`pixwit-native` 既有 Rust 警告 17/12 条，未由本次改动新增）、`nsh test` 172/172、`cargo +1.100.1 test --locked --manifest-path app/ext/pixwit-native/Cargo.toml` 122/122。配置/脚本见提交 `e8a4a4d`，NSH 0.11.0 升级见提交 `4c621ba`；约束见 C-26。
 
 ## 4. 维护规则
 
