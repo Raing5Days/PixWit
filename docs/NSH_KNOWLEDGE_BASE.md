@@ -1,6 +1,6 @@
 # PixWit × NSH (Windows Mixed Mode) 踩坑与实战知识库
 
-> 本文档沉淀项目从 Qt6/C++ 迁移至 `longbridge/nsh`（TSX + Rust `ext/` 混合架构）过程中的真实问题、根因与已验证解法。当前适用版本：`v2.1.8-nsh.1`。
+> 本文档沉淀项目从 Qt6/C++ 迁移至 `longbridge/nsh`（TSX + Rust `ext/` 混合架构）过程中的真实问题、根因与已验证解法。当前适用版本：应用 `v2.1.8-nsh.1`；NSH 工具链基线 `0.11.0`（CLI `nsh 0.11.0`、`nsh-core 0.11.0`，CI 固定安装 v0.11.0，自 0.10.0 升级，要点见 §9）。
 > 通用缺陷模式见 [KNOWLEDGE_BASE.md](KNOWLEDGE_BASE.md)，硬约束与 PR 检查单见 [CONSTRAINTS.md](CONSTRAINTS.md)，待办、后续排期与验收记录统一见 [GitHub Issues](https://github.com/Raing5Days/PixWit/issues)。
 
 ---
@@ -133,3 +133,36 @@
   3. `take_pending_open_file` 兼容 UTF-8 与带 BOM 的 UTF-16LE/BE，桥接脚本无需引入额外依赖；正式包模式仍注册 `"<PixWit.exe>" "%1"` 并保持单实例转发。
 - **实测**：开发模式用 `wscript` 命令打开测试 MP4，无新宿主进程、无控制台窗口/警告，现有实例日志出现 `ipcPendingOpen`/`openImageFileInViewer` 且视频查看器正常显示；`nsh check` 与 `nsh test`（含新增桥接命令/UTF-16 解码单测）通过。
 - **本机正式版切换（2026-12-19）**：正式版安装到 `C:\Users\wty80\AppData\Local\Programs\PixWit\PixWit.exe` 后，HKCU 13 项图片/视频关联命令均已切换至正式版 exe，并清理了 `dev-open-bridge.vbs`、`open_queue` 与 `Applications\nsh-app-pixwit-native-windows-host.exe` 旧注册；上述开发桥接逻辑仅用于 `nsh run` 开发调试。
+
+---
+
+## 9. NSH 0.11.0 升级要点
+
+- **基线变化**（详见 [app/ext/pixwit-native/Cargo.toml](../app/ext/pixwit-native/Cargo.toml)、[.github/workflows/ci.yml](../.github/workflows/ci.yml)）：
+  - 原生 crate `nsh-core` `0.10.0 → 0.11.0`；用锁定工具链（`rust-toolchain.toml` 的 `1.100.1`）刷新 `Cargo.lock`：`nsh-core` / `nsh-macros` 到 `0.11.0`，`taffy` `0.16.1 → 0.17.0`（0.11 的传递依赖）。
+  - CI 固定安装 NSH v0.11.0：下载 `https://github.com/longbridge/nsh/releases/download/v0.11.0/nsh-windows-x86_64.zip` 并校验 SHA-256 `3872f4cb9644823488c3324f5f98fb683cda577813d0f3163d3d110a228822f6`；`rust-cache` 的 `prefix-key` 更新为 `v1-rust-nsh-0.11.0`（缓存键必须随 NSH 版本变化）。
+- **类型与测试面无破坏**：升级后 `nsh check` 0 errors 0 warnings，`nsh test` 172/172，`cargo +1.100.1 test --locked --manifest-path app/ext/pixwit-native/Cargo.toml` 122/122；`nsh check` 在 0.11 下没有报出任何 TSX/TS 类型错误，唯一的行为差异是下方 9.1 的 `autoCorrect`（已在升级中修掉）与 9.2 的 `tooltip` 告警（未修，另行跟踪）。
+
+### 9.1 Windows `Input` 默认开启即时拼写纠正（[longbridge/nsh #7387](https://github.com/longbridge/nsh/issues/7387)）
+
+- **现象/根因**：0.11 在 Windows 上 `Input` 的 `autoCorrect` 默认开启，输入过程会做即时拼写纠正（0.10 无此行为），会篡改文件名、路径、数字与标注文字。
+- **解法**：12 处 `Input` 全部显式 `autoCorrect={false}`，与 0.10 行为等价：
+  - [app/App.tsx](../app/App.tsx) `:3426`（水印文字）、`:3464`（标注文字）
+  - [app/FolderPickerWindow.tsx](../app/FolderPickerWindow.tsx) `:425`（新建文件夹名）
+  - [app/GifFrameEditor.tsx](../app/GifFrameEditor.tsx) `:378`（GIF 输出文件名）、`:501`（帧延时 ms）
+  - [app/MediaEditor.tsx](../app/MediaEditor.tsx) `:1754`（倍速）、`:2109` / `:2127`（裁剪起止秒）、`:2183` / `:2216`（保留/删除区间起止秒）、`:2445`（输出文件名）
+  - [app/ViewerWindow.tsx](../app/ViewerWindow.tsx) `:2432`（搜索框）
+- **约定**：新增 `Input` 只要承载文件名、路径、数字、标注文本或搜索词，一律显式 `autoCorrect={false}`；只有面向自然语言长文本输入才考虑开启。见 C-26。
+
+### 9.2 `tooltip` 只接受元素：字符串静默失效且打 warn（44 处，Issue #48）
+
+- **现象**：0.11 下每次挂载带字符串 `tooltip=` 的组件都会打印
+  `warn 'tooltip' takes an element: text goes in a 'Tooltip' of 'nsh/base'`，且鼠标悬停无提示气泡。
+- **根因**：0.11 类型为 `tooltip?: JSX.Element`（`app/.nsh/types/nsh/types.d.ts:1043-1044`；正确用法见 `base.d.ts:6044-6054` 的 `<Tooltip>`），运行时把纯文本当作"没有元素"，只忽略并打 warn；同时 0.11 的 `JSX.Element` 联合类型包含 `string | number | boolean | null | undefined`（`types.d.ts:195`），**字符串在类型上合法，`nsh check` 拦不住**，只能靠人工或源码级检查。
+- **影响面**：全应用 44 处字符串 `tooltip=`：`App.tsx` 21 处（胶囊、选区/标注工具条、贴图与缩放条、录制实时标注条）、`ViewerWindow.tsx` 21 处、`FolderPickerWindow.tsx:320`、`SelectionTranslateButton.tsx:19`；11 个窗口/浮层的图标按钮快捷键提示全部不显示。
+- **本次处置**：该用法自 0.10 起即被静默忽略，升级不改变行为；补齐 `<Tooltip>` 需要统一主题气泡样式与实机验收，属独立视觉/交互改造，本次未纳入，已建 [Issue #48](https://github.com/Raing5Days/PixWit/issues/48) 跟踪。新代码禁止再传字符串（见 C-26）。
+
+### 9.3 Windows WIC 图片解码应用 EXIF 方向（[longbridge/nsh #7056](https://github.com/longbridge/nsh/issues/7056)）
+
+- 0.11 起 Windows WIC 解码会按 EXIF Orientation 应用旋转。PixWit 的图片显示/预览/复制导出走 Rust 解码 + data URL 路径，升级排查未发现受影响入口。
+- **验收项**：带 EXIF 旋转标记的 JPEG 在查看器显示、画廊缩略图、贴图、旋转后复制与 OCR 预处理上仍需实机抽查；该路径无法被无头测试覆盖，升级说明中已注明未在无头中验证。

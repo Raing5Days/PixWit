@@ -21,6 +21,26 @@ nsh package --target windows
 
 发布脚本会整理便携 ZIP 与校验信息；详细参数以脚本内说明为准。
 
+## 混沌测试
+
+`nsh-chaos.toml` + `chaos.ts` 是基于 nsh-chaos 的无头确定性混沌测试，覆盖常驻悬浮胶囊入口、离线承诺（0 请求）与生命周期/时钟/环境/断网/无障碍乱点等组合场景，并对 `pixwit-native` 的原生调用打桩，避免 headless 下触发真实抓屏或写用户目录。
+
+```powershell
+# 前置：NSH 0.11.0 与 nsh-chaos 0.2.0
+# 在仓库根目录执行（存在 native crate，nsh-chaos 会强制 -j 1 串行）
+nsh-chaos run app --seeds 100
+# 或
+Set-Location app
+nsh-chaos run .
+
+# 冒烟：3 个 seed、不做最小化
+nsh-chaos run app -n 3 --no-shrink
+```
+
+- 报告写入 `app/.nsh-chaos/report/report.json`；`app/.nsh-chaos/.gitignore` 为 `*`，报告与缓存不入库。
+- 配置、探针与不变量见 [nsh-chaos.toml](nsh-chaos.toml)、[chaos.ts](chaos.ts)，约束与证据见 [docs/KNOWLEDGE_BASE.md](../docs/KNOWLEDGE_BASE.md) 的 KB-15 与 [docs/CONSTRAINTS.md](../docs/CONSTRAINTS.md) 的 C-26。
+- 混沌测试完全无头，不需要也不会启动 `nsh run` / 实机；其通过不代表实机可见行为已验收。
+
 ## 目录结构
 
 - `App.tsx`：主入口、托盘菜单、捕获遮罩/标注/贴图/录屏/滚动长截屏浮层
