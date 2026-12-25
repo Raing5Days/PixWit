@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0" xmlns:asmv3="urn:schemas-microsoft-com:asm.v3">
-  <assemblyIdentity version="2.1.8.1" processorArchitecture="amd64" name="io.github.raing5days.pixwit" type="win32"/>
+  <assemblyIdentity version="2.1.8.2" processorArchitecture="amd64" name="io.github.raing5days.pixwit" type="win32"/>
   <description>PixWit Screenshot, OCR, Pin &amp; Media Studio</description>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>

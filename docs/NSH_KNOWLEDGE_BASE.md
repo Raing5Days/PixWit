@@ -1,6 +1,6 @@
 # PixWit × NSH (Windows Mixed Mode) 踩坑与实战知识库
 
-> 本文档沉淀项目从 Qt6/C++ 迁移至 `longbridge/nsh`（TSX + Rust `ext/` 混合架构）过程中的真实问题、根因与已验证解法。当前适用版本：应用 `v2.1.8-nsh.1`；NSH 工具链基线 `0.11.0`（CLI `nsh 0.11.0`、`nsh-core 0.11.0`，CI 固定安装 v0.11.0，自 0.10.0 升级，要点见 §9）。
+> 本文档沉淀项目从 Qt6/C++ 迁移至 `longbridge/nsh`（TSX + Rust `ext/` 混合架构）过程中的真实问题、根因与已验证解法。当前适用版本：应用 `v2.1.8-nsh.2`；NSH 工具链基线 `0.11.0`（CLI `nsh 0.11.0`、`nsh-core 0.11.0`，CI 固定安装 v0.11.0，自 0.10.0 升级，要点见 §9）。
 > 通用缺陷模式见 [KNOWLEDGE_BASE.md](KNOWLEDGE_BASE.md)，硬约束与 PR 检查单见 [CONSTRAINTS.md](CONSTRAINTS.md)，待办、后续排期与验收记录统一见 [GitHub Issues](https://github.com/Raing5Days/PixWit/issues)。
 
 ---
@@ -166,3 +166,9 @@
 
 - 0.11 起 Windows WIC 解码会按 EXIF Orientation 应用旋转。PixWit 的图片显示/预览/复制导出走 Rust 解码 + data URL 路径，升级排查未发现受影响入口。
 - **验收项**：带 EXIF 旋转标记的 JPEG 在查看器显示、画廊缩略图、贴图、旋转后复制与 OCR 预处理上仍需实机抽查；该路径无法被无头测试覆盖，升级说明中已注明未在无头中验证。
+
+### 9.4 Windows 打包运行时不再依赖 `dxcompiler.dll`（27 文件布局）
+
+- 0.11.0 的 Windows release runner 已移除 `wgpu`/DX12 后端，导入表仅保留 Skia/D2D1 后端（`d2d1`/`d3d11`/`dcomp`/`dxgi` 等），不再引用 `dxcompiler`。
+- 因此 `nsh package --target windows` 产出 **27 个文件**，不再附带 `dxcompiler.dll` 及 `dxcompiler.LICENSE-LLVM/MIT/MS.txt` 三个许可证（旧 0.10 时代为 31 个文件）。`~/.nsh/runtime/windows/` 下残留的 `dxcompiler.dll` 为旧版遗留，打包不再拷贝。
+- 该变化属 NSH 0.11 运行时正常行为，非打包失败；发布校验和/文件集合按 27 文件核对。
