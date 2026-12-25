@@ -34,6 +34,7 @@
 | KB-12 | 列表间距/封面缓存逻辑散落 | 画廊网格、视频缩略图 | 内容贴边重叠、重复抽帧、占位不消失 |
 | KB-13 | 只做无头自验或只改代码不更新记录 | 所有桌面可见功能 | 假完成、回归无人知晓、Issue 状态失真 |
 | KB-15 | 混沌测试用放宽探针/oracle 或触发真实副作用来换取"全绿" | `nsh-chaos.toml`、`chaos.ts`、`pixwit-native` 调用 | 无头假通过、真实抓屏/热键被触发、不变量形同虚设 |
+| KB-16 | 平铺类渲染用固定像素步长/固定数量上限，不量测实际绘制尺寸 | 水印平铺、图章、网格标注、GDI 文字 | 大图只铺一角、文字互相重叠、密度随分辨率突变 |
 
 ---
 
@@ -250,6 +251,20 @@
   - `native-capture-stays-stubbed` 不变量在含 `a11y-explore` 的种子中整体跳过（本次 100 seeds 里有 54 个），这些种子里「区域截图」由应用自身 `app.accessibility()` 随机触发，没有对 `freezeScreen` 桩仍生效的直接断言，目前只能由 coverage 证据（`step:explore:role:button[区域截图]`）与 0 失败间接支撑；这是 `chaos.ts` 的现状，不是已证明的覆盖；
   - 混沌无头通过不能替代实机验收。
 - **证据**：2026-12-25，NSH 0.11.0 + nsh-chaos 0.2.0，`nsh-chaos run app --seeds 100` ⇒ 100/100 通过、0 违规、wall 130.6s（per-seed 0.59–2.03s）；coverage 19 unique features，commits p50 0 / max 5，layouts p50 0 / max 25，requests 0。同期验证：`nsh check` 通过（TS 侧 0 type errors；`pixwit-native` 既有 Rust 警告 17/12 条，未由本次改动新增）、`nsh test` 172/172、`cargo +1.100.1 test --locked --manifest-path app/ext/pixwit-native/Cargo.toml` 122/122。配置/脚本见提交 `e8a4a4d`，NSH 0.11.0 升级见提交 `4c621ba`；约束见 C-26。
+
+### KB-16 平铺渲染必须由实测绘制尺寸推导网格
+
+- **典型现象**：1920×1080 截图上「自定义水印」只铺出顶部 3 行、下面 2/3 空白；同行相邻水印互相压字（`PixWit 内部资料PixWit 内部资料` 粘连）；4K / 高 DPI 下水印相对画布极小；铺一次水印明显卡顿。
+- **根因**（Issue #51，`app/ext/pixwit-native/src/lib.rs` `apply_watermark_bgra`）：① `stamps < 28` 硬编码数量上限，1080p 下每行 9 个、铺到第 4 行就退出；② 步长写死 `spacing`（220）/`spacing*2/3`，与 `GetTextExtentPoint32W` 实测字宽（36px 半粗雅黑下约 300px+）无关，必然重叠；③ 字号 `(w.min(h)/14).clamp(16,36)` 上限写死 36；④ 每次 `draw_text_on_bgra` 都把整幅图 memcpy 进 DIB 再拷回，28 次 stamp = 数十次整图往返（4K 约 1.8GB 内存流量），上限正是为绕开它加的；⑤ 靠"与快照逐像素比较"混合，ClearType 亚像素彩边被整片按 alpha 混入原图。
+- **必须遵守**：
+  - 平铺网格由**实测**绘制尺寸推导（`GetTextExtentPoint32W` 量测），间距钳制在字高/字宽的比例区间内（如 0.6–2.5 倍），保证既不重叠也不出现大空洞；奇偶行错位用 `step/2`，只有在 `step >= 字宽` 时才安全；
+  - 禁止固定 stamp 数量上限；覆盖范围由画布尺寸与步长算出（确需保护就用时间/像素预算），并让网格居中，四边留白对称；
+  - 字号/间距随画布短边（或 DPI）缩放，不写死像素上限；
+  - 整幅平铺在**一次** GDI 会话内完成（一次 DIB 往返），不要把"整图往返"放进逐 stamp 循环；
+  - 半透明叠加走独立覆盖率蒙版（灰度 AA），不要用"与快照比较"的像素差分，避免 ClearType 彩边；
+  - 无 GDI 的平台/量测失败要有纯函数回退估算，并让布局计算可单测。
+- **回归防护**：`test_watermark_layout_spans_canvas_without_overlap`（同行/相邻行不重叠、四象限覆盖、数量随画布增长且 4K > 28、边缘留白不超过一步）、`test_watermark_font_size_scales_with_canvas`、`test_watermark_tiling_covers_full_canvas_with_translucent_tint`（Windows 真实 GDI：1920×1080 四象限都有覆盖像素、alpha 不被破坏、26% 不透明度不得刷成纯白）、`test_watermark_edge_cases`（空白文字/缓冲区不足报错、超长文字每行一列、极小画布仍铺一个、非法尺寸不出位置）、`test_add_watermark_annotation_ffi_preview_covers_canvas`（走真实 FFI：`LAST_CAPTURE` → 铺水印 → **解码**预览 PNG 字节断言 1:1 尺寸与四象限覆盖，并检查撤销栈压入的是原图）、`test_watermark_fault_injection_fallback_and_render_error`（线程级故障注入：量测失败必须回退 `estimate_text_extents` 并仍铺满四象限；渲染失败必须返回 Err 且不改动原图）。仅断言 `buf != before` 的旧测试无法发现漏铺/重叠。
+- **证据**：Issue [#51](https://github.com/Raing5Days/PixWit/issues/51)；分支 `fix/watermark-tiling-51`，`nsh check` 通过、`nsh test` 178/178、`cargo test --locked`（`app/ext/pixwit-native`）128/128；实机 `nsh run` 1200×600 截图铺水印由用户现场确认。
 
 ## 4. 维护规则
 
