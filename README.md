@@ -2,16 +2,16 @@
 
 PixWit 是面向 Windows 的截图、录屏与高性能媒体查看器。当前仓库是上游 GPL-3.0 项目的 NSH 混合架构分支：界面使用 TSX，原生能力由 Rust `pixwit-native` 实现，旧 Qt6/C++ 实现已从当前分支代码中移除。
 
-- **当前版本**：`v2.1.8-nsh.1`
+- **当前版本**：`v2.1.8-nsh.2`
 - **开发分支**：`perf/optimization`
-- **下载（Windows x64 便携包）**：[PixWit-v2.1.8-nsh.1-windows-x64.zip](https://github.com/Raing5Days/PixWit/releases/download/v2.1.8-nsh.1/PixWit-v2.1.8-nsh.1-windows-x64.zip)
-- **发布与更新日志**：[GitHub Releases](https://github.com/Raing5Days/PixWit/releases/tag/v2.1.8-nsh.1)
+- **下载（Windows x64 便携包）**：[PixWit-v2.1.8-nsh.2-windows-x64.zip](https://github.com/Raing5Days/PixWit/releases/download/v2.1.8-nsh.2/PixWit-v2.1.8-nsh.2-windows-x64.zip)
+- **发布与更新日志**：[GitHub Releases](https://github.com/Raing5Days/PixWit/releases/tag/v2.1.8-nsh.2)
 - 缺陷、需求与优化进度统一在 [GitHub Issues](https://github.com/Raing5Days/PixWit/issues) 跟踪
 - **研发知识库 / 约束库**：[docs/KNOWLEDGE_BASE.md](docs/KNOWLEDGE_BASE.md)（缺陷模式与回归防护）、[docs/CONSTRAINTS.md](docs/CONSTRAINTS.md)（硬约束与 PR 检查单）
 - **完整使用手册**：[docs/USER_GUIDE.md](docs/USER_GUIDE.md)
 - **许可证**：[GPL-3.0](LICENSE)（保留上游 `yun-cun-li/PixWit` 的开源归属）
 
-> 下载包 SHA-256：`de5dfc534f9327f1c36e8a763b83863a36d7f331cb96eabfac81f9eb23bd6068`
+> 下载包 SHA-256：`84ff620d5ba1c694096005e045ebf8da07daa83c58affd2053be4e0b4f11d7da`
 
 ## 功能概览
 

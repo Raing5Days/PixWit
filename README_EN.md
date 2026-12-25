@@ -2,16 +2,16 @@
 
 PixWit is a Windows screenshot, screen recording, and high-performance media viewer application. This repository is the NSH mixed-architecture fork of the GPL-3.0 upstream project: the UI is written in TSX and the native engine lives in the Rust `pixwit-native` extension. The legacy Qt6/C++ implementation has been removed from this branch.
 
-- **Version**: `v2.1.8-nsh.1`
+- **Version**: `v2.1.8-nsh.2`
 - **Development branch**: `perf/optimization`
-- **Download (Windows x64 portable ZIP)**: [PixWit-v2.1.8-nsh.1-windows-x64.zip](https://github.com/Raing5Days/PixWit/releases/download/v2.1.8-nsh.1/PixWit-v2.1.8-nsh.1-windows-x64.zip)
-- **Release notes**: [GitHub Releases](https://github.com/Raing5Days/PixWit/releases/tag/v2.1.8-nsh.1)
+- **Download (Windows x64 portable ZIP)**: [PixWit-v2.1.8-nsh.2-windows-x64.zip](https://github.com/Raing5Days/PixWit/releases/download/v2.1.8-nsh.2/PixWit-v2.1.8-nsh.2-windows-x64.zip)
+- **Release notes**: [GitHub Releases](https://github.com/Raing5Days/PixWit/releases/tag/v2.1.8-nsh.2)
 - Track bugs, feature requests and optimization progress in [GitHub Issues](https://github.com/Raing5Days/PixWit/issues)
 - **Engineering knowledge base & constraints**: [docs/KNOWLEDGE_BASE.md](docs/KNOWLEDGE_BASE.md) (recurring defect patterns and regression guards), [docs/CONSTRAINTS.md](docs/CONSTRAINTS.md) (hard constraints and PR checklist; Chinese)
 - **User guide (Chinese)**: [docs/USER_GUIDE.md](docs/USER_GUIDE.md)
 - **License**: [GPL-3.0](LICENSE), retaining upstream attribution to `yun-cun-li/PixWit`
 
-> ZIP SHA-256: `de5dfc534f9327f1c36e8a763b83863a36d7f331cb96eabfac81f9eb23bd6068`
+> ZIP SHA-256: `84ff620d5ba1c694096005e045ebf8da07daa83c58affd2053be4e0b4f11d7da`
 
 ## Features
 
