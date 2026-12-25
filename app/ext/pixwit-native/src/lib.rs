@@ -1570,6 +1570,74 @@ fn inpaint_smudge_bgra(
     Ok(())
 }
 
+/// Watermark glyph size follows the shorter canvas edge so the visual density
+/// stays constant from 720p crops to 4K captures instead of collapsing to a
+/// fixed 36px cap.
+fn watermark_font_size(w: i32, h: i32) -> i32 {
+    (w.min(h) / 28).clamp(14, 96)
+}
+
+/// Text-extent estimate used when GDI measurement is unavailable. CJK glyphs
+/// are ~1em wide, Latin ~0.55em, line height ~1.35em.
+fn estimate_text_extents(text: &str, font_size: i32) -> (i32, i32) {
+    let em = font_size.max(1) as f32;
+    let width: f32 = text
+        .chars()
+        .map(|ch| if ch.is_ascii() { 0.55 } else { 1.0 })
+        .sum();
+    (((width * em).ceil() as i32).max(1), ((em * 1.35).ceil() as i32).max(1))
+}
+
+/// Tile steps derived from the measured text box. `spacing` stays the density
+/// knob, but it is clamped to 0.6–2.5 glyph heights so adjacent stamps can
+/// never overlap (the old fixed 220px step overlapped ~300px-wide text) and
+/// can never drift apart into large holes either.
+fn watermark_step(text_w: i32, text_h: i32, spacing: i32) -> (i32, i32) {
+    let tw = text_w.max(1) as i64;
+    let th = text_h.max(1) as i64;
+    let spacing = spacing.max(0) as i64;
+    let gap_x = spacing.clamp(th * 3 / 5, th * 5 / 2);
+    let gap_y = (spacing * 2 / 3).clamp(th * 4 / 5, th * 3);
+    ((tw + gap_x) as i32, (th + gap_y) as i32)
+}
+
+/// Computes every watermark origin for a `w×h` canvas. There is no stamp cap:
+/// the grid always spans the whole canvas, odd rows are staggered by half a
+/// step, and the grid is centered so both edges keep the same margin.
+fn plan_watermark_positions(w: i32, h: i32, text_w: i32, text_h: i32, spacing: i32) -> Vec<(i32, i32)> {
+    if w <= 0 || h <= 0 {
+        return Vec::new();
+    }
+    let tw = text_w.max(1) as i64;
+    let th = text_h.max(1) as i64;
+    let (step_x, step_y) = watermark_step(text_w, text_h, spacing);
+    let (step_x, step_y) = (step_x as i64, step_y as i64);
+    let stagger = step_x / 2;
+    let margin = th / 3;
+    let width = w as i64;
+    let height = h as i64;
+
+    let even_cols = ((width - margin + step_x - 1) / step_x).max(1);
+    let odd_cols = ((width - margin - stagger + step_x - 1) / step_x).max(1);
+    let rows = ((height - margin + step_y - 1) / step_y).max(1);
+    let widest = ((even_cols - 1) * step_x + tw).max((odd_cols - 1) * step_x + stagger + tw);
+    let tallest = (rows - 1) * step_y + th;
+    let x0 = margin + ((width - widest) / 2).max(0);
+    let y0 = margin + ((height - tallest) / 2).max(0);
+
+    let mut positions = Vec::with_capacity((rows * even_cols.max(odd_cols)) as usize);
+    for row in 0..rows {
+        let staggered = row % 2 == 1;
+        let cols = if staggered { odd_cols } else { even_cols };
+        let row_x = x0 + if staggered { stagger } else { 0 };
+        let y = (y0 + row * step_y) as i32;
+        for col in 0..cols {
+            positions.push(((row_x + col * step_x) as i32, y));
+        }
+    }
+    positions
+}
+
 fn apply_watermark_bgra(
     buf: &mut [u8],
     w: i32,
@@ -1583,36 +1651,39 @@ fn apply_watermark_bgra(
     if trimmed.is_empty() {
         return Err("水印文字不能为空".to_owned());
     }
-    let bgra = parse_hex_bgra(color_hex);
-    let step_x = spacing.clamp(120, 480);
-    let step_y = ((spacing * 2) / 3).clamp(80, 360);
-    let font_sz = (w.min(h) / 14).clamp(16, 36);
-    let mut layer = buf.to_vec();
-
-    let mut stamps = 0usize;
-    let mut row_idx = 0i32;
-    let mut y = 18i32;
-    while y < h && stamps < 28 {
-        let x_offset = if row_idx % 2 == 1 { step_x / 2 } else { 18 };
-        let mut x = x_offset;
-        while x < w && stamps < 28 {
-            win32::draw_text_on_bgra(&mut layer, w, h, x, y, trimmed, bgra, font_sz)?;
-            stamps += 1;
-            x += step_x;
-        }
-        y += step_y;
-        row_idx += 1;
+    let byte_len = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| "无效的图像缓冲区".to_owned())?;
+    if w <= 0 || h <= 0 || buf.len() < byte_len {
+        return Err("无效的图像缓冲区".to_owned());
+    }
+    let font_sz = watermark_font_size(w, h);
+    let (text_w, text_h) = win32::measure_text_extents(trimmed, font_sz)
+        .unwrap_or_else(|_| estimate_text_extents(trimmed, font_sz));
+    let positions = plan_watermark_positions(w, h, text_w, text_h, spacing);
+    if positions.is_empty() {
+        return Ok(());
     }
 
+    // One GDI session rasterizes every stamp into a grayscale coverage mask, so
+    // tiling a 4K capture costs a single DIB round-trip. Blending through the
+    // coverage mask (instead of "pixel differs from the pre-draw snapshot")
+    // keeps anti-aliased edges at their true sub-pixel alpha.
+    let coverage = win32::render_text_mask_bgra(w, h, trimmed, &positions, font_sz)?;
     let alpha = (opacity_pct.clamp(8, 80) as f32) / 100.0;
-    let inv = 1.0 - alpha;
-    for (dst, src) in buf.chunks_exact_mut(4).zip(layer.chunks_exact(4)) {
-        if dst[0] != src[0] || dst[1] != src[1] || dst[2] != src[2] {
-            dst[0] = (dst[0] as f32 * inv + src[0] as f32 * alpha).round().clamp(0.0, 255.0) as u8;
-            dst[1] = (dst[1] as f32 * inv + src[1] as f32 * alpha).round().clamp(0.0, 255.0) as u8;
-            dst[2] = (dst[2] as f32 * inv + src[2] as f32 * alpha).round().clamp(0.0, 255.0) as u8;
-            dst[3] = 255;
+    let bgra = parse_hex_bgra(color_hex);
+    for (px, cov) in buf[..byte_len].chunks_exact_mut(4).zip(coverage.iter()) {
+        let cov = *cov;
+        if cov == 0 {
+            continue;
         }
+        let a = alpha * (cov as f32 / 255.0);
+        let inv = 1.0 - a;
+        px[0] = (px[0] as f32 * inv + bgra[0] as f32 * a).round().clamp(0.0, 255.0) as u8;
+        px[1] = (px[1] as f32 * inv + bgra[1] as f32 * a).round().clamp(0.0, 255.0) as u8;
+        px[2] = (px[2] as f32 * inv + bgra[2] as f32 * a).round().clamp(0.0, 255.0) as u8;
+        px[3] = 255;
     }
     Ok(())
 }
@@ -1811,15 +1882,15 @@ mod win32 {
     use super::WindowInfo;
     use std::ffi::c_void;
     use std::ptr::null_mut;
-    use windows_sys::Win32::Foundation::{GlobalFree, HGLOBAL, HWND, LPARAM, POINT, RECT};
+    use windows_sys::Win32::Foundation::{GlobalFree, HGLOBAL, HWND, LPARAM, POINT, RECT, SIZE};
     use windows_sys::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
     use windows_sys::Win32::Graphics::Gdi::{
-        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
-        CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection, CreateFontW,
-        DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DeleteDC, DeleteObject, FF_DONTCARE,
-        FW_SEMIBOLD, GetDC, GetDIBits, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-        MonitorFromPoint, OUT_DEFAULT_PRECIS, ReleaseDC, SRCCOPY, SelectObject, SetBkMode,
-        SetTextColor, TRANSPARENT, TextOutW,
+        ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CLEARTYPE_QUALITY,
+        CLIP_DEFAULT_PRECIS, CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection,
+        CreateFontW, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DeleteDC, DeleteObject,
+        FF_DONTCARE, FW_SEMIBOLD, GetDC, GetDIBits, GetMonitorInfoW, GetTextExtentPoint32W, HDC,
+        MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, OUT_DEFAULT_PRECIS, ReleaseDC,
+        SRCCOPY, SelectObject, SetBkMode, SetTextColor, TRANSPARENT, TextOutW,
     };
     use windows_sys::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
@@ -1999,19 +2070,19 @@ mod win32 {
         }
     }
 
-    pub fn draw_text_on_bgra(
-        buf: &mut [u8],
+    /// Creates a `w×h` 32bpp DIB memory DC seeded with `seed` (zeroed pixels
+    /// when `None`), lets `draw` rasterize into it once, and returns the
+    /// resulting pixels with opaque alpha. Every GDI/USER object is released on
+    /// both the success and failure paths.
+    fn render_with_text_dc(
         w: i32,
         h: i32,
-        x: i32,
-        y: i32,
-        text: &str,
-        bgra: [u8; 4],
         font_size: i32,
-    ) -> Result<(), String> {
-        if w <= 0 || h <= 0 || buf.len() < (w as usize) * (h as usize) * 4 {
-            return Err("Invalid target buffer for text".to_owned());
-        }
+        quality: u32,
+        seed: Option<&[u8]>,
+        draw: impl FnOnce(HDC),
+    ) -> Result<Vec<u8>, String> {
+        let byte_len = (w as usize) * (h as usize) * 4;
         unsafe {
             let screen_dc = GetDC(null_mut());
             let mem_dc = CreateCompatibleDC(screen_dc);
@@ -2049,9 +2120,6 @@ mod win32 {
                 return Err("CreateDIBSection failed".to_owned());
             }
 
-            let byte_len = (w as usize) * (h as usize) * 4;
-            std::ptr::copy_nonoverlapping(buf.as_ptr(), dib_bits.cast::<u8>(), byte_len);
-
             let old_bmp = SelectObject(mem_dc, hbitmap);
             let face: Vec<u16> = "Microsoft YaHei UI\0".encode_utf16().collect();
             let hfont = CreateFontW(
@@ -2066,7 +2134,7 @@ mod win32 {
                 DEFAULT_CHARSET as u32,
                 OUT_DEFAULT_PRECIS as u32,
                 CLIP_DEFAULT_PRECIS as u32,
-                CLEARTYPE_QUALITY as u32,
+                quality,
                 (DEFAULT_PITCH | FF_DONTCARE) as u32,
                 face.as_ptr(),
             );
@@ -2075,36 +2143,183 @@ mod win32 {
             } else {
                 null_mut()
             };
-
             SetBkMode(mem_dc, TRANSPARENT as i32);
-            // COLORREF is 0x00BBGGRR
-            let colorref = ((bgra[0] as u32) << 16) | ((bgra[1] as u32) << 8) | (bgra[2] as u32);
-            SetTextColor(mem_dc, colorref);
 
-            let utf16: Vec<u16> = text.encode_utf16().collect();
-            let draw_x = x.clamp(0, w - 1);
-            let draw_y = y.clamp(0, h - 1);
-            let _ = TextOutW(mem_dc, draw_x, draw_y, utf16.as_ptr(), utf16.len() as i32);
+            let surface = std::slice::from_raw_parts_mut(dib_bits.cast::<u8>(), byte_len);
+            match seed {
+                Some(src) => surface.copy_from_slice(&src[..byte_len]),
+                None => surface.fill(0),
+            }
+            draw(mem_dc);
+
+            let mut out = vec![0u8; byte_len];
+            out.copy_from_slice(&surface[..byte_len]);
+            // GDI ignores the alpha byte on BI_RGB surfaces; restore opaque alpha.
+            for px in out.chunks_exact_mut(4) {
+                px[3] = 255;
+            }
 
             if !hfont.is_null() {
                 SelectObject(mem_dc, old_font);
                 DeleteObject(hfont);
             }
             SelectObject(mem_dc, old_bmp);
-
-            std::ptr::copy_nonoverlapping(dib_bits.cast::<u8>(), buf.as_mut_ptr(), byte_len);
-            // Restore opaque alpha byte after GDI rasterization
-            for px in buf[..byte_len].chunks_exact_mut(4) {
-                px[3] = 255;
-            }
-
             DeleteObject(hbitmap);
             DeleteDC(mem_dc);
             if !screen_dc.is_null() {
                 ReleaseDC(null_mut(), screen_dc);
             }
-            Ok(())
+            Ok(out)
         }
+    }
+
+    // Test-only fault injection (thread-local so parallel tests stay isolated):
+    // forces `measure_text_extents` / `render_text_mask_bgra` to fail, covering
+    // the `estimate_text_extents` fallback and the render-error path that GDI
+    // would otherwise never take on a healthy Windows box.
+    #[cfg(test)]
+    thread_local! {
+        static TEXT_MEASURE_FAULT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static TEXT_RENDER_FAULT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    #[cfg(test)]
+    pub fn set_text_measure_fault(enabled: bool) {
+        TEXT_MEASURE_FAULT.with(|flag| flag.set(enabled));
+    }
+
+    #[cfg(test)]
+    pub fn set_text_render_fault(enabled: bool) {
+        TEXT_RENDER_FAULT.with(|flag| flag.set(enabled));
+    }
+
+    /// Measures the rendered text box with the same face/size the draw path
+    /// uses, so watermark tiling can space tiles by real glyph extents.
+    pub fn measure_text_extents(text: &str, font_size: i32) -> Result<(i32, i32), String> {
+        #[cfg(test)]
+        if TEXT_MEASURE_FAULT.with(|flag| flag.get()) {
+            return Err("injected fault: text measurement".to_owned());
+        }
+        let utf16: Vec<u16> = text.encode_utf16().collect();
+        if utf16.is_empty() {
+            return Ok((0, 0));
+        }
+        unsafe {
+            let screen_dc = GetDC(null_mut());
+            let mem_dc = CreateCompatibleDC(screen_dc);
+            if mem_dc.is_null() {
+                if !screen_dc.is_null() {
+                    ReleaseDC(null_mut(), screen_dc);
+                }
+                return Err("CreateCompatibleDC failed".to_owned());
+            }
+            let face: Vec<u16> = "Microsoft YaHei UI\0".encode_utf16().collect();
+            let hfont = CreateFontW(
+                -font_size.clamp(10, 120),
+                0,
+                0,
+                0,
+                FW_SEMIBOLD as i32,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET as u32,
+                OUT_DEFAULT_PRECIS as u32,
+                CLIP_DEFAULT_PRECIS as u32,
+                ANTIALIASED_QUALITY as u32,
+                (DEFAULT_PITCH | FF_DONTCARE) as u32,
+                face.as_ptr(),
+            );
+            if hfont.is_null() {
+                DeleteDC(mem_dc);
+                if !screen_dc.is_null() {
+                    ReleaseDC(null_mut(), screen_dc);
+                }
+                return Err("CreateFontW failed".to_owned());
+            }
+            let old_font = SelectObject(mem_dc, hfont);
+            let mut size = SIZE { cx: 0, cy: 0 };
+            let ok = GetTextExtentPoint32W(mem_dc, utf16.as_ptr(), utf16.len() as i32, &mut size);
+            SelectObject(mem_dc, old_font);
+            DeleteObject(hfont);
+            DeleteDC(mem_dc);
+            if !screen_dc.is_null() {
+                ReleaseDC(null_mut(), screen_dc);
+            }
+            if ok == 0 {
+                return Err("GetTextExtentPoint32W failed".to_owned());
+            }
+            Ok((size.cx.max(1), size.cy.max(1)))
+        }
+    }
+
+    /// Rasterizes `text` at every origin in `positions` inside one GDI session
+    /// and returns a `w*h` grayscale coverage mask (0 = untouched). Anti-aliased
+    /// grayscale keeps sub-pixel coverage without ClearType color fringes.
+    pub fn render_text_mask_bgra(
+        w: i32,
+        h: i32,
+        text: &str,
+        positions: &[(i32, i32)],
+        font_size: i32,
+    ) -> Result<Vec<u8>, String> {
+        #[cfg(test)]
+        if TEXT_RENDER_FAULT.with(|flag| flag.get()) {
+            return Err("injected fault: watermark render".to_owned());
+        }
+        if w <= 0 || h <= 0 {
+            return Err("无效的水印画布尺寸".to_owned());
+        }
+        let utf16: Vec<u16> = text.encode_utf16().collect();
+        if utf16.is_empty() || positions.is_empty() {
+            return Ok(vec![0u8; (w as usize) * (h as usize)]);
+        }
+        let pixels = render_with_text_dc(w, h, font_size, ANTIALIASED_QUALITY as u32, None, |dc| unsafe {
+            // COLORREF 0x00FFFFFF: white glyphs on the zeroed surface.
+            let _ = SetTextColor(dc, 0x00FF_FFFF);
+            for &(x, y) in positions {
+                let _ = TextOutW(dc, x, y, utf16.as_ptr(), utf16.len() as i32);
+            }
+        })?;
+        let mut mask = Vec::with_capacity((w as usize) * (h as usize));
+        for px in pixels.chunks_exact(4) {
+            mask.push(px[0].max(px[1]).max(px[2]));
+        }
+        Ok(mask)
+    }
+
+    pub fn draw_text_on_bgra(
+        buf: &mut [u8],
+        w: i32,
+        h: i32,
+        x: i32,
+        y: i32,
+        text: &str,
+        bgra: [u8; 4],
+        font_size: i32,
+    ) -> Result<(), String> {
+        if w <= 0 || h <= 0 || buf.len() < (w as usize) * (h as usize) * 4 {
+            return Err("Invalid target buffer for text".to_owned());
+        }
+        let byte_len = (w as usize) * (h as usize) * 4;
+        // COLORREF is 0x00BBGGRR
+        let colorref = ((bgra[0] as u32) << 16) | ((bgra[1] as u32) << 8) | (bgra[2] as u32);
+        let utf16: Vec<u16> = text.encode_utf16().collect();
+        let draw_x = x.clamp(0, w - 1);
+        let draw_y = y.clamp(0, h - 1);
+        let rendered = render_with_text_dc(
+            w,
+            h,
+            font_size,
+            CLEARTYPE_QUALITY as u32,
+            Some(buf),
+            |dc| unsafe {
+                let _ = SetTextColor(dc, colorref);
+                let _ = TextOutW(dc, draw_x, draw_y, utf16.as_ptr(), utf16.len() as i32);
+            },
+        )?;
+        buf[..byte_len].copy_from_slice(&rendered);
+        Ok(())
     }
 
     pub(crate) struct PreparedClipboardDib(super::ClipboardAllocation<HGLOBAL, fn(HGLOBAL)>);
@@ -2473,6 +2688,20 @@ mod win32 {
         _bgra: [u8; 4],
         _font_size: i32,
     ) -> Result<(), String> {
+        Err("Win32 GDI text rendering is only supported on Windows".to_owned())
+    }
+
+    pub fn measure_text_extents(_text: &str, _font_size: i32) -> Result<(i32, i32), String> {
+        Err("Win32 GDI text rendering is only supported on Windows".to_owned())
+    }
+
+    pub fn render_text_mask_bgra(
+        _w: i32,
+        _h: i32,
+        _text: &str,
+        _positions: &[(i32, i32)],
+        _font_size: i32,
+    ) -> Result<Vec<u8>, String> {
         Err("Win32 GDI text rendering is only supported on Windows".to_owned())
     }
 
@@ -5777,5 +6006,264 @@ mod tests {
         let before = buf.clone();
         apply_watermark_bgra(&mut buf, w, h, "PIXWIT", "#FFFFFF", 35, 160).unwrap();
         assert_ne!(buf, before);
+    }
+
+    #[test]
+    fn test_watermark_layout_spans_canvas_without_overlap() {
+        // (canvas, measured text box, spacing) — 字宽由 GetTextExtentPoint32W 实测
+        let cases = [
+            (1920, 1080, 330, 50, 220),
+            (3840, 2160, 660, 104, 220),
+            (640, 480, 120, 20, 160),
+            (220, 160, 60, 18, 220),
+        ];
+        for (w, h, tw, th, spacing) in cases {
+            let positions = plan_watermark_positions(w, h, tw, th, spacing);
+            assert!(!positions.is_empty(), "{w}x{h} 未生成任何水印位置");
+
+            let (step_x, step_y) = watermark_step(tw, th, spacing);
+            assert!(step_x >= tw, "{w}x{h} 列步长 {step_x} 小于字宽 {tw}");
+            assert!(step_y >= th, "{w}x{h} 行步长 {step_y} 小于字高 {th}");
+
+            // 1. 同行相邻水印不得重叠（旧实现固定 220px 步长 < 约 300px 实测字宽）
+            let mut rows: std::collections::BTreeMap<i32, Vec<i32>> = std::collections::BTreeMap::new();
+            for &(x, y) in &positions {
+                rows.entry(y).or_default().push(x);
+            }
+            for (y, xs) in rows.iter_mut() {
+                xs.sort_unstable();
+                for pair in xs.windows(2) {
+                    assert!(
+                        pair[1] - pair[0] >= tw,
+                        "{w}x{h} 行 {y} 水印重叠: {pair:?} (字宽 {tw})"
+                    );
+                }
+            }
+
+            // 2. 相邻行不得重叠
+            let ys: Vec<i32> = rows.keys().copied().collect();
+            for pair in ys.windows(2) {
+                assert!(pair[1] - pair[0] >= th, "{w}x{h} 行重叠: {pair:?} (字高 {th})");
+            }
+
+            // 3. 四个象限都必须被水印覆盖（旧实现在大图上撞 28 个上限后整片空白）
+            let mut covered = [false; 4];
+            for &(x, y) in &positions {
+                for (qi, &(qx0, qy0)) in
+                    [(0, 0), (w / 2, 0), (0, h / 2), (w / 2, h / 2)].iter().enumerate()
+                {
+                    let qx1 = qx0 + w / 2;
+                    let qy1 = qy0 + h / 2;
+                    if x < qx1 && x + tw > qx0 && y < qy1 && y + th > qy0 {
+                        covered[qi] = true;
+                    }
+                }
+            }
+            assert_eq!(covered, [true; 4], "{w}x{h} 水印未覆盖全部象限");
+
+            // 4. 起始位置不越界，最后一行/列落在画布边缘一步之内
+            let min_x = positions.iter().map(|p| p.0).min().unwrap();
+            let min_y = positions.iter().map(|p| p.1).min().unwrap();
+            let max_x = positions.iter().map(|p| p.0).max().unwrap();
+            let max_y = positions.iter().map(|p| p.1).max().unwrap();
+            assert!(min_x >= 0 && min_y >= 0, "{w}x{h} 水印起点越界: {min_x},{min_y}");
+            assert!(max_x + tw > w - step_x, "{w}x{h} 右侧留白过大: {max_x}");
+            assert!(max_y + th > h - step_y, "{w}x{h} 底部留白过大: {max_y}");
+        }
+
+        // 5. 数量随画布增长，不再被固定 28 个上限截断
+        let hd = plan_watermark_positions(1920, 1080, 330, 50, 220);
+        let uhd = plan_watermark_positions(3840, 2160, 660, 104, 220);
+        assert!(uhd.len() > 28, "4K 画布平铺数量被上限截断: {}", uhd.len());
+        assert!(uhd.len() > hd.len(), "平铺数量应随画布增长: {} vs {}", uhd.len(), hd.len());
+    }
+
+    #[test]
+    fn test_watermark_font_size_scales_with_canvas() {
+        assert_eq!(watermark_font_size(1920, 1080), 38);
+        assert!(watermark_font_size(3840, 2160) > watermark_font_size(1920, 1080));
+        assert_eq!(watermark_font_size(120, 80), 14);
+        // 极端长边也不无限放大
+        assert_eq!(watermark_font_size(20000, 20000), 96);
+
+        // 回退估算：CJK 比等长拉丁更宽，且随字号线性放大
+        let (cjk_w, cjk_h) = estimate_text_extents("内部资料", 38);
+        let (latin_w, _) = estimate_text_extents("ABCD", 38);
+        let (small_w, _) = estimate_text_extents("内部资料", 19);
+        assert!(cjk_w > latin_w, "CJK 估算宽度应大于拉丁: {cjk_w} vs {latin_w}");
+        assert!(cjk_h >= 38);
+        assert!(cjk_w > small_w);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_watermark_tiling_covers_full_canvas_with_translucent_tint() {
+        let (w, h) = (1920i32, 1080i32);
+        let mut buf = vec![0u8; (w as usize) * (h as usize) * 4];
+        for px in buf.chunks_exact_mut(4) {
+            px.copy_from_slice(&[200, 200, 200, 255]);
+        }
+        let before = buf.clone();
+        apply_watermark_bgra(&mut buf, w, h, "PixWit 内部资料", "#FFFFFF", 26, 220).unwrap();
+
+        let mut covered = [0usize; 4];
+        let mut max_channel = 0u8;
+        for y in 0..h {
+            for x in 0..w {
+                let idx = ((y * w + x) * 4) as usize;
+                if buf[idx..idx + 3] != before[idx..idx + 3] {
+                    let q = (if y >= h / 2 { 2 } else { 0 }) + (if x >= w / 2 { 1 } else { 0 });
+                    covered[q] += 1;
+                    max_channel = max_channel.max(buf[idx]).max(buf[idx + 1]).max(buf[idx + 2]);
+                }
+                assert_eq!(buf[idx + 3], 255, "水印不得破坏 alpha 字节");
+            }
+        }
+        for (qi, count) in covered.iter().enumerate() {
+            assert!(*count > 1000, "象限 {qi} 未铺设水印: {covered:?}");
+        }
+        // 26% 不透明度：200 → 最高约 214，绝不能直接刷成纯白
+        assert!(max_channel <= 220, "水印覆盖像素未保持半透明: {max_channel}");
+    }
+
+    #[test]
+    fn test_watermark_edge_cases() {
+        // 空白文字必须报错（在 GDI 之前就拦下，跨平台可测）
+        let mut tiny = vec![0u8; 8 * 8 * 4];
+        assert!(apply_watermark_bgra(&mut tiny, 8, 8, "   ", "#FFFFFF", 26, 220).is_err());
+        // 缓冲区不足必须报错，不能越界 panic
+        let mut short = vec![0u8; 16];
+        assert!(apply_watermark_bgra(&mut short, 100, 100, "A", "#FFFFFF", 26, 220).is_err());
+        // 画布尺寸非法时不产生任何位置
+        assert!(plan_watermark_positions(0, 100, 30, 12, 220).is_empty());
+        assert!(plan_watermark_positions(100, -5, 30, 12, 220).is_empty());
+
+        // 超长文字（宽于画布）每行只能铺一个，不能生成一堆互相重叠的列
+        let long = "PixWit 内部资料 ".repeat(20);
+        let (tw, th) = estimate_text_extents(&long, 20);
+        assert!(tw > 800, "长文本估算宽度异常: {tw}");
+        let pos = plan_watermark_positions(800, 600, tw, th, 220);
+        let rows: std::collections::BTreeSet<i32> = pos.iter().map(|p| p.1).collect();
+        assert_eq!(pos.len(), rows.len(), "超长文字每行只能铺一个水印");
+
+        // 极小画布仍要至少铺一个水印（旧实现起始偏移就落在画布外）
+        let pos = plan_watermark_positions(40, 30, 30, 12, 220);
+        assert_eq!(pos.len(), 1);
+        assert!(pos[0].0 >= 0 && pos[0].1 >= 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_add_watermark_annotation_ffi_preview_covers_canvas() {
+        let (w, h) = (1200i32, 600i32);
+        let background = [200u8, 200, 200, 255];
+        let mut buf = vec![0u8; (w as usize) * (h as usize) * 4];
+        for px in buf.chunks_exact_mut(4) {
+            px.copy_from_slice(&background);
+        }
+        *capture_state().lock().unwrap() = Some(LastCaptureState {
+            width: w,
+            height: h,
+            bgra_bottom_up: buf,
+            clipboard_seq: 0,
+            modified: false,
+        });
+        if let Ok(mut stack) = undo_stack().lock() {
+            stack.clear();
+        }
+
+        // 走真实 FFI 入口：LAST_CAPTURE → 铺水印 → 预览 data URL
+        let raw = PixWitCore::add_watermark_annotation(
+            "PixWit 内部资料".to_owned(),
+            "#E23A7C".to_owned(),
+            26,
+            220,
+        );
+        let json: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(json["ok"], true, "FFI 返回失败: {raw}");
+        assert_eq!(json["message"], "已铺设自定义水印");
+        assert_eq!(json["undoDepth"], 1);
+
+        // 解码真实预览 PNG 字节，而不是只看 data URL 前缀
+        let url = json["previewUrl"].as_str().unwrap();
+        let b64 = url
+            .strip_prefix("data:image/png;base64,")
+            .expect("预览必须是 PNG data URL");
+        let png = decode_base64_for_test(b64);
+        let img = image::load_from_memory(&png).expect("预览 PNG 必须可解码").to_rgba8();
+        assert_eq!((img.width(), img.height()), (w as u32, h as u32), "预览必须 1:1 不降采样");
+
+        // 四个象限都必须出现水印像素（旧实现在这里只有顶部 3 行）
+        let mut covered = [0usize; 4];
+        for (x, y, px) in img.enumerate_pixels() {
+            if px.0 != background {
+                let q = (if y >= h as u32 / 2 { 2 } else { 0 })
+                    + (if x >= w as u32 / 2 { 1 } else { 0 });
+                covered[q] += 1;
+            }
+        }
+        for (qi, count) in covered.iter().enumerate() {
+            assert!(*count > 200, "预览象限 {qi} 未铺设水印: {covered:?}");
+        }
+
+        // 撤销栈压入的是加水印之前的原始像素
+        let stack = undo_stack().lock().unwrap();
+        assert_eq!(stack.len(), 1);
+        assert!(stack[0].chunks_exact(4).all(|px| px == background));
+
+        // 清理全局状态，避免影响其他测试
+        drop(stack);
+        if let Ok(mut stack) = undo_stack().lock() {
+            stack.clear();
+        }
+        *capture_state().lock().unwrap() = None;
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_watermark_fault_injection_fallback_and_render_error() {
+        // 无论断言是否失败，都复位线程级故障注入
+        struct FaultGuard;
+        impl Drop for FaultGuard {
+            fn drop(&mut self) {
+                win32::set_text_measure_fault(false);
+                win32::set_text_render_fault(false);
+            }
+        }
+        let _guard = FaultGuard;
+
+        let (w, h) = (800i32, 400i32);
+        let bg = [120u8, 120, 120, 255];
+        let mut buf = vec![0u8; (w as usize) * (h as usize) * 4];
+        for px in buf.chunks_exact_mut(4) {
+            px.copy_from_slice(&bg);
+        }
+
+        // 1. 注入文字量测失败：必须回退到 estimate_text_extents，而不是整体失败
+        win32::set_text_measure_fault(true);
+        apply_watermark_bgra(&mut buf, w, h, "PixWit 内部资料", "#FFFFFF", 26, 220)
+            .expect("量测失败必须回退估算布局，不能让整次铺水印失败");
+        let mut covered = [0usize; 4];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = ((y * w + x) * 4) as usize;
+                if buf[idx..idx + 3] != bg[..3] {
+                    let q = (if y >= h / 2 { 2 } else { 0 })
+                        + (if x >= w / 2 { 1 } else { 0 });
+                    covered[q] += 1;
+                }
+            }
+        }
+        for (qi, count) in covered.iter().enumerate() {
+            assert!(*count > 100, "回退布局象限 {qi} 未铺设水印: {covered:?}");
+        }
+        win32::set_text_measure_fault(false);
+
+        // 2. 注入渲染失败：必须干净返回 Err，且不得污染原图
+        let snapshot = buf.clone();
+        win32::set_text_render_fault(true);
+        let res = apply_watermark_bgra(&mut buf, w, h, "PixWit 内部资料", "#FFFFFF", 26, 220);
+        assert!(res.is_err(), "渲染失败必须返回错误");
+        assert_eq!(buf, snapshot, "渲染失败不得改动原图");
     }
 }
