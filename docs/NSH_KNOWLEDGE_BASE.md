@@ -1,6 +1,6 @@
 # PixWit × NSH (Windows Mixed Mode) 踩坑与实战知识库
 
-> 本文档沉淀项目从 Qt6/C++ 迁移至 `longbridge/nsh`（TSX + Rust `ext/` 混合架构）过程中的真实问题、根因与已验证解法。当前适用版本：应用 `v2.1.8-nsh.2`；NSH 工具链基线 `0.11.0`（CLI `nsh 0.11.0`、`nsh-core 0.11.0`，CI 固定安装 v0.11.0，自 0.10.0 升级，要点见 §9）。
+> 本文档沉淀项目从 Qt6/C++ 迁移至 `longbridge/nsh`（TSX + Rust `ext/` 混合架构）过程中的真实问题、根因与已验证解法。当前适用版本：应用 `v2.1.8-nsh.3`；NSH 工具链基线 `0.11.0`（CLI `nsh 0.11.0`、`nsh-core 0.11.0`，CI 固定安装 v0.11.0，自 0.10.0 升级，要点见 §9）。
 > 通用缺陷模式见 [KNOWLEDGE_BASE.md](KNOWLEDGE_BASE.md)，硬约束与 PR 检查单见 [CONSTRAINTS.md](CONSTRAINTS.md)，待办、后续排期与验收记录统一见 [GitHub Issues](https://github.com/Raing5Days/PixWit/issues)。
 
 ---
