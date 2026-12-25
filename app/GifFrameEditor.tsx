@@ -375,6 +375,7 @@ export function GifFrameEditorPanel() {
                       <Text style={{ color: B.textPrimary, fontSize: 11.5 }}>{t("gif.folder")}</Text>
                     </Button>
                     <Input
+                      autoCorrect={false}
                       value={gifOutputName()}
                       placeholder={t("gif.outputName")}
                       onChange={(e: { value: string }) => gifOutputName.set(e.value)}
@@ -497,6 +498,7 @@ export function GifFrameEditorPanel() {
                           </Text>
                           <Text style={{ color: B.textMuted, fontSize: 11 }}>{tr("停留", "Delay")}</Text>
                           <Input
+                            autoCorrect={false}
                             value={String(item.delayMs)}
                             onChange={(e: { value: string }) => {
                               const n = Number.parseInt(e.value, 10);

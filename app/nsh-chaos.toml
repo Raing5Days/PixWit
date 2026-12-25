@@ -1,0 +1,51 @@
+# PixWit 的 nsh-chaos 配置：混沌测试只覆盖「迷你悬浮胶囊」这个常驻入口，以及 headless 下绝不能触发的原生抓屏。
+# 运行方式见文件末尾。schema: nsh-chaos/schema/nsh-chaos.schema.json。
+entry = "App.tsx"
+script = "chaos.ts"   # 原生模块打桩、自定义 action 与 invariant 都在 chaos.ts（函数无法写进 TOML）
+seeds = 100
+
+# 与本应用语义相关的 preset（对离线胶囊有可观察作用）：
+#   lifecycle / sleep-wake / clock-skew  —— 生命周期与时间跳变（App.tsx 的 pendingOpenTimer、快捷键重试都依赖时钟）
+#   outage                               —— setNetworkState(none/wifi)：离线承诺下应完全无感
+#   image-outage                         —— 胶囊两个按钮里的 SVG 图标加载失败（<Image> 未处理 onError）时胶囊仍应可用（App.tsx:2043 / 2063）
+#   env-churn                            —— viewport 尺寸与 dark/light 切换下胶囊布局必须仍可用（App.tsx:1984-2065）
+#   a11y-explore                         —— 用 app.accessibility() 随机点按钮（原生已打桩，见 chaos.ts）
+# 未启用（理由）：
+#   flaky-network / upstream-503-storm / slow-loris / corrupt-data / stream-stall —— 纯请求级，本应用 0 请求，
+#     只会生成永远不会匹配任何东西的 episode（0 请求 ⇒ 空转，只污染 scenario.steps/episodes 计数）
+#   optional-outage / storage-corrupt —— 分别需要 optionalTargets / open.storage
+#   route-churn —— chaos.ts 已提供 3 个自定义胶囊动作，resolveConfig 不会拒绝；但这些动作不触及任何路由，
+#     且本应用 0 请求，开启只会空转，故未启用
+# 注：presets 从 TOML 读取后由 resolveConfig 在合并 script 之后才展开，因此这里只写显式名单，不写 "*"。
+presets = ["lifecycle", "sleep-wake", "env-churn", "clock-skew", "outage", "image-outage", "a11y-explore"]
+
+[probes]
+# 胶囊里没有任何 <Text>（实测 app.texts() 恒为 []），探针只能落在两个图标按钮的 accessibilityLabel 上。
+# 「区域截图」是胶囊唯一常驻的主入口（App.tsx:2024-2044），它可见即代表应用已就绪，
+# 也让 recovery oracle 从“未评估”变为真实评估（故障窗口结束后主入口必须还在）。
+ready = "label:区域截图"
+
+[oracles]
+# 胶囊没有文本节点，app.texts() 恒为 []，blank-screen（默认 5s）对本应用恒误报 —— 必须关闭。
+maxBlank = false
+# 本应用完全离线（无 fetch / WebSocket / open.storage），所有请求级 oracle 恒无输入，逐项关闭让报告不产生噪声；
+# 「一个请求都不许发」这条承诺由 chaos.ts 的 invariant `no-network-activity` 直接断言（比阈值更严格）。
+maxEndpointRate = false
+maxTotalRate = false
+backoff = false
+maxInflight = false
+maxLoading = false        # 无 probes.loading，也没有 accessibilityState.busy 节点
+maxWsConnectRate = false
+wsBackoff = false
+# 以下保持默认开启（不需要 probe，且对本应用有意义）：
+#   appErrors（app-crash / event-loop-stall）、unhandledRejections、
+#   maxCommitRate（render-storm 120/s）、maxLayoutRate（layout-thrash 2000/s）、recoverWithin（配合 probes.ready）
+
+[open]
+# locale 仅为防御性固定：中文标签实际来自 app/i18n.ts 的 activeLocale 本地 signal（默认 zh-CN，不读取 nsh locale）。
+# 真正保证标签保持中文的是不写 platform：默认 ios ⇒ nsh/desktop 的 isAvailable=false，App.tsx:1844 的
+# initDesktopIntegrations 首行即 return ⇒ loadPreferences()（唯一会按存储设置切换 locale 的入口）不可达，
+# 同时不读真实 settings.json、不注册真实全局热键 alt+w、不写注册表、不清理临时目录。
+# 两个按钮的 accessibilityLabel 位于 App.tsx:2027 / 2050，探针与 invariant 依赖中文标签。
+# 原生 PixWitCore 的打桩通过 chaos.ts 的 open.modules 提供（TOML 无法表达函数）。
+locale = "zh-CN"

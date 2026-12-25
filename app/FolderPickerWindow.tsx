@@ -422,6 +422,7 @@ export function FolderPickerWindow() {
         >
           <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
             <Input
+              autoCorrect={false}
               value={newFolderName()}
               placeholder={tr("输入新文件夹名称...", "Enter new folder name...")}
               onChange={(e) => {

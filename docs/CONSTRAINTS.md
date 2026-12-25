@@ -2,7 +2,7 @@
 
 > 本文件记录必须遵守的非协商约束。变更前先检索编号；若确需调整，必须在 Issue 中说明原因并经用户确认，不能静默放宽。
 > 关联知识库：[KNOWLEDGE_BASE.md](KNOWLEDGE_BASE.md)；NSH 平台细节：[NSH_KNOWLEDGE_BASE.md](https://github.com/Raing5Days/PixWit/blob/perf/optimization/docs/NSH_KNOWLEDGE_BASE.md)；任务状态与验收记录统一见 [GitHub Issues](https://github.com/Raing5Days/PixWit/issues)。
-> 最近更新于 2026-12-23。
+> 最近更新于 2026-12-25。
 
 ## A. 产品与安全边界
 
@@ -43,6 +43,7 @@
 - **C-23 三处同步** 行为或约束变化要同步更新代码、回归测试，以及对应 Issue、本约束库或知识库中的记录。任务进度统一在 GitHub Issues 维护。
 - **C-24 提交卫生**：只 stage 明确文件；不夹带 `.gitignore` 预置修改或临时文件；提交信息说明行为变化；保护用户正在运行的实例并明确开发版/正式版区别。
 - **C-25 文档与发布对齐**：README/README_EN/USER_GUIDE/发布说明出现入口或范围变化时同步更新；发布/替换正式版前核对分支、commit、构建产物哈希、启动项/关联与进程状态。
+- **C-26 NSH 0.11 基线与混沌测试**：项目 NSH 工具链基线为 `0.11.0`；CI 必须固定安装 v0.11.0 并校验 SHA-256 `3872f4cb9644823488c3324f5f98fb683cda577813d0f3163d3d110a228822f6`，`rust-cache` 缓存键随 NSH 版本更新。`Input` 承载文件名/路径/数字/标注文本/搜索词时必须显式 `autoCorrect={false}`（0.11 在 Windows 默认开启即时拼写纠正）。新代码 `tooltip` 必须传 `nsh/base` 的 `<Tooltip>` 元素，不得传字符串（`JSX.Element` 含 `string`，`nsh check` 拦不住，运行时静默失效并打 warn）。混沌测试（`nsh-chaos run app --seeds 100`）配置禁止开启 `open.platform="windows"` 等真实桌面集成副作用，必须对 `pixwit-native` 的抓屏/窗口枚举/日志等原生副作用打桩，无 `<Text>` 的纯图标窗口必须关闭 `maxBlank`；不得靠放宽探针、oracle 或不变量来掩盖失败；混沌/无头结果不替代实机验收。参考 KB-15、NSH 知识库 §9。
 
 ## E. 修复前自检
 

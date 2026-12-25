@@ -60,7 +60,7 @@ jobs:
         with:
           # NSH generates its workspaces later and puts their builds in app/target.
           # Use the checked-in crate for metadata and keep NSH artifacts separately.
-          prefix-key: v1-rust-nsh-0.10.0
+          prefix-key: v1-rust-nsh-0.11.0
           workspaces: app/ext/pixwit-native
           cache-directories: |
             app/target
@@ -68,12 +68,12 @@ jobs:
             app/.nsh/rust-describe
           # The generated runner uses crates outside the native crate's lockfile.
           cache-all-crates: true
-      - name: Install NSH 0.10.0
+      - name: Install NSH 0.11.0
         run: |
           $archive = Join-Path $env:RUNNER_TEMP 'nsh-windows-x86_64.zip'
           $destination = Join-Path $env:RUNNER_TEMP 'nsh-cli'
-          Invoke-WebRequest 'https://github.com/longbridge/nsh/releases/download/v0.10.0/nsh-windows-x86_64.zip' -OutFile $archive
-          $expectedHash = '2afa06c3d2514c062a7b02d7acec1a3ff6bdd8a3187b9dc40cc804e23681c8d2'
+          Invoke-WebRequest 'https://github.com/longbridge/nsh/releases/download/v0.11.0/nsh-windows-x86_64.zip' -OutFile $archive
+          $expectedHash = '3872f4cb9644823488c3324f5f98fb683cda577813d0f3163d3d110a228822f6'
           if ((Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expectedHash) {
             throw 'NSH archive checksum mismatch'
           }

@@ -2,7 +2,7 @@
 
 > 适用范围：`D:\Proj\PixWit_2开`（`perf/optimization` 及后续分支）。
 > 配套硬约束见 [CONSTRAINTS.md](CONSTRAINTS.md)，NSH 平台细节见 [NSH_KNOWLEDGE_BASE.md](https://github.com/Raing5Days/PixWit/blob/perf/optimization/docs/NSH_KNOWLEDGE_BASE.md)，任务状态与验收记录统一见 [GitHub Issues](https://github.com/Raing5Days/PixWit/issues)。
-> 最近更新于 2026-12-23。
+> 最近更新于 2026-12-25。
 
 ## 1. 使用方式
 
@@ -33,6 +33,7 @@
 | KB-11 | 坐标/DPI/窗口边界假设只在单屏单缩放成立 | 多屏截图、DWM 吸附、UIA 矩形 | 选区偏移、命中错误、模糊预览 |
 | KB-12 | 列表间距/封面缓存逻辑散落 | 画廊网格、视频缩略图 | 内容贴边重叠、重复抽帧、占位不消失 |
 | KB-13 | 只做无头自验或只改代码不更新记录 | 所有桌面可见功能 | 假完成、回归无人知晓、Issue 状态失真 |
+| KB-15 | 混沌测试用放宽探针/oracle 或触发真实副作用来换取"全绿" | `nsh-chaos.toml`、`chaos.ts`、`pixwit-native` 调用 | 无头假通过、真实抓屏/热键被触发、不变量形同虚设 |
 
 ---
 
@@ -212,8 +213,8 @@
   - 修复 Bug 必须补回归测试并在 PR 中写清根因、修法、未测范围；
   - Issue 关闭前完成实机验收，并将结果记录在对应 Issue 或 PR。任务状态统一在 GitHub Issues 维护，文档链接到对应事项。PR 合并后确认分支、远程状态与本地正式版和开发版的区别。
   - PowerShell 调用 `git diff --quiet`、`git diff --exit-code` 等可能不输出文本的原生命令时，必须立即保存并检查 `$LASTEXITCODE`，不得用 `-not (<命令输出>)` 推断 Git 成功或失败。对于 `git diff --exit-code`，退出码 0 表示无差异、1 表示存在差异；其他非零退出码按命令失败处理。错误消息应区分“检查到内容差异”与“Git 命令执行失败”。
-  - 排查 CI 耗时先拆分缓存恢复、Rust 编译、运行器构建与测试执行。NSH 0.10.0 的标准 Cargo 构建写入 `app/target`，生成 workspace 位于 `app/.nsh/rust` 与 `app/.nsh/rust-describe`。缓存恢复时这些 workspace 尚不存在，`rust-cache` 的 metadata 使用已提交的 native crate，生成目录与 `app/target` 通过 `cache-directories` 保留，并在缓存键中包含 NSH 版本。默认分支 push 也运行检查，以生成后续 PR 可以恢复的缓存。PR merge ref 下的缓存仅可供同一 PR 复用。
-- **CI 证据与回归**
+  - 排查 CI 耗时先拆分缓存恢复、Rust 编译、运行器构建与测试执行。NSH 0.10.0（当时基线）下的标准 Cargo 构建写入 `app/target`，生成 workspace 位于 `app/.nsh/rust` 与 `app/.nsh/rust-describe`。缓存恢复时这些 workspace 尚不存在，`rust-cache` 的 metadata 使用已提交的 native crate，生成目录与 `app/target` 通过 `cache-directories` 保留，并在缓存键中包含 NSH 版本。默认分支 push 也运行检查，以生成后续 PR 可以恢复的缓存。PR merge ref 下的缓存仅可供同一 PR 复用。
+- **CI 证据与回归**（以下构建/测试耗时均为 **NSH 0.10.0** 时期的观测，保留当时原始数字不改写；0.11.0 的本机验证口径见 KB-15）
   - [run 50769619398](https://github.com/Raing5Days/PixWit/actions/runs/50769619398) 的 Windows job 约 29 分 29 秒，`nsh test` 约 26 分 22 秒，其中 native crate 构建约 8 分 2 秒、headless runner 构建约 17 分 51 秒。原配置遗漏 `app/target`，恢复约 537 MB 缓存后仍重新构建运行器。原有两个生成 workspace 在 metadata 阶段报目录不存在，但其配置的 `target` 路径仍被加入缓存，不能仅凭这两条报错断言缓存目录被跳过。
   - 本机 NSH 0.10.0 热缓存：`nsh build --release` 0.89s；`nsh check` 1.75–1.83s；`nsh test` 4.97–5.03s，148/148；Rust 单测 101/101，用时 4.04s。冷启动样本为 build 4.75s、check 13.94s、test 14.23s。本机 Cargo 有独立 target 路由，不能用本机 `.nsh/*/target` 的目录位置推断标准 CI 的构建位置。
   - PR [#41](https://github.com/Raing5Days/PixWit/pull/41) 与合并后默认分支 `workflow_dispatch` 两次热缓存验证均命中完整 1.69 GiB 缓存，Windows job 分别 2分24秒、2分16秒。默认分支热跑步骤为缓存恢复 72s、`nsh check` 15s、`nsh test` 17s（148/148）、native crate tests 3s（101/101），完整 JUnit 报告上传成功。相较原 Windows job 29分29秒，热跑约快 13 倍。首次冷缓存运行需上传 1.69 GiB 缓存，Windows job 33分35秒，其中 `nsh test` 23分34秒；PR merge ref 和默认分支的冷缓存分别独立保存。
@@ -221,6 +222,34 @@
 - **任务跟踪维护与回归**
   - 2026-12-21 核对所有遗留任务后统一使用 GitHub Issues。未完成事项由 #5、#19、#22、#37、#43 跟踪。#7 的用户验收见 [验收评论](https://github.com/Raing5Days/PixWit/issues/7#issuecomment-7880184649)，#21 的修复验收见 [验收评论](https://github.com/Raing5Days/PixWit/issues/21#issuecomment-7888809126)。
   - `.github/tests/docs-tracking.test.mjs` 检查已移除的任务文件与 VitePress 文档站（站点配置、指南、静态资源、站点入口与说明文档及根目录 Node 包配置）及其引用不再存在，并检查中英文 README 保留 Issues 入口和全部延期事项的链接。仓库文档仅保留 README、用户手册（`docs/USER_GUIDE.md`）、基准归档与研发知识库/约束库，CI 不再执行 VitePress 构建。
+
+### KB-15 nsh-chaos 混沌测试（无头确定性仿真）
+
+- **适用**：给常驻界面与离线承诺补"随机生命周期/时钟/环境/断网/无障碍乱点"下的无头回归，覆盖单测不易触达的组合路径。它是 `nsh check` / `nsh test` 的补充，不是替代。
+- **运行**（NSH 0.11.0 + `nsh-chaos 0.2.0`）：
+
+  ```powershell
+  # 在仓库根执行；native crate 存在时 nsh-chaos 会强制 -j 1 串行
+  nsh-chaos run app --seeds 100
+  # 可选：cd app; nsh-chaos run .
+  # 冒烟：nsh-chaos run app -n 3 --no-shrink
+  ```
+
+  报告写入 `app/.nsh-chaos/report/report.json`；`app/.nsh-chaos/.gitignore` 为 `*`，报告与缓存一律不入库。
+- **配置与脚本**：[app/nsh-chaos.toml](../app/nsh-chaos.toml)（entry/probes/oracles/open/显式 presets）、[app/chaos.ts](../app/chaos.ts)（原生模块打桩、自定义 action、不变量；带 `import type` 与逐行注释）。本次启用的 presets：`lifecycle`、`sleep-wake`、`env-churn`、`clock-skew`、`outage`、`image-outage`、`a11y-explore`；请求级 presets 对本应用（0 请求）只会空转，未启用。
+- **必须遵守**：
+  - 胶囊是纯图标窗口，没有 `<Text>`（`app.texts()` 恒为空）⇒ 必须 `oracles.maxBlank = false`，否则 blank-screen oracle 恒误报；探针只能用 `label:` 选择器（0 `testID`），locale 固定 `zh-CN`；
+  - `[open]` 故意不写 `platform`（默认 ios ⇒ `nsh/desktop.isAvailable = false`）：[App.tsx](../app/App.tsx) 的 `initDesktopIntegrations()` 首行即 return，不读真实 `settings.json`、不注册全局热键 `alt+w`、不写注册表；**禁止在混沌配置里开 `open.platform = "windows"`**（真实桌面集成有副作用，无头结果也不覆盖它）；
+  - 必须对 `pixwit-native` 的副作用打桩（`open.modules["pixwit-native"]` 的 `PixWitCore.freezeScreen` / `listVisibleWindows` / `logViewerEvent`）：否则按「区域截图」会真实 Win32 抓屏并写 `%LOCALAPPDATA%\PixWit\viewer_launch.log`；
+  - `chaos.ts` 只能 `import type`，不能 import `nsh-chaos` 的运行时值（否则 `nsh check` 报 Cannot find module "nsh-chaos"）；
+  - 探针只用可归因的 `label:` 选择器，不写依赖实现细节的坐标断言；**不得通过放宽探针、oracle 阈值或不变量来掩盖失败**（失败先查配置是否真的触发了目标路径，再查应用缺陷）；
+  - 不变量应直接断言承诺（如 `no-network-activity`、`headless-no-side-effects`、`capsule-controls-visible`、`capsule-controls-in-viewport`、`capsule-controls-layout-order`、`app-does-not-quit`、`native-capture-stays-stubbed`），而不是依赖阈值 oracle 的默认值；修改探针/不变量必须与配置改动同批评审。
+- **未覆盖面**（不得据"100/100 全绿"外推）：
+  - headless 下 `isAvailable = false`，`freezeScreen` 的 `ok:true` 分支、`hideCapsule` / `showCapsule` 的真实效果、真实桌面集成（托盘/热键/设置持久化）均不可达；
+  - 真实抓屏、`Window.open` 多窗口、媒体播放、录屏等仍需按 C-20/C-21 实机验收；
+  - `native-capture-stays-stubbed` 不变量在含 `a11y-explore` 的种子中整体跳过（本次 100 seeds 里有 54 个），这些种子里「区域截图」由应用自身 `app.accessibility()` 随机触发，没有对 `freezeScreen` 桩仍生效的直接断言，目前只能由 coverage 证据（`step:explore:role:button[区域截图]`）与 0 失败间接支撑；这是 `chaos.ts` 的现状，不是已证明的覆盖；
+  - 混沌无头通过不能替代实机验收。
+- **证据**：2026-12-25，NSH 0.11.0 + nsh-chaos 0.2.0，`nsh-chaos run app --seeds 100` ⇒ 100/100 通过、0 违规、wall 130.6s（per-seed 0.59–2.03s）；coverage 19 unique features，commits p50 0 / max 5，layouts p50 0 / max 25，requests 0。同期验证：`nsh check` 通过（TS 侧 0 type errors；`pixwit-native` 既有 Rust 警告 17/12 条，未由本次改动新增）、`nsh test` 172/172、`cargo +1.100.1 test --locked --manifest-path app/ext/pixwit-native/Cargo.toml` 122/122。配置/脚本见提交 `e8a4a4d`，NSH 0.11.0 升级见提交 `4c621ba`；约束见 C-26。
 
 ## 4. 维护规则
 
