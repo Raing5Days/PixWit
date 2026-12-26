@@ -2,7 +2,7 @@
 
 > 本文件记录必须遵守的非协商约束。变更前先检索条目（按编号或名称都行）；若确需调整，必须在 Issue 中说明原因并经用户确认，不能静默放宽。
 > 编号说明：D 节的「先 Issue 再 PR，合并要我批准」已按用户要求改用可读名称，不再使用旧编号 `C-22`；历史 PR、评论或提交里的 `C-22` 指的就是这一条。
-> 关联知识库：[KNOWLEDGE_BASE.md](KNOWLEDGE_BASE.md)；NSH 平台细节：[NSH_KNOWLEDGE_BASE.md](https://github.com/Raing5Days/PixWit/blob/perf/optimization/docs/NSH_KNOWLEDGE_BASE.md)；任务状态与验收记录统一见 [GitHub Issues](https://github.com/Raing5Days/PixWit/issues)。
+> 关联知识库：[KNOWLEDGE_BASE.md](KNOWLEDGE_BASE.md)；术语速查（看不懂 `KB-xx`/`C-xx`/界面名词时先看这里）：[GLOSSARY.md](GLOSSARY.md)；NSH 平台细节：[NSH_KNOWLEDGE_BASE.md](https://github.com/Raing5Days/PixWit/blob/perf/optimization/docs/NSH_KNOWLEDGE_BASE.md)；任务状态与验收记录统一见 [GitHub Issues](https://github.com/Raing5Days/PixWit/issues)。
 > 最近更新于 2026-12-26。
 
 ## A. 产品与安全边界
