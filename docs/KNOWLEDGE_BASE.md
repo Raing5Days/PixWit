@@ -2,7 +2,7 @@
 
 > 适用范围：`D:\Proj\PixWit_2开`（`perf/optimization` 及后续分支）。
 > 配套硬约束见 [CONSTRAINTS.md](CONSTRAINTS.md)，NSH 平台细节见 [NSH_KNOWLEDGE_BASE.md](https://github.com/Raing5Days/PixWit/blob/perf/optimization/docs/NSH_KNOWLEDGE_BASE.md)，任务状态与验收记录统一见 [GitHub Issues](https://github.com/Raing5Days/PixWit/issues)。
-> 最近更新于 2026-12-25。
+> 最近更新于 2026-12-26。
 
 ## 1. 使用方式
 
@@ -35,6 +35,7 @@
 | KB-13 | 只做无头自验或只改代码不更新记录 | 所有桌面可见功能 | 假完成、回归无人知晓、Issue 状态失真 |
 | KB-15 | 混沌测试用放宽探针/oracle 或触发真实副作用来换取"全绿" | `nsh-chaos.toml`、`chaos.ts`、`pixwit-native` 调用 | 无头假通过、真实抓屏/热键被触发、不变量形同虚设 |
 | KB-16 | 平铺类渲染用固定像素步长/固定数量上限，不量测实际绘制尺寸 | 水印平铺、图章、网格标注、GDI 文字 | 大图只铺一角、文字互相重叠、密度随分辨率突变 |
+| KB-17 | 浮层视口用硬编码分辨率常量/估算尺寸，不与显示器和实测尺寸对齐 | 选区工具条、二级样式条、OCR 卡片、裁剪换算 | 工具条跑到屏幕外、右缘被裁、裁剪偏移 |
 
 ---
 
@@ -265,6 +266,21 @@
   - 无 GDI 的平台/量测失败要有纯函数回退估算，并让布局计算可单测。
 - **回归防护**：`test_watermark_layout_spans_canvas_without_overlap`（同行/相邻行不重叠、四象限覆盖、数量随画布增长且 4K > 28、边缘留白不超过一步）、`test_watermark_font_size_scales_with_canvas`、`test_watermark_tiling_covers_full_canvas_with_translucent_tint`（Windows 真实 GDI：1920×1080 四象限都有覆盖像素、alpha 不被破坏、26% 不透明度不得刷成纯白）、`test_watermark_edge_cases`（空白文字/缓冲区不足报错、超长文字每行一列、极小画布仍铺一个、非法尺寸不出位置）、`test_add_watermark_annotation_ffi_preview_covers_canvas`（走真实 FFI：`LAST_CAPTURE` → 铺水印 → **解码**预览 PNG 字节断言 1:1 尺寸与四象限覆盖，并检查撤销栈压入的是原图）、`test_watermark_fault_injection_fallback_and_render_error`（线程级故障注入：量测失败必须回退 `estimate_text_extents` 并仍铺满四象限；渲染失败必须返回 Err 且不改动原图）。仅断言 `buf != before` 的旧测试无法发现漏铺/重叠。
 - **证据**：Issue [#51](https://github.com/Raing5Days/PixWit/issues/51)；分支 `fix/watermark-tiling-51`，`nsh check` 通过、`nsh test` 178/178、`cargo test --locked`（`app/ext/pixwit-native`）128/128；实机 `nsh run` 1200×600 截图铺水印由用户现场确认。
+
+### KB-17 选区浮层必须按实测视口与显示器逻辑 bounds 双向收敛
+
+- **典型现象**：`Alt+W` 框选完成后，标注工具条/二级样式条落到屏幕之外（贴右缘、下缘的选区尤其明显）；在 100% 缩放的 1920×1080 开发机上不容易发现，换到高缩放或逻辑分辨率更小的机器上必现。
+- **根因**（Issue [#55](https://github.com/Raing5Days/PixWit/issues/55)）：
+  1. `app/App.tsx` 的 `overlayBounds` 初值是硬编码 `{1920, 1080}`，浮动布局 `computeFloatingBarLayout` 只拿它当视口；首帧、`onLayout` 未回传、或平台把遮罩窗口开得比显示器更大时，视口就大于真实屏幕，工具条被算到屏幕外；
+  2. 打开遮罩前没有用 `findMonitorLogicalBounds()` 得到的显示器逻辑 bounds 预置视口，视口与真实屏幕是两套来源；
+  3. 二级样式条宽度是硬编码估算（`subBarW()` 252/340/420），没有像主工具条那样用 `onLayout` 实测，实际更宽时右缘越出屏幕。
+- **必须遵守**：
+  - 浮层视口统一走 `resolveOverlayViewport(实测根视图尺寸, 显示器逻辑 bounds)`（两者取交集，单侧缺失退回另一侧），工具条/二级条/OCR 卡片/裁剪换算共用同一个视口函数；
+  - 打开选区遮罩时立即用显示器逻辑 bounds 预置 `overlayBounds`，不让硬编码分辨率常量参与定位；
+  - 浮条与二级条的宽高都来自 `onLayout` 实测；切换标注工具时重置上一个工具的实测宽度，避免跨工具复用；
+  - NSH Windows 的 `displays()` 与 `onLayout` 都是 points（`crates/nsh-platform-windows/src/window_state/screens.rs`），物理像素只出现在 `freeze_screen` 的 `originX/Y/width/height`，换算必须显式做（见 C-17）。
+- **回归防护**：`resolveOverlayViewport caps the stale 1920x1080 placeholder by real monitor bounds`、`floating bars stay on screen for a 200% scaled single display (1280x800 points)`（后者含“修复前会越界”的对照断言，避免只测 happy path）。
+- **证据**：Issue [#55](https://github.com/Raing5Days/PixWit/issues/55)；本机环境实测 2560×1600 @200%（`HKCU:\Control Panel\Desktop\WindowMetrics\AppliedDPI = 192`，显示器逻辑 bounds 1280×800，`freeze_screen 2560x1600`）；`nsh check` 通过、`nsh test` 180/180；实机落点可用 `%LOCALAPPDATA%\PixWit\viewer_launch.log` 的 `overlay_bar_layout` 行核对（含显示器 bounds、视口、选区、主条与二级条落点）。
 
 ## 4. 维护规则
 
