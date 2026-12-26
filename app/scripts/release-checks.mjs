@@ -39,16 +39,25 @@ export function readReleaseBase(root, file = process.env.PIXWIT_RELEASE_BASE) {
     const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim();
     const tags = git('tag', '--list', 'v*', '--sort=-version:refname')
       .split(/\r?\n/)
-      .filter(Boolean);
-    const stableTag = tags.find(name => stable.test(name.slice(1)));
-    const tag = stableTag || tags.find(name => nshTag.test(name));
-    if (!tag) throw new Error('没有找到 vX.Y.Z 或 vX.Y.Z-nsh.N 标签');
-    const meta = JSON.parse(git('show', `refs/tags/${tag}:app/nsh.json`));
-    const expectedVersion = tag.slice(1).split('-')[0];
-    if (meta?.version !== expectedVersion) {
-      throw new Error(`${tag} 与标签内 app/nsh.json 版本 ${meta?.version} 不一致`);
+      .filter(name => stable.test(name.slice(1)) || nshTag.test(name));
+    if (!tags.length) throw new Error('没有找到 vX.Y.Z 或 vX.Y.Z-nsh.N 标签');
+    // Older upstream tags (e.g. v1.22.3) predate the NSH fork and have no app/nsh.json;
+    // walk newest first and use the newest tag that actually carries a matching manifest.
+    let lastError;
+    for (const tag of tags) {
+      try {
+        const meta = JSON.parse(git('show', `refs/tags/${tag}:app/nsh.json`));
+        const expectedVersion = tag.slice(1).split('-')[0];
+        if (meta?.version !== expectedVersion) {
+          lastError = new Error(`${tag} 与标签内 app/nsh.json 版本 ${meta?.version} 不一致`);
+          continue;
+        }
+        return meta;
+      } catch (error) {
+        lastError = error;
+      }
     }
-    return meta;
+    throw lastError ?? new Error('没有找到含 app/nsh.json 的发布标签');
   } catch (error) {
     throw new Error(`无法读取发布基线：${error.message}。请同步标签；无 Git 时用 PIXWIT_RELEASE_BASE 指定上一发布标签的 app/nsh.json。`);
   }
