@@ -1,7 +1,7 @@
 # PixWit 本地研发知识库
 
 > 适用范围：`D:\Proj\PixWit_2开`（`perf/optimization` 及后续分支）。
-> 配套硬约束见 [CONSTRAINTS.md](CONSTRAINTS.md)，术语速查见 [GLOSSARY.md](GLOSSARY.md)，NSH 平台细节见 [NSH_KNOWLEDGE_BASE.md](https://github.com/Raing5Days/PixWit/blob/perf/optimization/docs/NSH_KNOWLEDGE_BASE.md)，任务状态与验收记录统一见 [GitHub Issues](https://github.com/Raing5Days/PixWit/issues)。
+> 配套硬约束见 [CONSTRAINTS.md](CONSTRAINTS.md)，领域词汇见 [GLOSSARY.md](../GLOSSARY.md)，工程速查（编号、命令、坐标与日志字段）见 [WORKFLOW_REFERENCE.md](WORKFLOW_REFERENCE.md)，NSH 平台细节见 [NSH_KNOWLEDGE_BASE.md](https://github.com/Raing5Days/PixWit/blob/perf/optimization/docs/NSH_KNOWLEDGE_BASE.md)，任务状态与验收记录统一见 [GitHub Issues](https://github.com/Raing5Days/PixWit/issues)。
 > 最近更新于 2026-12-26。
 
 ## 1. 使用方式
@@ -9,7 +9,7 @@
 1. **修 Issue / 提 PR 前**：先按关键词搜索本文件和 `CONSTRAINTS.md`，确认是否命中已有缺陷模式或硬约束。
 2. **定位完成后**：判断根因是否能归入已有条目；若是新类型，新增 `KB-xx` 条目，不要只写一次性补丁说明。
 3. **修复完成后**：
-   - 在 PR 中注明命中的 `KB-xx` / 约束条目（编号或名称均可，名称见 [GLOSSARY.md](GLOSSARY.md)）；
+   - 在 PR 中注明命中的 `KB-xx` / 约束条目（编号或名称均可，速查见 [WORKFLOW_REFERENCE.md](WORKFLOW_REFERENCE.md)）；
    - 补充可复现该根因的回归测试（纯函数或状态机测试优先）；
    - 实机可见行为必须给出用户实机验收步骤，无头测试通过不能替代实机验收；
    - 如果一条新约束能防止同类问题再次发生，同步写入 `CONSTRAINTS.md`，而不是只留在聊天记录里。
