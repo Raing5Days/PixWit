@@ -1,10 +1,14 @@
 {
   "name": "PixWit",
   "id": "io.github.raing5days.pixwit",
-  "version": "2.1.8",
-  "build": 3,
+  "version": "2.1.9",
+  "build": 4,
   "singleInstance": true,
   "icon": "assets/icon.png",
+  "updater": {
+    "github": "Raing5Days/PixWit",
+    "publicKey": "jD8NcyPnVZ/nA4n77v1RPf2Q/0h1zmeuXjvoHF0Mi3E="
+  },
   "capabilities": {
     "application": true,
     "clipboard": true,

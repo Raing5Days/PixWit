@@ -2,10 +2,10 @@
 
 PixWit 是面向 Windows 的截图、录屏与高性能媒体查看器。当前仓库是上游 GPL-3.0 项目的 NSH 混合架构分支：界面使用 TSX，原生能力由 Rust `pixwit-native` 实现，旧 Qt6/C++ 实现已从当前分支代码中移除。
 
-- **当前版本**：`v2.1.8-nsh.3`
+- **当前版本**：`v2.1.9-nsh.4`
 - **开发分支**：`perf/optimization`
-- **下载（Windows x64 便携包）**：[PixWit-v2.1.8-nsh.3-windows-x64.zip](https://github.com/Raing5Days/PixWit/releases/download/v2.1.8-nsh.3/PixWit-v2.1.8-nsh.3-windows-x64.zip)
-- **发布与更新日志**：[GitHub Releases](https://github.com/Raing5Days/PixWit/releases/tag/v2.1.8-nsh.3)
+- **下载（Windows x64 便携包）**：[PixWit-2.1.9-windows-x64.zip](https://github.com/Raing5Days/PixWit/releases/download/v2.1.9-nsh.4/PixWit-2.1.9-windows-x64.zip)
+- **发布与更新日志**：[GitHub Releases](https://github.com/Raing5Days/PixWit/releases/tag/v2.1.9-nsh.4)
 - 缺陷、需求与优化进度统一在 [GitHub Issues](https://github.com/Raing5Days/PixWit/issues) 跟踪
 - **研发知识库 / 约束库**：[docs/KNOWLEDGE_BASE.md](docs/KNOWLEDGE_BASE.md)（缺陷模式与回归防护）、[docs/CONSTRAINTS.md](docs/CONSTRAINTS.md)（硬约束与 PR 检查单）
 - **术语表**：[GLOSSARY.md](GLOSSARY.md)（遮罩、选区、主工具条、贴图、查看器等本项目的领域词汇）；**工程速查**：[docs/WORKFLOW_REFERENCE.md](docs/WORKFLOW_REFERENCE.md)（`KB-xx`/`C-xx` 代号、`nsh` 命令、坐标与日志字段）

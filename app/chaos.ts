@@ -94,6 +94,7 @@ const nativeStubs = {
     });
   },
   "PixWitCore.listVisibleWindows": (): string => "[]",
+  "PixWitCore.focusUpdateWindow": (): boolean => false,
   "PixWitCore.logViewerEvent": (): boolean => {
     stubCalls.logViewerEvent++;
     return true;
