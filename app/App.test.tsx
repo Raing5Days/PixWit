@@ -13,6 +13,7 @@ import {
   hitTestSelection,
   mapStickyCropToPixels,
   pickControlHoverRect,
+  resolveOverlayViewport,
   sameControlHover,
   shouldRefreshControlProbe,
   shouldSkipControlProbe,
@@ -361,6 +362,74 @@ test("floating toolbar uses measured width and wrapped height within viewport ma
       expect(layout.subTop + 34 + 6).toBeLessThanOrEqual(layout.mainTop);
     }
   }
+});
+
+test("resolveOverlayViewport caps the stale 1920x1080 placeholder by real monitor bounds", () => {
+  // 2560x1600 @200% 单屏实测环境：逻辑屏幕只有 1280x800 points。
+  expect(resolveOverlayViewport({ width: 1920, height: 1080 }, { width: 1280, height: 800 })).toEqual({
+    width: 1280,
+    height: 800,
+  });
+  // 布局已回传且小于显示器（例如遮罩只覆盖任务栏之上的可用区）时保留实测值。
+  expect(resolveOverlayViewport({ width: 1280, height: 752 }, { width: 1280, height: 800 })).toEqual({
+    width: 1280,
+    height: 752,
+  });
+  // 无头/显示器未知（monitor 为 0）时退回实测值；两侧都缺时保留 1x1 安全框。
+  expect(resolveOverlayViewport({ width: 1024, height: 768 }, { width: 0, height: 0 })).toEqual({
+    width: 1024,
+    height: 768,
+  });
+  expect(resolveOverlayViewport({ width: 0, height: 0 }, { width: 1280, height: 800 })).toEqual({
+    width: 1280,
+    height: 800,
+  });
+  expect(resolveOverlayViewport({ width: 0, height: 0 }, { width: 0, height: 0 })).toEqual({
+    width: 1,
+    height: 1,
+  });
+  expect(
+    resolveOverlayViewport({ width: Number.NaN, height: -5 }, { width: 1280, height: 800 }),
+  ).toEqual({ width: 1280, height: 800 });
+});
+
+test("floating bars stay on screen for a 200% scaled single display (1280x800 points)", () => {
+  const monitor = { width: 1280, height: 800 };
+  const sel: Rect = { x: 900, y: 560, w: 360, h: 220 };
+  const bar = { width: 890, height: 40 };
+  const subBar = { width: 347, height: 34 };
+
+  // 修复前：视口停在 1920x1080 兜底值，工具条被放到 800 points 的屏幕外。
+  const stale = computeFloatingBarLayout(
+    sel,
+    1920,
+    1080,
+    bar.width,
+    bar.height,
+    subBar.width,
+    subBar.height,
+    true,
+  );
+  expect(stale.mainTop + bar.height).toBeGreaterThan(monitor.height);
+
+  // 修复后：视口收敛到真实屏幕，主条与二级条都完整落在屏内。
+  const view = resolveOverlayViewport({ width: 1920, height: 1080 }, monitor);
+  const layout = computeFloatingBarLayout(
+    sel,
+    view.width,
+    view.height,
+    bar.width,
+    bar.height,
+    subBar.width,
+    subBar.height,
+    true,
+  );
+  expect(layout.mainLeft).toBeGreaterThanOrEqual(8);
+  expect(layout.mainLeft + bar.width).toBeLessThanOrEqual(view.width - 8);
+  expect(layout.mainTop).toBeGreaterThanOrEqual(8);
+  expect(layout.mainTop + bar.height).toBeLessThanOrEqual(view.height - 8);
+  expect(layout.subLeft + subBar.width).toBeLessThanOrEqual(view.width - 8);
+  expect(layout.subTop + subBar.height).toBeLessThanOrEqual(view.height - 8);
 });
 
 test("findWindowRectAtPoint maps DWM physical coords to overlay coords and skips full-desktop shell", () => {
