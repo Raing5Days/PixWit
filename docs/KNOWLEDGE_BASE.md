@@ -2,7 +2,7 @@
 
 > 适用范围：`D:\Proj\PixWit_2开`（`perf/optimization` 及后续分支）。
 > 配套硬约束见 [CONSTRAINTS.md](CONSTRAINTS.md)，领域词汇见 [GLOSSARY.md](../GLOSSARY.md)，工程速查（编号、命令、坐标与日志字段）见 [WORKFLOW_REFERENCE.md](WORKFLOW_REFERENCE.md)，NSH 平台细节见 [NSH_KNOWLEDGE_BASE.md](https://github.com/Raing5Days/PixWit/blob/perf/optimization/docs/NSH_KNOWLEDGE_BASE.md)，任务状态与验收记录统一见 [GitHub Issues](https://github.com/Raing5Days/PixWit/issues)。
-> 最近更新于 2026-12-26。
+> 最近更新于 2026-12-27。
 
 ## 1. 使用方式
 
@@ -36,6 +36,7 @@
 | KB-15 | 混沌测试用放宽探针/oracle 或触发真实副作用来换取"全绿" | `nsh-chaos.toml`、`chaos.ts`、`pixwit-native` 调用 | 无头假通过、真实抓屏/热键被触发、不变量形同虚设 |
 | KB-16 | 平铺类渲染用固定像素步长/固定数量上限，不量测实际绘制尺寸 | 水印平铺、图章、网格标注、GDI 文字 | 大图只铺一角、文字互相重叠、密度随分辨率突变 |
 | KB-17 | 浮层视口用硬编码分辨率常量/估算尺寸，不与显示器和实测尺寸对齐 | 选区工具条、二级样式条、OCR 卡片、裁剪换算 | 工具条跑到屏幕外、右缘被裁、裁剪偏移 |
+| KB-18 | 把 `nsh test` 原生模块函数桩当同步返回值使用 | `updates.ts` 等调用 `PixWitCore` 同步导出的前端代码 | 桩函数返回 Promise（恒真），走错分支且无头测试超时 |
 
 ---
 
@@ -282,6 +283,17 @@
   - 诊断日志（`overlay_bar_layout`）必须打印**实际参与定位的有效尺寸**（`effectiveSubBarWidth/Height`：实测优先、未实测退回估算），并在二级条 `onLayout` 实测完成后补打一次点；直接打原始 `subBarSize()` 会输出 0 宽度，落点不受视口约束，日志看起来像"仍在越界"，无法作为验收证据。
 - **回归防护**：`resolveOverlayViewport caps the stale 1920x1080 placeholder by real monitor bounds`、`floating bars stay on screen for a 200% scaled single display (1280x800 points)`（后者含“修复前会越界”的对照断言，避免只测 happy path）。
 - **证据**：Issue [#55](https://github.com/Raing5Days/PixWit/issues/55)；本机环境实测 2560×1600 @200%（`HKCU:\Control Panel\Desktop\WindowMetrics\AppliedDPI = 192`，显示器逻辑 bounds 1280×800，`freeze_screen 2560x1600`）；`nsh check` 通过、`nsh test` 180/180；实机落点可用 `%LOCALAPPDATA%\PixWit\viewer_launch.log` 的 `overlay_bar_layout` 行核对（含显示器 bounds、视口、选区、主条与二级条落点）。实机验收：`nsh run` 开发宿主下 `overlay_bar_layout` 共 19 条，全部为 `mon=0,0,1280x800 view=1280x800`；主条右缘最大 `x+w=1272`、下缘最大 `y+h=785`；二级条实测后（`subMeasured=1`）折线 `sub=923,691,349x34`、文字 `sub=882,691,390x34`，右缘均恰好收到 `1272=view-8`，下缘 `725≤792`（可见估算 340 比实测 349 偏窄 9px，实测回传后的二次定位是必要的）；用户目视确认工具条与二级条都不再超出屏幕。
+
+### KB-18 `nsh test` 原生模块函数桩返回 Promise，同步导出也必须 `await`
+
+- **典型现象**：无头测试里点击「检查更新」后按钮短暂变灰又恢复，既不发起请求也不显示任何状态；`app.waitUntil(() => check.calls() === 1)` 超时 5s，而实机逻辑看似正常。
+- **根因**：`nsh/test` 的 `modules` 桩把**函数**形式的替身包装成 Promise（即使真实导出同步返回 `bool`/`string`），见 `nsh/test` 的 `OpenOptions.modules` 说明。`Boolean(core.focusUpdateWindow())` 对 Promise 恒为 `true`，于是 `checkUpdate()` 在“已存在更新窗口”分支提前返回，测试桩里的 `() => false` 失效；`chaos.ts` 中返回 `false` 的 `PixWitCore.focusUpdateWindow` 桩同理。
+- **必须遵守**：
+  - 前端调用可被 `modules` 打桩的原生函数时，不要用 `Boolean(fn())` / `if (fn())` 直接判断同步返回值；要么 `await` 结果，要么显式区分 thenable；
+  - 桩若要提供同步常量值，传非函数值（`"PixWitCore.focusUpdateWindow": false`），但需要同时验证 true 分支时仍应使用函数桩并让调用方 `await`；
+  - 新增原生同步导出时同步检查所有无头测试/混沌桩的返回值语义。
+- **回归防护**：`updates.test.tsx` 6 组用例（含 `focusUpdateWindow` 返回 `false` 时发起请求、返回 `true` 时聚焦已有窗口且不发请求）；`chaos.ts` 保持 `focusUpdateWindow` 桩为 `false`。
+- **证据**：2026-12-27 更新签名配置验证时发现；`focusExistingUpdateWindow` 改为 `async` 并 `await core.focusUpdateWindow()`，`nsh test` 188/188、`nsh-chaos run app --seeds 100` 100/100。关联 C-20、C-26。
 
 ## 4. 维护规则
 

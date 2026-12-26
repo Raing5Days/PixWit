@@ -34,6 +34,7 @@ mod recording_clock;
 mod scroll_capture;
 mod theme_icon;
 mod ui_probe;
+mod updater;
 mod wasapi_audio;
 mod wgc_capture;
 
@@ -3143,6 +3144,11 @@ impl PixWitCore {
     /// Returns the app engine banner.
     pub fn version_info() -> String {
         "PixWit NSH v1.0.0 · Rust Win32 GDI + DWM + Direct2D".to_owned()
+    }
+
+    /// Focuses an existing NSH native Software Update window owned by this process.
+    pub fn focus_update_window() -> bool {
+        updater::focus_existing()
     }
 
     /// Enumerates visible top-level windows with accurate DWM bounds.

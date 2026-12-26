@@ -32,6 +32,7 @@ import {
   THEME_LIST,
   type ThemeMode,
 } from "./theme";
+import { appVersion, checkingUpdate, checkUpdate, updateError, updateStatus } from "./updates";
 
 interface SettingsPayload {
   historyDir: string;
@@ -397,6 +398,119 @@ function SettingRow(props: { title: string; desc: string; right: JSX.Element }) 
       </View>
     );
   })();
+}
+
+/** Isolated reactive section so update checks never rebuild the full SettingsWindow or reset Scroll. */
+function UpdateSection() {
+  return (
+    <View style={{ gap: 7 }}>
+      {(() => {
+        const S = getTheme();
+        const checking = checkingUpdate();
+        const version = appVersion();
+        const status = updateStatus();
+        const error = updateError();
+        return (
+          <View style={{ gap: 7 }}>
+            <Text style={{ color: S.textSection, fontSize: 11, fontWeight: "600", letterSpacing: 0.4, paddingLeft: 4 }}>
+              {t("settings.updates")}
+            </Text>
+            <View
+              style={{
+                backgroundColor: S.bgSurface,
+                borderRadius: 11,
+                borderCurve: "continuous",
+                borderWidth: 1,
+                borderColor: S.borderHairline,
+                padding: 16,
+                gap: 10,
+              }}
+            >
+              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+                <View style={{ flex: 1, gap: 2 }}>
+                  <Text style={{ color: S.textPrimary, fontSize: 13, fontWeight: "500" }}>{t("settings.updates.title")}</Text>
+                  <Text style={{ color: S.textSecondary, fontSize: 11.5, lineHeight: 16 }}>
+                    {t("settings.updates.desc")}
+                  </Text>
+                </View>
+                <Text testID="update-version" style={{ color: S.textSecondary, fontSize: 11.5 }}>
+                  {version ? `v${version}` : t("settings.updates.fallbackVersion")}
+                </Text>
+              </View>
+
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                <Button
+                  testID="settings-check-update"
+                  disabled={checking}
+                  onPress={() => {
+                    void checkUpdate();
+                  }}
+                  hoverStyle={{ backgroundColor: checking ? S.bgSubtle : S.accentHover }}
+                  activeStyle={{ backgroundColor: checking ? S.bgSubtle : S.accentActive }}
+                  style={{
+                    flex: 1,
+                    height: 32,
+                    borderRadius: 7,
+                    backgroundColor: checking ? S.bgSubtle : S.accentSolid,
+                    borderWidth: checking ? 1 : 0,
+                    borderColor: S.borderHairline,
+                    justifyContent: "center",
+                    alignItems: "center",
+                  }}
+                >
+                  <Text
+                    style={{
+                      color: checking ? S.textSecondary : S.textOnAccent,
+                      fontSize: 12,
+                      fontWeight: "600",
+                    }}
+                  >
+                    {checking ? t("settings.updates.checking") : t("settings.updates.check")}
+                  </Text>
+                </Button>
+              </View>
+
+              {!!status && (
+                <View
+                  testID="update-status"
+                  style={{
+                    paddingLeft: 10,
+                    paddingRight: 10,
+                    paddingTop: 7,
+                    paddingBottom: 7,
+                    borderRadius: 7,
+                    backgroundColor: S.bgWell,
+                    borderWidth: 1,
+                    borderColor: S.borderHairline,
+                  }}
+                >
+                  <Text style={{ color: S.textPrimary, fontSize: 11.5, lineHeight: 16 }}>{status}</Text>
+                </View>
+              )}
+
+              {!!error && (
+                <View
+                  testID="update-error"
+                  style={{
+                    paddingLeft: 10,
+                    paddingRight: 10,
+                    paddingTop: 7,
+                    paddingBottom: 7,
+                    borderRadius: 7,
+                    backgroundColor: S.dangerHoverBg,
+                  }}
+                >
+                  <Text role="alert" style={{ color: S.dangerText, fontSize: 11.5, lineHeight: 16 }}>
+                    {error}
+                  </Text>
+                </View>
+              )}
+            </View>
+          </View>
+        );
+      })()}
+    </View>
+  );
 }
 
 export function SettingsWindow() {
@@ -1403,6 +1517,9 @@ export function SettingsWindow() {
             ) : null}
           </View>
         </View>
+
+        {/* 分组六：应用更新 */}
+        <UpdateSection />
       </Scroll>
 
       {/* 底部状态条 */}
