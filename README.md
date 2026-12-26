@@ -61,6 +61,8 @@ nsh package --target windows
 
 发布整理脚本位于 `app/scripts/finalize-release.ps1`，详见 [app/README.md](app/README.md)。
 
+签名发布也可在 GitHub Actions 中执行：先在仓库 Secrets 配置 `PIXWIT_UPDATE_SECRET_B64`（`update.secret` 原始字节的 Base64，私钥不进仓库），再在默认分支手动运行 `Release Build` 工作流并填写尚未创建的标签（如 `v2.1.9-nsh.4`）。工作流会校验版本、运行无头测试、生成签名产物并创建 Latest Release，最后核对远端 `latest.json` 与本地一致。标签必须由工作流创建，不要在运行前手动打 tag。
+
 ## 当前范围与已知限制
 
 - 已实现录屏暂存与校验后原子落盘、自定义唯一全局截图快捷键、系统打印、调整尺寸/快速裁剪的预览后保存、旋转后复制、多段视频删减、异步波形/关键帧吸附、倍速调速、GIF 逐帧编辑、暗/浅/跟随系统主题及本地离线图像解读。透视校正已移除，部分界面尚未完整接入中英文切换。

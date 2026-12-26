@@ -1,0 +1,162 @@
+name: Release Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag, e.g. v2.1.9-nsh.4 (must not exist yet)'
+        required: true
+        type: string
+      title:
+        description: 'Release title (optional)'
+        required: false
+        default: ''
+        type: string
+      notes:
+        description: 'Release notes in Markdown (optional)'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build and publish Windows release
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Validate release inputs
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          if ($env:RELEASE_TAG -notmatch '^v\d+\.\d+\.\d+-nsh\.\d+$') {
+            throw "Invalid release tag: $env:RELEASE_TAG"
+          }
+          git fetch --tags --force
+          $existing = git tag --list $env:RELEASE_TAG
+          if ($existing) {
+            throw "Tag already exists: $env:RELEASE_TAG. Create the release before tagging."
+          }
+          $meta = Get-Content -Raw app/nsh.json | ConvertFrom-Json
+          $expected = "v$($meta.version)-nsh.$($meta.build)"
+          if ($env:RELEASE_TAG -ne $expected) {
+            throw "Tag $env:RELEASE_TAG does not match app/nsh.json ($expected)"
+          }
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.1
+      - name: Cache Rust builds
+        uses: Swatinem/rust-cache@v2
+        with:
+          # Reuse the same NSH build caches as the PR checks workflow.
+          prefix-key: v1-rust-nsh-0.11.0
+          workspaces: app/ext/pixwit-native
+          cache-directories: |
+            app/target
+            app/.nsh/rust
+            app/.nsh/rust-describe
+          cache-all-crates: true
+      - name: Install NSH 0.11.0
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'nsh-windows-x86_64.zip'
+          $destination = Join-Path $env:RUNNER_TEMP 'nsh-cli'
+          Invoke-WebRequest 'https://github.com/longbridge/nsh/releases/download/v0.11.0/nsh-windows-x86_64.zip' -OutFile $archive
+          $expectedHash = '3872f4cb9644823488c3324f5f98fb683cda577813d0f3163d3d110a228822f6'
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expectedHash) {
+            throw 'NSH archive checksum mismatch'
+          }
+          Expand-Archive $archive -DestinationPath $destination
+          Join-Path $destination 'nsh/bin' | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Install Inno Setup 6
+        run: choco install innosetup --no-progress -y
+      - name: Prepare update signing key
+        env:
+          UPDATE_SECRET_B64: ${{ secrets.PIXWIT_UPDATE_SECRET_B64 }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:UPDATE_SECRET_B64)) {
+            throw 'Missing repository secret PIXWIT_UPDATE_SECRET_B64 (base64 of update.secret)'
+          }
+          $key = Join-Path $env:RUNNER_TEMP 'pixwit-update.secret'
+          [IO.File]::WriteAllBytes($key, [Convert]::FromBase64String($env:UPDATE_SECRET_B64))
+          "PIXWIT_UPDATE_KEY=$key" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Prepare release notes
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+          RELEASE_NOTES: ${{ inputs.notes }}
+        run: |
+          $notes = Join-Path $env:RUNNER_TEMP 'release-notes.md'
+          if ([string]::IsNullOrWhiteSpace($env:RELEASE_NOTES)) {
+            [IO.File]::WriteAllText($notes, "PixWit $env:RELEASE_TAG`n")
+          } else {
+            [IO.File]::WriteAllText($notes, $env:RELEASE_NOTES)
+          }
+          "PIXWIT_RELEASE_NOTES=$notes" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Build signed release package
+        env:
+          PIXWIT_RELEASE_TAG: ${{ inputs.tag }}
+        run: node app/scripts/release-package.mjs
+      - name: Verify update manifest and archive
+        run: |
+          $meta = Get-Content -Raw app/nsh.json | ConvertFrom-Json
+          node app/scripts/release-package.mjs --verify app/package "app/package/PixWit-$($meta.version)-windows-x86_64.zip"
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          RELEASE_TITLE: ${{ inputs.title }}
+        run: |
+          $meta = Get-Content -Raw app/nsh.json | ConvertFrom-Json
+          $title = if ([string]::IsNullOrWhiteSpace($env:RELEASE_TITLE)) { "PixWit $env:RELEASE_TAG" } else { $env:RELEASE_TITLE }
+          $assets = @(
+            "app/package/PixWit-$($meta.version)-windows-x64.zip",
+            "app/package/PixWit-$($meta.version)-windows-x86_64.zip",
+            "app/package/PixWit-$($meta.version)-windows-x64-setup.exe",
+            "app/package/latest.json",
+            "app/package/latest.json.sig"
+          )
+          foreach ($asset in $assets) {
+            if (-not (Test-Path $asset)) { throw "Missing release asset: $asset" }
+          }
+          gh release create $env:RELEASE_TAG @assets --repo $env:GITHUB_REPOSITORY --title $title --notes-file $env:PIXWIT_RELEASE_NOTES --latest
+      - name: Verify published latest.json
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          $remote = Join-Path $env:RUNNER_TEMP 'remote-latest.json'
+          $remoteSig = "$remote.sig"
+          $latestUrl = "https://github.com/$env:GITHUB_REPOSITORY/releases/latest/download/latest.json"
+          $latestSigUrl = "https://github.com/$env:GITHUB_REPOSITORY/releases/latest/download/latest.json.sig"
+          $ok = $false
+          for ($attempt = 1; $attempt -le 6; $attempt++) {
+            try {
+              Invoke-WebRequest $latestUrl -OutFile $remote
+              Invoke-WebRequest $latestSigUrl -OutFile $remoteSig
+              if ((Get-FileHash $remote).Hash -eq (Get-FileHash app/package/latest.json).Hash -and
+                  (Get-FileHash $remoteSig).Hash -eq (Get-FileHash app/package/latest.json.sig).Hash) {
+                $ok = $true
+                break
+              }
+            } catch {
+              Write-Host "Attempt $attempt failed: $_"
+            }
+            Start-Sleep -Seconds 10
+          }
+          if (-not $ok) { throw 'Published latest.json/latest.json.sig does not match the built artifacts' }
