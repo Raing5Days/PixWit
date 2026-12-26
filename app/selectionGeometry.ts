@@ -165,6 +165,36 @@ export function applySelectionDrag(
   };
 }
 
+export interface ViewportSize {
+  width: number;
+  height: number;
+}
+
+/**
+ * The area the overlay's floating bars are allowed to live in: the root view
+ * size the layout reported, capped by the logical bounds of the monitor the
+ * freeze came from. Neither source alone is safe — before the first layout
+ * pass (or when a platform opens the overlay window larger than its monitor)
+ * the measured size is a placeholder such as 1920×1080, and trusting it places
+ * the toolbar off screen on smaller/scaled displays (e.g. 2560×1600 @200% ⇒
+ * 1280×800 points). Missing/zero sides fall back to the other source, and a
+ * total miss keeps a 1×1 box so the caller still clamps to its own margins.
+ */
+export function resolveOverlayViewport(measured: ViewportSize, monitor: ViewportSize): ViewportSize {
+  const pick = (a: number, b: number): number => {
+    const validA = Number.isFinite(a) && a > 0 ? a : 0;
+    const validB = Number.isFinite(b) && b > 0 ? b : 0;
+    if (validA > 0 && validB > 0) {
+      return Math.min(validA, validB);
+    }
+    return validA > 0 ? validA : validB > 0 ? validB : 1;
+  };
+  return {
+    width: pick(measured.width, monitor.width),
+    height: pick(measured.height, monitor.height),
+  };
+}
+
 export function computeFloatingBarLayout(
   r: Rect,
   maxW: number,

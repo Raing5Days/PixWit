@@ -43,6 +43,7 @@ import {
   hitTestSelection,
   mapStickyCropToPixels,
   pickControlHoverRect,
+  resolveOverlayViewport,
   sameControlHover,
   shouldRefreshControlProbe,
   shouldSkipControlProbe,
@@ -322,7 +323,17 @@ const hoverWindowRect = signal<Rect | null>(null);
 const hoverControlHover = signal<UiControlHover | null>(null);
 const selRect = signal<Rect>({ x: 0, y: 0, w: 0, h: 0 });
 const overlayBounds = signal<{ width: number; height: number }>({ width: 1920, height: 1080 });
+/** 冻结画面来源显示器的逻辑 bounds（points）。作为浮动工具条收敛的硬上界，
+ * 避免只信 `overlayBounds`（初值 1920×1080、布局未回传或窗口超出显示器时都会偏大）。 */
+const overlayMonitorBounds = signal<{ x: number; y: number; width: number; height: number }>({
+  x: 0,
+  y: 0,
+  width: 0,
+  height: 0,
+});
 const overlayScreenOrigin = signal<{ x: number; y: number }>({ x: 0, y: 0 });
+/** 二级样式条的实测尺寸（`onLayout`），供浮动布局收敛使用。 */
+const subBarSize = signal<{ width: number; height: number }>({ width: 0, height: 34 });
 const regionCommitted = signal<boolean>(false);
 
 const dragMode = signal<DragMode>("none");
@@ -711,6 +722,46 @@ function findMonitorLogicalBounds(physX: number, physY: number, physW: number, p
   return best.bounds;
 }
 
+/** 选区遮罩内所有浮层（标注工具条、二级样式条、OCR 卡片、裁剪换算）共用的视口。 */
+function overlayViewport(): { width: number; height: number } {
+  return resolveOverlayViewport(overlayBounds(), {
+    width: overlayMonitorBounds().width,
+    height: overlayMonitorBounds().height,
+  });
+}
+
+function resetSubBarMeasure() {
+  const cur = subBarSize();
+  if (cur.width !== 0) {
+    subBarSize.set({ width: 0, height: cur.height });
+  }
+}
+
+/** 实机核对用：把工具条实际落点写进 viewer_launch.log（无头/无原生模块时静默跳过）。 */
+function logOverlayBarLayout(barSize: { width: number; height: number }) {
+  try {
+    const view = overlayViewport();
+    const mon = overlayMonitorBounds();
+    const sel = selRect();
+    const sub = subBarSize();
+    const layout = computeFloatingBarLayout(
+      sel,
+      view.width,
+      view.height,
+      barSize.width,
+      barSize.height,
+      sub.width,
+      sub.height,
+      activeTool() !== "none",
+    );
+    PixWitCore.logViewerEvent(
+      `overlay_bar_layout mon=${Math.round(mon.x)},${Math.round(mon.y)},${Math.round(mon.width)}x${Math.round(mon.height)} view=${Math.round(view.width)}x${Math.round(view.height)} sel=${Math.round(sel.x)},${Math.round(sel.y)},${Math.round(sel.w)}x${Math.round(sel.h)} bar=${layout.mainLeft},${layout.mainTop},${Math.round(barSize.width)}x${Math.round(barSize.height)} sub=${layout.subLeft},${layout.subTop},${Math.round(sub.width)}x${Math.round(sub.height)}`,
+    );
+  } catch {
+    // 日志失败不得影响遮罩交互
+  }
+}
+
 function hideCapsule() {
   if (!isAvailable) return;
   Window.get("main")?.hide();
@@ -760,6 +811,7 @@ function clearOverlayFrontendState() {
   undoDepth.set(0);
   freehandPoints.set([]);
   polylinePoints.set([]);
+  resetSubBarMeasure();
 }
 
 function openStickyNoteWindow(x: number, y: number, width: number, height: number, errorHint: string) {
@@ -857,6 +909,16 @@ function executeFreezeAndOpenOverlay(preselectFullScreen = false) {
   isAnnotDragging.set(false);
 
   const mb = findMonitorLogicalBounds(res.originX, res.originY, res.width, res.height);
+
+  // 视口先按显示器逻辑 bounds 预置：首帧/布局未回传时工具条不再用 1920×1080 兜底常量定位。
+  overlayMonitorBounds.set({
+    x: mb.origin.x,
+    y: mb.origin.y,
+    width: mb.size.width,
+    height: mb.size.height,
+  });
+  overlayBounds.set({ width: mb.size.width, height: mb.size.height });
+
   if (preselectFullScreen) {
     selRect.set({ x: 0, y: 0, w: mb.size.width, h: mb.size.height });
     overlayStage.set("selected");
@@ -912,9 +974,9 @@ function ensureRegionCommitted(): boolean {
   if (r.w < 4 || r.h < 4) {
     return false;
   }
-  const ob = overlayBounds();
-  const sx = ob.width > 0 ? frozenWidth() / ob.width : 1;
-  const sy = ob.height > 0 ? frozenHeight() / ob.height : 1;
+  const view = overlayViewport();
+  const sx = view.width > 0 ? frozenWidth() / view.width : 1;
+  const sy = view.height > 0 ? frozenHeight() / view.height : 1;
   const cropX = frozenOriginX() + Math.round(r.x * sx);
   const cropY = frozenOriginY() + Math.round(r.y * sy);
   const cropW = Math.max(8, Math.round(r.w * sx));
@@ -948,6 +1010,8 @@ function handleToggleTool(tool: ToolId) {
     commitPolyline();
   }
   polylinePoints.set([]);
+  // 换工具后二级条内容不同：先丢弃上一个工具的实测宽度，用该工具的宽度估算过渡到新一次 onLayout。
+  resetSubBarMeasure();
   if (activeTool() === tool) {
     activeTool.set("none");
     return;
@@ -1486,9 +1550,9 @@ function startFullscreenRecording(scope: "cursor" | "virtual" = "cursor") {
 
 function handleOverlayRecord() {
   const r = selRect();
-  const ob = overlayBounds();
-  const sx = ob.width > 0 ? frozenWidth() / ob.width : 1;
-  const sy = ob.height > 0 ? frozenHeight() / ob.height : 1;
+  const view = overlayViewport();
+  const sx = view.width > 0 ? frozenWidth() / view.width : 1;
+  const sy = view.height > 0 ? frozenHeight() / view.height : 1;
   const rx = frozenOriginX() + Math.round(r.x * sx);
   const ry = frozenOriginY() + Math.round(r.y * sy);
   const rw = Math.max(32, Math.round(r.w * sx));
@@ -1611,10 +1675,10 @@ function startScrollCaptureFlow(
 
 function handleOverlayScroll() {
   const r = selRect();
-  const ob = overlayBounds();
+  const view = overlayViewport();
   const origin = overlayScreenOrigin();
-  const sx = ob.width > 0 ? frozenWidth() / ob.width : 1;
-  const sy = ob.height > 0 ? frozenHeight() / ob.height : 1;
+  const sx = view.width > 0 ? frozenWidth() / view.width : 1;
+  const sy = view.height > 0 ? frozenHeight() / view.height : 1;
   const rx = frozenOriginX() + Math.round(r.x * sx);
   const ry = frozenOriginY() + Math.round(r.y * sy);
   const rw = Math.max(48, Math.round(r.w * sx));
@@ -2303,30 +2367,41 @@ function RegionSelectorOverlay() {
   };
   const r = () => selRect();
   const ob = () => overlayBounds();
+  /** 浮动工具条/二级条/OCR 卡片的可用视口：实测根视图尺寸与显示器逻辑 bounds 取交集。 */
+  const vp = () => overlayViewport();
   const showToolbar = () => stage() === "selected" && r().w >= 12 && r().h >= 12;
   const subBarW = () => {
+    const measured = subBarSize().width;
+    if (measured > 0) return measured;
     const t = activeTool();
     if (t === "text" || t === "watermark") return 420;
     if (t === "polyline") return 340;
     return 252;
   };
-  const barLayout = () =>
-    computeFloatingBarLayout(
+  const subBarH = () => {
+    const measured = subBarSize().height;
+    return measured > 0 ? measured : 34;
+  };
+  const barLayout = () => {
+    const view = vp();
+    return computeFloatingBarLayout(
       r(),
-      ob().width,
-      ob().height,
+      view.width,
+      view.height,
       toolbarSize().width,
       toolbarSize().height,
       subBarW(),
-      34,
+      subBarH(),
       activeTool() !== "none",
     );
+  };
 
   const sizePillText = () => {
     const cur = activeSelection();
     if (!cur) return "";
-    const sx = ob().width > 0 ? frozenWidth() / ob().width : 1;
-    const sy = ob().height > 0 ? frozenHeight() / ob().height : 1;
+    const view = vp();
+    const sx = view.width > 0 ? frozenWidth() / view.width : 1;
+    const sy = view.height > 0 ? frozenHeight() / view.height : 1;
     return `${Math.round(cur.w * sx)} × ${Math.round(cur.h * sy)}`;
   };
 
@@ -2998,6 +3073,7 @@ function RegionSelectorOverlay() {
               const prev = toolbarSize();
               if (next.width !== prev.width || next.height !== prev.height) {
                 toolbarSize.set({ width: next.width, height: next.height });
+                logOverlayBarLayout({ width: next.width, height: next.height });
               }
             }}
             style={{
@@ -3005,7 +3081,7 @@ function RegionSelectorOverlay() {
               left: barLayout().mainLeft,
               top: barLayout().mainTop,
               minHeight: 40,
-              maxWidth: Math.max(0, ob().width - 16),
+              maxWidth: Math.max(0, vp().width - 16),
               backgroundColor: T.glassToolbar,
               borderRadius: 10,
               borderCurve: "continuous",
@@ -3264,8 +3340,8 @@ function RegionSelectorOverlay() {
             <View
               style={{
                 position: "absolute",
-                left: Math.max(16, Math.min(ob().width - 356, r().x)),
-                top: Math.max(16, Math.min(ob().height - 220, r().y + 8)),
+                left: Math.max(16, Math.min(vp().width - 356, r().x)),
+                top: Math.max(16, Math.min(vp().height - 220, r().y + 8)),
                 width: 340,
                 maxHeight: 280,
                 backgroundColor: T.glassToolbar,
@@ -3321,6 +3397,13 @@ function RegionSelectorOverlay() {
           {/* 渐进式样式二级浮条（选中标注工具后出现） */}
           {activeTool() !== "none" ? (
             <View
+              onLayout={(e) => {
+                const next = e.bounds.size;
+                const prev = subBarSize();
+                if (next.width !== prev.width || next.height !== prev.height) {
+                  subBarSize.set({ width: next.width, height: next.height });
+                }
+              }}
               style={{
                 position: "absolute",
                 left: barLayout().subLeft,
