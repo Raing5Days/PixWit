@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash, generateKeyPairSync, sign } from 'node:crypto';
-import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -46,6 +47,24 @@ test('exported source needs an explicit, readable baseline', t => {
   assert.throws(() => readReleaseBase(dir, file), /无法读取发布基线/);
   writeFileSync(file, '\uFEFF' + JSON.stringify(base));
   assert.deepEqual(readReleaseBase(dir, file), base);
+});
+
+test('git baseline skips older upstream tags that predate app/nsh.json', t => {
+  const dir = temp(t);
+  const git = (...args) => execFileSync('git', args, { cwd: dir, encoding: 'utf8' });
+  git('init', '-q');
+  git('config', 'user.email', 'test@example.com');
+  git('config', 'user.name', 'Test');
+  writeFileSync(join(dir, 'README.md'), 'old upstream\n');
+  git('add', 'README.md');
+  git('commit', '-q', '-m', 'upstream');
+  git('tag', 'v1.22.3');
+  mkdirSync(join(dir, 'app'), { recursive: true });
+  writeFileSync(join(dir, 'app', 'nsh.json'), JSON.stringify(base));
+  git('add', 'app/nsh.json');
+  git('commit', '-q', '-m', 'nsh release');
+  git('tag', 'v2.1.8-nsh.3');
+  assert.deepEqual(readReleaseBase(dir), base);
 });
 
 const zip = updateArchiveName(version);
