@@ -737,25 +737,52 @@ function resetSubBarMeasure() {
   }
 }
 
-/** 实机核对用：把工具条实际落点写进 viewer_launch.log（无头/无原生模块时静默跳过）。 */
+/**
+ * 二级样式条在 `onLayout` 实测完成之前的宽度估算（宁可略宽，不可偏窄）。
+ * 渲染与诊断日志共用同一份估算，保证日志反映的是真正用于定位的尺寸。
+ */
+function estimateSubBarWidth(tool: ToolId) {
+  if (tool === "text" || tool === "watermark") return 420;
+  if (tool === "polyline") return 340;
+  return 252;
+}
+
+/** 定位用的二级条宽度：优先实测，未实测时退回估算。 */
+function effectiveSubBarWidth() {
+  const measured = subBarSize().width;
+  return measured > 0 ? measured : estimateSubBarWidth(activeTool());
+}
+
+/** 定位用的二级条高度：优先实测，未实测时退回 34。 */
+function effectiveSubBarHeight() {
+  const measured = subBarSize().height;
+  return measured > 0 ? measured : 34;
+}
+
+/**
+ * 实机核对用：把工具条/二级条的**实际渲染落点**写进 viewer_launch.log（无头/无原生模块时静默跳过）。
+ * 必须用 effectiveSubBar* 而不是 subBarSize()，否则二级条未实测时会打出 0 宽度、
+ * 落点也就不受视口约束，日志无法证明二级条被收敛。
+ */
 function logOverlayBarLayout(barSize: { width: number; height: number }) {
   try {
     const view = overlayViewport();
     const mon = overlayMonitorBounds();
     const sel = selRect();
-    const sub = subBarSize();
+    const subW = effectiveSubBarWidth();
+    const subH = effectiveSubBarHeight();
     const layout = computeFloatingBarLayout(
       sel,
       view.width,
       view.height,
       barSize.width,
       barSize.height,
-      sub.width,
-      sub.height,
+      subW,
+      subH,
       activeTool() !== "none",
     );
     PixWitCore.logViewerEvent(
-      `overlay_bar_layout mon=${Math.round(mon.x)},${Math.round(mon.y)},${Math.round(mon.width)}x${Math.round(mon.height)} view=${Math.round(view.width)}x${Math.round(view.height)} sel=${Math.round(sel.x)},${Math.round(sel.y)},${Math.round(sel.w)}x${Math.round(sel.h)} bar=${layout.mainLeft},${layout.mainTop},${Math.round(barSize.width)}x${Math.round(barSize.height)} sub=${layout.subLeft},${layout.subTop},${Math.round(sub.width)}x${Math.round(sub.height)}`,
+      `overlay_bar_layout mon=${Math.round(mon.x)},${Math.round(mon.y)},${Math.round(mon.width)}x${Math.round(mon.height)} view=${Math.round(view.width)}x${Math.round(view.height)} sel=${Math.round(sel.x)},${Math.round(sel.y)},${Math.round(sel.w)}x${Math.round(sel.h)} bar=${layout.mainLeft},${layout.mainTop},${Math.round(barSize.width)}x${Math.round(barSize.height)} sub=${layout.subLeft},${layout.subTop},${Math.round(subW)}x${Math.round(subH)} subMeasured=${subBarSize().width > 0 ? 1 : 0}`,
     );
   } catch {
     // 日志失败不得影响遮罩交互
@@ -2370,18 +2397,8 @@ function RegionSelectorOverlay() {
   /** 浮动工具条/二级条/OCR 卡片的可用视口：实测根视图尺寸与显示器逻辑 bounds 取交集。 */
   const vp = () => overlayViewport();
   const showToolbar = () => stage() === "selected" && r().w >= 12 && r().h >= 12;
-  const subBarW = () => {
-    const measured = subBarSize().width;
-    if (measured > 0) return measured;
-    const t = activeTool();
-    if (t === "text" || t === "watermark") return 420;
-    if (t === "polyline") return 340;
-    return 252;
-  };
-  const subBarH = () => {
-    const measured = subBarSize().height;
-    return measured > 0 ? measured : 34;
-  };
+  const subBarW = () => effectiveSubBarWidth();
+  const subBarH = () => effectiveSubBarHeight();
   const barLayout = () => {
     const view = vp();
     return computeFloatingBarLayout(
@@ -3402,6 +3419,8 @@ function RegionSelectorOverlay() {
                 const prev = subBarSize();
                 if (next.width !== prev.width || next.height !== prev.height) {
                   subBarSize.set({ width: next.width, height: next.height });
+                  // 实测值会改变二级条落点：补一次打点，日志才是真正渲染出来的布局。
+                  logOverlayBarLayout(toolbarSize());
                 }
               }}
               style={{
