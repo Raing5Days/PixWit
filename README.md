@@ -12,7 +12,7 @@ PixWit 是面向 Windows 的截图、录屏与高性能媒体查看器。当前�
 - **完整使用手册**：[docs/USER_GUIDE.md](docs/USER_GUIDE.md)
 - **许可证**：[GPL-3.0](LICENSE)（保留上游 `yun-cun-li/PixWit` 的开源归属）
 
-> 下载包 SHA-256：`84ff620d5ba1c694096005e045ebf8da07daa83c58affd2053be4e0b4f11d7da`
+> 下载包 SHA-256：`c770830d0a9aeffaa720ec80153f107048ea8bbb5c5d858876610613baa9e302`
 
 ## 功能概览
 
