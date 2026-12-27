@@ -734,12 +734,33 @@ impl Default for AppSettings {
     }
 }
 
+static SETTINGS_CACHE: OnceLock<Mutex<Option<(PathBuf, AppSettings)>>> = OnceLock::new();
+
+fn settings_cache() -> &'static Mutex<Option<(PathBuf, AppSettings)>> {
+    SETTINGS_CACHE.get_or_init(|| Mutex::new(None))
+}
+
 fn settings_file_path() -> PathBuf {
     gallery::app_data_dir().join("settings.json")
 }
 
+fn load_cached_app_settings() -> AppSettings {
+    let path = settings_file_path();
+    if let Ok(guard) = settings_cache().lock()
+        && let Some((cached_path, cached_settings)) = guard.as_ref()
+        && *cached_path == path
+    {
+        return cached_settings.clone();
+    }
+    let loaded = load_app_settings_from_path(&path);
+    if let Ok(mut guard) = settings_cache().lock() {
+        *guard = Some((path, loaded.clone()));
+    }
+    loaded
+}
+
 pub fn load_saved_theme_id() -> String {
-    load_app_settings_from_path(&settings_file_path()).theme_id
+    load_cached_app_settings().theme_id
 }
 
 fn default_history_dir() -> PathBuf {
@@ -782,11 +803,17 @@ pub fn save_app_settings_to_path(path: &Path, settings: &AppSettings) -> Result<
         locale: normalize_locale(&settings.locale),
     };
     let json = serde_json::to_string_pretty(&normalized).map_err(|e| format!("序列化设置失败: {e}"))?;
-    fs::write(path, json).map_err(|e| format!("写入设置失败: {e}"))
+    fs::write(path, json).map_err(|e| format!("写入设置失败: {e}"))?;
+    if path == settings_file_path()
+        && let Ok(mut guard) = settings_cache().lock()
+    {
+        *guard = Some((path.to_path_buf(), normalized));
+    }
+    Ok(())
 }
 
 fn history_dir() -> PathBuf {
-    let s = load_app_settings_from_path(&settings_file_path());
+    let s = load_cached_app_settings();
     if !s.history_dir.is_empty() {
         return PathBuf::from(s.history_dir);
     }
@@ -833,6 +860,68 @@ pub fn base64_encode(input: &[u8]) -> String {
 pub(crate) fn encode_preview_data_url(width: i32, height: i32, bgra_bottom_up: &[u8]) -> Result<String, String> {
     let png_bytes = encode_bgra_bottom_up_to_png(width as u32, height as u32, bgra_bottom_up)?;
     Ok(format!("data:image/png;base64,{}", base64_encode(&png_bytes)))
+}
+
+/// Encodes a bottom-up 32-bit BGRA Win32 DIB directly into an uncompressed BMP data URL
+/// with a 54-byte header (zero row flip, zero compression, ideal for tiny pixel-exact previews
+/// such as the 88x88 color-picker loupe).
+pub fn encode_bgra_bottom_up_to_bmp_data_url(
+    width: i32,
+    height: i32,
+    bgra_bottom_up: &[u8],
+) -> Result<String, String> {
+    if width <= 0 || height <= 0 {
+        return Err("Invalid image dimensions".to_owned());
+    }
+    let pixel_bytes = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| "Image dimensions overflow".to_owned())?;
+    if bgra_bottom_up.len() < pixel_bytes {
+        return Err("Insufficient BGRA buffer length".to_owned());
+    }
+    let file_size = 54u32
+        .checked_add(u32::try_from(pixel_bytes).map_err(|_| "BMP payload exceeds 4GB".to_owned())?)
+        .ok_or_else(|| "BMP file size overflow".to_owned())?;
+    let mut bmp = Vec::with_capacity(54 + pixel_bytes);
+    // BITMAPFILEHEADER (14 bytes)
+    bmp.extend_from_slice(b"BM");
+    bmp.extend_from_slice(&file_size.to_le_bytes());
+    bmp.extend_from_slice(&0u32.to_le_bytes());
+    bmp.extend_from_slice(&54u32.to_le_bytes());
+    // BITMAPINFOHEADER (40 bytes, positive biHeight = bottom-up DIB)
+    bmp.extend_from_slice(&40u32.to_le_bytes());
+    bmp.extend_from_slice(&width.to_le_bytes());
+    bmp.extend_from_slice(&height.to_le_bytes());
+    bmp.extend_from_slice(&1u16.to_le_bytes()); // biPlanes
+    bmp.extend_from_slice(&32u16.to_le_bytes()); // biBitCount
+    bmp.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
+    bmp.extend_from_slice(&(pixel_bytes as u32).to_le_bytes());
+    bmp.extend_from_slice(&0i32.to_le_bytes());
+    bmp.extend_from_slice(&0i32.to_le_bytes());
+    bmp.extend_from_slice(&0u32.to_le_bytes());
+    bmp.extend_from_slice(&0u32.to_le_bytes());
+    bmp.extend_from_slice(&bgra_bottom_up[..pixel_bytes]);
+    Ok(format!("data:image/bmp;base64,{}", base64_encode(&bmp)))
+}
+
+/// Fast UI preview encoder for opaque captures/annotations:
+/// - Tiny images (<= 16,384 px, e.g. 88x88 loupe): uncompressed 32-bit BMP (<0.05ms, pixel-exact).
+/// - Larger opaque images: native GDI+ SIMD JPEG (q=92, ~2-5ms, compact payload to avoid JS heap bloat),
+///   falling back to PNG if JPEG encoding fails.
+pub(crate) fn encode_fast_opaque_preview_data_url(
+    width: i32,
+    height: i32,
+    bgra_bottom_up: &[u8],
+) -> Result<String, String> {
+    if width <= 0 || height <= 0 {
+        return Err("Invalid image dimensions".to_owned());
+    }
+    if (width as i64) * (height as i64) <= 16_384 {
+        return encode_bgra_bottom_up_to_bmp_data_url(width, height, bgra_bottom_up);
+    }
+    encode_fast_jpeg_preview_data_url(width, height, bgra_bottom_up, 92)
+        .or_else(|_| encode_preview_data_url(width, height, bgra_bottom_up))
 }
 
 pub fn encode_fast_jpeg_preview_data_url(
@@ -1372,7 +1461,7 @@ fn sample_frozen_pixel_from_bgra(
         }
     }
 
-    let loupe_url = encode_preview_data_url(LOUPE, LOUPE, &loupe_bgra).unwrap_or_default();
+    let loupe_url = encode_fast_opaque_preview_data_url(LOUPE, LOUPE, &loupe_bgra).unwrap_or_default();
     let hex_plain = format!("{r:02X}{g:02X}{b:02X}");
     ColorSampleResult {
         ok: true,
@@ -1822,21 +1911,31 @@ fn save_png_async_to_path(
     })
 }
 
-fn commit_capture_to_state(
+fn commit_capture_to_state_ex(
     width: i32,
     height: i32,
     bgra: Vec<u8>,
     capture_ms: f64,
+    include_preview: bool,
 ) -> CaptureResult {
+    let settings = load_cached_app_settings();
     let file_name = format!("{}.png", Local::now().format("%Y%m%d_%H%M%S_%3f"));
-    let file_path = history_dir().join(file_name);
+    let hist_dir = if !settings.history_dir.is_empty() {
+        PathBuf::from(&settings.history_dir)
+    } else {
+        default_history_dir()
+    };
+    let file_path = hist_dir.join(file_name);
     let file_path_str = file_path.to_string_lossy().into_owned();
 
-    // Dispatch PNG compression & disk I/O to a background thread (zero UI blocking).
+    // Dispatch lossless PNG compression & disk I/O to a background thread (zero UI blocking).
     let _bg_handle = save_png_async_to_path(width, height, bgra.clone(), file_path);
 
-    let preview_url = encode_preview_data_url(width, height, &bgra).unwrap_or_default();
-    let settings = load_app_settings_from_path(&settings_file_path());
+    let preview_url = if include_preview {
+        encode_fast_opaque_preview_data_url(width, height, &bgra).unwrap_or_default()
+    } else {
+        String::new()
+    };
 
     let t_clip = Instant::now();
     let (clip_seq, clip_err, modified_flag) = if settings.auto_copy_on_capture {
@@ -1874,8 +1973,17 @@ fn commit_capture_to_state(
     }
 }
 
+fn commit_capture_to_state(
+    width: i32,
+    height: i32,
+    bgra: Vec<u8>,
+    capture_ms: f64,
+) -> CaptureResult {
+    commit_capture_to_state_ex(width, height, bgra, capture_ms, true)
+}
+
 pub(crate) fn commit_external_capture_bgra(width: i32, height: i32, bgra: Vec<u8>) -> String {
-    commit_capture_to_state(width, height, bgra, 0.0).preview_url
+    commit_capture_to_state_ex(width, height, bgra, 0.0, true).preview_url
 }
 
 #[cfg(windows)]
@@ -1883,15 +1991,18 @@ mod win32 {
     use super::WindowInfo;
     use std::ffi::c_void;
     use std::ptr::null_mut;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
     use windows_sys::Win32::Foundation::{GlobalFree, HGLOBAL, HWND, LPARAM, POINT, RECT, SIZE};
     use windows_sys::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
     use windows_sys::Win32::Graphics::Gdi::{
         ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CLEARTYPE_QUALITY,
-        CLIP_DEFAULT_PRECIS, CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection,
+        CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateDIBSection,
         CreateFontW, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DeleteDC, DeleteObject,
-        FF_DONTCARE, FW_SEMIBOLD, GetDC, GetDIBits, GetMonitorInfoW, GetTextExtentPoint32W, HDC,
-        MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, OUT_DEFAULT_PRECIS, ReleaseDC,
-        SRCCOPY, SelectObject, SetBkMode, SetTextColor, TRANSPARENT, TextOutW,
+        FF_DONTCARE, FW_SEMIBOLD, GdiFlush, GetDC, GetMonitorInfoW, GetTextExtentPoint32W, HDC,
+        HGDIOBJ, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, OUT_DEFAULT_PRECIS,
+        ReleaseDC, SRCCOPY, SelectObject, SetBkMode, SetTextColor, TRANSPARENT, TextOutW,
     };
     use windows_sys::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
@@ -1908,45 +2019,62 @@ mod win32 {
 
     const CF_DIB_FORMAT: u32 = 8;
     const CF_UNICODETEXT_FORMAT: u32 = 13;
+    const CAPTURE_SURFACE_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
-    pub(crate) fn capture_rect_bgra(origin_x: i32, origin_y: i32, width: i32, height: i32) -> Result<(i32, i32, i32, i32, Vec<u8>), String> {
-        if width <= 0 || height <= 0 {
-            return Err("Invalid screen dimensions".to_owned());
-        }
-        unsafe {
-            let screen_dc = GetDC(null_mut());
-            if screen_dc.is_null() {
-                return Err("GetDC failed".to_owned());
+    /// Single-slot reusable Win32 DIBSection surface for zero-allocation BitBlt captures.
+    /// Owns both GDI handles (`mem_dc`, `bitmap`) and frees them deterministically in `Drop`.
+    struct CachedDibSurface {
+        mem_dc: HDC,
+        bitmap: HGDIOBJ,
+        old_obj: HGDIOBJ,
+        bits_ptr: *mut u8,
+        byte_len: usize,
+        width: i32,
+        height: i32,
+        last_used: Instant,
+    }
+
+    // Safety: CachedDibSurface is only ever accessed while holding `CAPTURE_SURFACE_CACHE`.
+    unsafe impl Send for CachedDibSurface {}
+
+    impl Drop for CachedDibSurface {
+        fn drop(&mut self) {
+            unsafe {
+                if !self.mem_dc.is_null() {
+                    if !self.old_obj.is_null() {
+                        SelectObject(self.mem_dc, self.old_obj);
+                        self.old_obj = null_mut();
+                    }
+                    if !self.bitmap.is_null() {
+                        DeleteObject(self.bitmap);
+                        self.bitmap = null_mut();
+                    }
+                    DeleteDC(self.mem_dc);
+                    self.mem_dc = null_mut();
+                } else if !self.bitmap.is_null() {
+                    DeleteObject(self.bitmap);
+                    self.bitmap = null_mut();
+                }
+                self.bits_ptr = null_mut();
             }
+        }
+    }
 
+    impl CachedDibSurface {
+        unsafe fn create(screen_dc: HDC, width: i32, height: i32) -> Result<Self, String> {
+            let byte_len = (width as usize)
+                .checked_mul(height as usize)
+                .and_then(|n| n.checked_mul(4))
+                .ok_or_else(|| "Screen dimensions overflow".to_owned())?;
             let mem_dc = CreateCompatibleDC(screen_dc);
             if mem_dc.is_null() {
-                ReleaseDC(null_mut(), screen_dc);
                 return Err("CreateCompatibleDC failed".to_owned());
             }
-
-            let bitmap = CreateCompatibleBitmap(screen_dc, width, height);
-            if bitmap.is_null() {
-                DeleteDC(mem_dc);
-                ReleaseDC(null_mut(), screen_dc);
-                return Err("CreateCompatibleBitmap failed".to_owned());
-            }
-
-            let old_obj = SelectObject(mem_dc, bitmap);
-            let blt_ok = BitBlt(mem_dc, 0, 0, width, height, screen_dc, origin_x, origin_y, SRCCOPY);
-            if blt_ok == 0 {
-                SelectObject(mem_dc, old_obj);
-                DeleteObject(bitmap);
-                DeleteDC(mem_dc);
-                ReleaseDC(null_mut(), screen_dc);
-                return Err("BitBlt failed".to_owned());
-            }
-
-            let mut bmi = BITMAPINFO {
+            let bmi = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
                     biWidth: width,
-                    biHeight: height,
+                    biHeight: height, // positive = bottom-up 32-bit BGRA DIB
                     biPlanes: 1,
                     biBitCount: 32,
                     biCompression: BI_RGB,
@@ -1958,28 +2086,120 @@ mod win32 {
                 },
                 bmiColors: [std::mem::zeroed()],
             };
-
-            let mut buf = vec![0u8; (width as usize) * (height as usize) * 4];
-            let scan_lines = GetDIBits(
+            let mut bits: *mut c_void = null_mut();
+            let bitmap = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            if bitmap.is_null() || bits.is_null() {
+                if !bitmap.is_null() {
+                    DeleteObject(bitmap);
+                }
+                DeleteDC(mem_dc);
+                return Err("CreateDIBSection failed".to_owned());
+            }
+            let old_obj = SelectObject(mem_dc, bitmap);
+            if old_obj.is_null() {
+                DeleteObject(bitmap);
+                DeleteDC(mem_dc);
+                return Err("SelectObject failed".to_owned());
+            }
+            Ok(Self {
                 mem_dc,
                 bitmap,
-                0,
-                height as u32,
-                buf.as_mut_ptr().cast(),
-                &mut bmi,
-                DIB_RGB_COLORS,
-            );
-
-            SelectObject(mem_dc, old_obj);
-            DeleteObject(bitmap);
-            DeleteDC(mem_dc);
-            ReleaseDC(null_mut(), screen_dc);
-
-            if scan_lines == 0 {
-                return Err("GetDIBits failed".to_owned());
-            }
-            Ok((origin_x, origin_y, width, height, buf))
+                old_obj,
+                bits_ptr: bits.cast::<u8>(),
+                byte_len,
+                width,
+                height,
+                last_used: Instant::now(),
+            })
         }
+    }
+
+    static CAPTURE_SURFACE_CACHE: OnceLock<Mutex<Option<CachedDibSurface>>> = OnceLock::new();
+    static CAPTURE_SURFACE_REAPER_ARMED: AtomicBool = AtomicBool::new(false);
+
+    fn capture_surface_cache() -> &'static Mutex<Option<CachedDibSurface>> {
+        CAPTURE_SURFACE_CACHE.get_or_init(|| Mutex::new(None))
+    }
+
+    pub(crate) fn release_capture_surface_cache() {
+        *capture_surface_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    fn arm_capture_surface_reaper() {
+        if CAPTURE_SURFACE_REAPER_ARMED
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let _ = std::thread::Builder::new()
+            .name("pixwit-dib-reaper".to_owned())
+            .spawn(|| {
+                loop {
+                    let wait = {
+                        let mut guard = capture_surface_cache()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        let Some(surface) = guard.as_ref() else {
+                            CAPTURE_SURFACE_REAPER_ARMED.store(false, Ordering::Release);
+                            return;
+                        };
+                        let elapsed = surface.last_used.elapsed();
+                        if elapsed >= CAPTURE_SURFACE_IDLE_TIMEOUT {
+                            *guard = None;
+                            CAPTURE_SURFACE_REAPER_ARMED.store(false, Ordering::Release);
+                            return;
+                        }
+                        CAPTURE_SURFACE_IDLE_TIMEOUT - elapsed
+                    };
+                    std::thread::sleep(wait.min(Duration::from_secs(5)).max(Duration::from_millis(50)));
+                }
+            });
+    }
+
+    pub(crate) fn capture_rect_bgra(origin_x: i32, origin_y: i32, width: i32, height: i32) -> Result<(i32, i32, i32, i32, Vec<u8>), String> {
+        if width <= 0 || height <= 0 {
+            return Err("Invalid screen dimensions".to_owned());
+        }
+        let buf = unsafe {
+            let screen_dc = GetDC(null_mut());
+            if screen_dc.is_null() {
+                return Err("GetDC failed".to_owned());
+            }
+            let mut cache = capture_surface_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let needs_new = match cache.as_ref() {
+                Some(s) => s.width != width || s.height != height,
+                None => true,
+            };
+            if needs_new {
+                // Drop previous surface first to free GDI handles and DIB memory immediately.
+                *cache = None;
+                match CachedDibSurface::create(screen_dc, width, height) {
+                    Ok(surface) => *cache = Some(surface),
+                    Err(err) => {
+                        ReleaseDC(null_mut(), screen_dc);
+                        return Err(err);
+                    }
+                }
+            }
+            let surface = cache.as_mut().expect("cached DIB surface initialized");
+            let blt_ok = BitBlt(surface.mem_dc, 0, 0, width, height, screen_dc, origin_x, origin_y, SRCCOPY);
+            ReleaseDC(null_mut(), screen_dc);
+            if blt_ok == 0 {
+                // Discard surface if GDI reported an error so stale handles cannot persist.
+                *cache = None;
+                return Err("BitBlt failed".to_owned());
+            }
+            GdiFlush();
+            surface.last_used = Instant::now();
+            std::slice::from_raw_parts(surface.bits_ptr, surface.byte_len).to_vec()
+        };
+        arm_capture_surface_reaper();
+        Ok((origin_x, origin_y, width, height, buf))
     }
 
     pub fn get_cursor_monitor_rect() -> (i32, i32, i32, i32) {
@@ -2618,6 +2838,8 @@ mod win32 {
 mod win32 {
     use super::WindowInfo;
 
+    pub(crate) fn release_capture_surface_cache() {}
+
     pub fn get_cursor_monitor_rect() -> (i32, i32, i32, i32) {
         unsafe {
             let mut pt = POINT { x: 0, y: 0 };
@@ -3178,14 +3400,20 @@ impl PixWitCore {
         };
 
         let t_cap = t0.elapsed().as_secs_f64() * 1000.0;
-        let t_jpg_start = Instant::now();
-        let preview_url = encode_fast_jpeg_preview_data_url(width, height, &bgra, 90)
-            .or_else(|_| encode_preview_data_url(width, height, &bgra))
-            .unwrap_or_default();
-        let t_jpg = t_jpg_start.elapsed().as_secs_f64() * 1000.0;
-        let t_win_start = Instant::now();
-        let windows = win32::list_visible_windows();
-        let t_win = t_win_start.elapsed().as_secs_f64() * 1000.0;
+        let (preview_url, t_jpg, windows, t_win) = thread::scope(|s| {
+            let win_handle = s.spawn(|| {
+                let t_win_start = Instant::now();
+                let wins = win32::list_visible_windows();
+                (wins, t_win_start.elapsed().as_secs_f64() * 1000.0)
+            });
+            let t_jpg_start = Instant::now();
+            let url = encode_fast_jpeg_preview_data_url(width, height, &bgra, 90)
+                .or_else(|_| encode_preview_data_url(width, height, &bgra))
+                .unwrap_or_default();
+            let jpg_ms = t_jpg_start.elapsed().as_secs_f64() * 1000.0;
+            let (wins, win_ms) = win_handle.join().unwrap_or_else(|_| (Vec::new(), 0.0));
+            (url, jpg_ms, wins, win_ms)
+        });
         Self::log_viewer_event(format!(
             "freeze_screen {}x{}: cap={:.1}ms jpeg={:.1}ms wins={:.1}ms total={:.1}ms",
             width,
@@ -3243,33 +3471,36 @@ impl PixWitCore {
             .unwrap_or_default()
     }
 
-    /// Crops a virtual-screen region from the frozen frame (or live desktop), copies, and saves async.
+    /// Crops a virtual-screen region directly from the frozen frame (zero full-frame clone)
+    /// or live desktop, copies, and saves async. Skips redundant preview encoding on initial
+    /// unannotated commit because the overlay already displays `frozenUrl` underneath.
     pub fn capture_region(x: i32, y: i32, width: i32, height: i32) -> String {
         let t0 = Instant::now();
-        let frozen_opt = frozen_state().lock().ok().and_then(|g| g.clone());
-        let (origin_x, origin_y, src_w, src_h, src_bgra) = match frozen_opt {
-            Some(f) => (f.origin_x, f.origin_y, f.width, f.height, f.bgra_bottom_up),
+        let cropped_from_frozen = frozen_state().lock().ok().and_then(|guard| {
+            guard.as_ref().map(|f| {
+                crop_virtual_region(
+                    f.origin_x,
+                    f.origin_y,
+                    f.width,
+                    f.height,
+                    &f.bgra_bottom_up,
+                    x,
+                    y,
+                    width,
+                    height,
+                )
+            })
+        });
+        let crop_res = match cropped_from_frozen {
+            Some(res) => res,
             None => match win32::capture_virtual_screen_bgra() {
-                Ok(res) => res,
-                Err(err) => {
-                    return serde_json::to_string(&CaptureResult {
-                        ok: false,
-                        width: 0,
-                        height: 0,
-                        file_path: String::new(),
-                        preview_url: String::new(),
-                        capture_ms: t0.elapsed().as_secs_f64() * 1000.0,
-                        clipboard_ms: 0.0,
-                        error: Some(err),
-                    })
-                    .unwrap_or_default();
-                }
+                Ok((origin_x, origin_y, src_w, src_h, src_bgra)) => crop_virtual_region(
+                    origin_x, origin_y, src_w, src_h, &src_bgra, x, y, width, height,
+                ),
+                Err(err) => Err(err),
             },
         };
-
-        let (cw, ch, cropped) = match crop_virtual_region(
-            origin_x, origin_y, src_w, src_h, &src_bgra, x, y, width, height,
-        ) {
+        let (cw, ch, cropped) = match crop_res {
             Ok(res) => res,
             Err(err) => {
                 return serde_json::to_string(&CaptureResult {
@@ -3287,7 +3518,20 @@ impl PixWitCore {
         };
 
         let capture_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        serde_json::to_string(&commit_capture_to_state(cw, ch, cropped, capture_ms))
+        serde_json::to_string(&commit_capture_to_state_ex(cw, ch, cropped, capture_ms, false))
+            .unwrap_or_default()
+    }
+
+    /// Encodes a fast preview data URL for the current committed capture on demand (e.g. when pinning
+    /// an unannotated selection whose initial commit skipped preview encoding).
+    pub fn get_current_capture_preview() -> String {
+        let Ok(guard) = capture_state().lock() else {
+            return String::new();
+        };
+        let Some(state) = guard.as_ref() else {
+            return String::new();
+        };
+        encode_fast_opaque_preview_data_url(state.width, state.height, &state.bgra_bottom_up)
             .unwrap_or_default()
     }
 
@@ -3362,7 +3606,7 @@ impl PixWitCore {
 
         state.modified = true;
         let preview_url =
-            encode_preview_data_url(state.width, state.height, &state.bgra_bottom_up).unwrap_or_default();
+            encode_fast_opaque_preview_data_url(state.width, state.height, &state.bgra_bottom_up).unwrap_or_default();
 
         serde_json::to_string(&AnnotationResult {
             ok: true,
@@ -3454,7 +3698,7 @@ impl PixWitCore {
 
         state.modified = true;
         let preview_url =
-            encode_preview_data_url(state.width, state.height, &state.bgra_bottom_up).unwrap_or_default();
+            encode_fast_opaque_preview_data_url(state.width, state.height, &state.bgra_bottom_up).unwrap_or_default();
 
         serde_json::to_string(&AnnotationResult {
             ok: true,
@@ -3565,7 +3809,7 @@ impl PixWitCore {
         };
         state.modified = true;
         let preview_url =
-            encode_preview_data_url(state.width, state.height, &state.bgra_bottom_up).unwrap_or_default();
+            encode_fast_opaque_preview_data_url(state.width, state.height, &state.bgra_bottom_up).unwrap_or_default();
         AnnotationResult {
             ok: true,
             preview_url,
@@ -3632,7 +3876,7 @@ impl PixWitCore {
         };
         state.modified = true;
         let preview_url =
-            encode_preview_data_url(state.width, state.height, &state.bgra_bottom_up).unwrap_or_default();
+            encode_fast_opaque_preview_data_url(state.width, state.height, &state.bgra_bottom_up).unwrap_or_default();
         serde_json::to_string(&AnnotationResult {
             ok: true,
             preview_url,
@@ -3701,7 +3945,7 @@ impl PixWitCore {
         };
         state.modified = true;
         let preview_url =
-            encode_preview_data_url(state.width, state.height, &state.bgra_bottom_up).unwrap_or_default();
+            encode_fast_opaque_preview_data_url(state.width, state.height, &state.bgra_bottom_up).unwrap_or_default();
         serde_json::to_string(&AnnotationResult {
             ok: true,
             preview_url,
@@ -3738,7 +3982,7 @@ impl PixWitCore {
                 .unwrap_or_default();
             }
         };
-        let preview_url = encode_preview_data_url(w, h, &bgra).unwrap_or_default();
+        let preview_url = encode_fast_opaque_preview_data_url(w, h, &bgra).unwrap_or_default();
         if let Ok(mut stack) = undo_stack().lock() {
             stack.clear();
         }
@@ -3988,7 +4232,7 @@ impl PixWitCore {
         state.bgra_bottom_up = prev;
         state.modified = true;
         let preview_url =
-            encode_preview_data_url(state.width, state.height, &state.bgra_bottom_up).unwrap_or_default();
+            encode_fast_opaque_preview_data_url(state.width, state.height, &state.bgra_bottom_up).unwrap_or_default();
 
         serde_json::to_string(&AnnotationResult {
             ok: true,
@@ -4421,6 +4665,9 @@ impl PixWitCore {
                     markdown: String::new(),
                     layout: Vec::new(),
                     figures: Vec::new(),
+                    image_width: 0,
+                    image_height: 0,
+                    cached: false,
                     elapsed_ms: 0.0,
                     error: Some("内部状态锁异常".to_owned()),
                 })
@@ -4434,6 +4681,9 @@ impl PixWitCore {
                     markdown: String::new(),
                     layout: Vec::new(),
                     figures: Vec::new(),
+                    image_width: 0,
+                    image_height: 0,
+                    cached: false,
                     elapsed_ms: 0.0,
                     error: Some("尚无截图".to_owned()),
                 })
@@ -4443,6 +4693,23 @@ impl PixWitCore {
         };
         let res = ocr::ocr_bgra_bottom_up(w, h, &bgra);
         serde_json::to_string(&res).unwrap_or_default()
+    }
+
+    /// Queues non-blocking local OCR on the current captured region buffer (latest wins).
+    pub fn request_ocr_current_capture_async() -> String {
+        let captured = {
+            let Ok(guard) = capture_state().lock() else {
+                return serde_json::to_string(&ocr::OcrToken { request_id: 0 }).unwrap_or_default();
+            };
+            guard
+                .as_ref()
+                .map(|s| (s.width, s.height, s.bgra_bottom_up.clone()))
+        };
+        let Some((w, h, bgra)) = captured else {
+            return serde_json::to_string(&ocr::OcrToken { request_id: 0 }).unwrap_or_default();
+        };
+        let token = ocr::request_ocr_bgra_async(w, h, bgra);
+        serde_json::to_string(&token).unwrap_or_default()
     }
 
     /// Runs local offline OCR on an image file and persists the recognized text into SQLite.
@@ -4458,6 +4725,12 @@ impl PixWitCore {
     /// never blocks while PaddleOCR runs.
     pub fn request_ocr_image_async(path: String, persist_to_history: bool) -> String {
         let token = ocr::request_ocr_image_async(Path::new(path.trim()), persist_to_history);
+        serde_json::to_string(&token).unwrap_or_default()
+    }
+
+    /// Queues non-blocking local OCR with explicit cache bypass (`force_refresh`).
+    pub fn request_ocr_image_async_force(path: String, persist_to_history: bool, force_refresh: bool) -> String {
+        let token = ocr::request_ocr_image_async_force(Path::new(path.trim()), persist_to_history, force_refresh);
         serde_json::to_string(&token).unwrap_or_default()
     }
 
@@ -5127,6 +5400,7 @@ impl PixWitCore {
         gallery::release_viewer_resources();
         media::release_viewer_resources();
         ocr::release_viewer_resources();
+        win32::release_capture_surface_cache();
         if IMAGE_COPY_WORKER.get().is_some() { invalidate_image_copy(0); }
         true
     }
@@ -5156,7 +5430,7 @@ impl PixWitCore {
                 .unwrap_or_default();
             }
         };
-        let preview_url = encode_preview_data_url(w, h, &bgra).unwrap_or_default();
+        let preview_url = encode_fast_opaque_preview_data_url(w, h, &bgra).unwrap_or_default();
         if let Ok(mut stack) = undo_stack().lock() {
             stack.clear();
         }
@@ -5214,7 +5488,7 @@ impl PixWitCore {
             theme_mode: String,
             locale: String,
         }
-        let s = load_app_settings_from_path(&settings_file_path());
+        let s = load_cached_app_settings();
         serde_json::to_string(&SettingsPayload {
             history_dir: s.history_dir,
             effective_history_dir: history_dir().to_string_lossy().into_owned(),
@@ -5905,6 +6179,37 @@ mod tests {
             (decoded.width(), decoded.height()),
             (w as u32, h as u32),
             "freeze preview must preserve 1:1 native resolution (no downsampling)"
+        );
+    }
+
+    #[test]
+    fn test_fast_bmp_and_opaque_preview_encoder() {
+        let w = 88;
+        let h = 88;
+        let mut bgra = vec![0u8; (w * h * 4) as usize];
+        // Bottom-left pixel (DIB row 0, col 0) = blue (B=255, G=10, R=20, A=255)
+        bgra[0..4].copy_from_slice(&[255, 10, 20, 255]);
+        let bmp_url = encode_fast_opaque_preview_data_url(w, h, &bgra).expect("small preview -> bmp");
+        let b64 = bmp_url
+            .strip_prefix("data:image/bmp;base64,")
+            .expect("tiny preview should use uncompressed BMP");
+        let bytes = decode_base64_for_test(b64);
+        assert_eq!(&bytes[0..2], b"BM");
+        assert_eq!(bytes.len(), 54 + (w * h * 4) as usize);
+        assert_eq!(i32::from_le_bytes(bytes[18..22].try_into().unwrap()), w);
+        assert_eq!(i32::from_le_bytes(bytes[22..26].try_into().unwrap()), h);
+        assert_eq!(u16::from_le_bytes(bytes[28..30].try_into().unwrap()), 32);
+        assert_eq!(&bytes[54..58], &[255, 10, 20, 255]);
+
+        // Larger opaque image routes to compact JPEG (not multi-MB BMP)
+        let lw = 256;
+        let lh = 128;
+        let large_bgra = vec![200u8; (lw * lh * 4) as usize];
+        let large_url = encode_fast_opaque_preview_data_url(lw, lh, &large_bgra).expect("large preview");
+        assert!(
+            large_url.starts_with("data:image/jpeg;base64,") || large_url.starts_with("data:image/png;base64,"),
+            "large preview should use compact jpeg/png, got prefix: {}",
+            &large_url[..large_url.len().min(32)]
         );
     }
 

@@ -551,8 +551,159 @@ fn ensure_block_break(out: &mut String) {
     }
 }
 
+/// Detects a clear vertical gutter in two-column prose/code layouts while
+/// preserving short-cell tables intact. Returns ordered block sections
+/// (optional spanning header, left column, right column, optional spanning footer).
+fn split_column_sections(blocks: &[OcrBox]) -> Vec<Vec<OcrBox>> {
+    let valid: Vec<OcrBox> = blocks
+        .iter()
+        .filter(|b| !b.text.trim().is_empty() && b.width > 0 && b.height > 0)
+        .cloned()
+        .collect();
+    if valid.len() < 6 {
+        return if valid.is_empty() { Vec::new() } else { vec![valid] };
+    }
+    let min_x = valid.iter().map(|b| b.x).min().unwrap_or(0);
+    let max_x = valid.iter().map(|b| b.x + b.width).max().unwrap_or(0);
+    let span = (max_x - min_x).max(0);
+    if span < 360 {
+        return vec![valid];
+    }
+
+    // Separate full-width spanning blocks (e.g., page titles or footers)
+    // from candidate column blocks before searching for a vertical gutter.
+    let wide_thresh = (span as f32 * 0.58) as i32;
+    let column_candidates: Vec<&OcrBox> = valid.iter().filter(|b| b.width < wide_thresh).collect();
+    if column_candidates.len() < 6 {
+        return vec![valid];
+    }
+
+    let bins = 120usize;
+    let mut coverage = vec![0u32; bins];
+    for b in &column_candidates {
+        let start = (((b.x - min_x) as f32 / span as f32) * bins as f32).floor().clamp(0.0, (bins - 1) as f32) as usize;
+        let end = (((b.x + b.width - min_x) as f32 / span as f32) * bins as f32).ceil().clamp(1.0, bins as f32) as usize;
+        for slot in &mut coverage[start..end.min(bins)] {
+            *slot += 1;
+        }
+    }
+
+    // Search for the widest zero-coverage vertical gutter in the middle [25%..75%].
+    let lo = bins / 4;
+    let hi = (bins * 3) / 4;
+    let mut best_start = 0usize;
+    let mut best_len = 0usize;
+    let mut cur = lo;
+    while cur < hi {
+        if coverage[cur] == 0 {
+            let s = cur;
+            while cur < hi && coverage[cur] == 0 {
+                cur += 1;
+            }
+            let len = cur - s;
+            if len > best_len {
+                best_len = len;
+                best_start = s;
+            }
+        } else {
+            cur += 1;
+        }
+    }
+
+    let gutter_px = (best_len as f32 / bins as f32) * span as f32;
+    if best_len < 3 || gutter_px < (span as f32 * 0.04).max(28.0) {
+        return vec![valid];
+    }
+
+    let split_x = min_x + (((best_start as f32 + best_len as f32 * 0.5) / bins as f32) * span as f32) as i32;
+    let mut left_col = Vec::new();
+    let mut right_col = Vec::new();
+    let mut spanning = Vec::new();
+    for b in &valid {
+        if b.x + b.width <= split_x {
+            left_col.push(b.clone());
+        } else if b.x >= split_x {
+            right_col.push(b.clone());
+        } else {
+            spanning.push(b.clone());
+        }
+    }
+    if left_col.len() < 3 || right_col.len() < 3 {
+        return vec![valid];
+    }
+
+    // Distinguish two-column prose/code from a compact two-column table:
+    // prose/code columns have substantial block widths and multi-character lines.
+    let avg_w = |col: &[OcrBox]| -> f32 {
+        col.iter().map(|b| b.width as f32).sum::<f32>() / col.len().max(1) as f32
+    };
+    let avg_chars = |col: &[OcrBox]| -> f32 {
+        col.iter().map(|b| b.text.trim().chars().count() as f32).sum::<f32>() / col.len().max(1) as f32
+    };
+    if avg_w(&left_col) < 130.0 || avg_w(&right_col) < 130.0 || (avg_chars(&left_col) < 8.0 && avg_chars(&right_col) < 8.0) {
+        return vec![valid];
+    }
+
+    let col_min_y = left_col.iter().chain(right_col.iter()).map(|b| b.y).min().unwrap_or(0);
+    let col_max_y = left_col.iter().chain(right_col.iter()).map(|b| b.y + b.height).max().unwrap_or(0);
+    let mut headers = Vec::new();
+    let mut footers = Vec::new();
+    for b in spanning {
+        if b.y + b.height <= col_min_y + 12 {
+            headers.push(b);
+        } else if b.y >= col_max_y - 12 {
+            footers.push(b);
+        } else {
+            // Mid-page spanning element invalidates a clean two-column split.
+            return vec![valid];
+        }
+    }
+
+    let mut sections = Vec::new();
+    if !headers.is_empty() {
+        sections.push(headers);
+    }
+    sections.push(left_col);
+    sections.push(right_col);
+    if !footers.is_empty() {
+        sections.push(footers);
+    }
+    sections
+}
+
+/// Reorders OCR boxes into natural reading order (handling two-column layouts).
+pub fn reorder_blocks_reading_order(blocks: Vec<OcrBox>) -> Vec<OcrBox> {
+    let sections = split_column_sections(&blocks);
+    if sections.len() <= 1 {
+        return blocks;
+    }
+    let mut ordered = Vec::with_capacity(blocks.len());
+    for section in sections {
+        for line in group_lines(section) {
+            ordered.extend(line.blocks);
+        }
+    }
+    ordered
+}
+
 /// Converts OCR blocks (top-down image coordinates) into a Markdown document.
 pub fn markdown_from_blocks(blocks: &[OcrBox]) -> String {
+    let sections = split_column_sections(blocks);
+    if sections.is_empty() {
+        return String::new();
+    }
+    if sections.len() > 1 {
+        let parts: Vec<String> = sections
+            .iter()
+            .map(|sec| markdown_from_single_column(sec).trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+        return if parts.is_empty() { String::new() } else { format!("{}\n", parts.join("\n\n")) };
+    }
+    markdown_from_single_column(&sections[0])
+}
+
+fn markdown_from_single_column(blocks: &[OcrBox]) -> String {
     let lines = group_lines(blocks.to_vec());
     if lines.is_empty() {
         return String::new();
@@ -704,6 +855,21 @@ fn lines_bbox(lines: &[Line]) -> (i32, i32, i32, i32) {
 /// Produces Stage B document layout blocks (heading/paragraph/list/table/code/
 /// formula) from OCR boxes without changing the Markdown output path.
 pub fn layout_blocks_from_boxes(blocks: &[OcrBox]) -> Vec<LayoutBlock> {
+    let sections = split_column_sections(blocks);
+    if sections.is_empty() {
+        return Vec::new();
+    }
+    if sections.len() > 1 {
+        let mut all = Vec::new();
+        for sec in &sections {
+            all.extend(layout_blocks_from_single_column(sec));
+        }
+        return all;
+    }
+    layout_blocks_from_single_column(&sections[0])
+}
+
+fn layout_blocks_from_single_column(blocks: &[OcrBox]) -> Vec<LayoutBlock> {
     let lines = group_lines(blocks.to_vec());
     if lines.is_empty() {
         return Vec::new();
@@ -905,5 +1071,34 @@ mod tests {
         assert!(kinds.contains(&"list"), "kinds={kinds:?}");
         assert!(kinds.contains(&"formula"), "kinds={kinds:?}");
         assert!(layout.iter().any(|b| b.kind == "heading" && b.text == "章节标题"));
+    }
+
+    #[test]
+    fn test_two_column_reading_order_and_table_preservation() {
+        let two_col = vec![
+            b(120, 20, 620, 32, "Two Column Research Paper Title"),
+            b(40, 90, 320, 18, "Left column first sentence here."),
+            b(40, 114, 320, 18, "Left column second sentence here."),
+            b(40, 138, 320, 18, "Left column third sentence here."),
+            b(480, 90, 320, 18, "Right column first sentence here."),
+            b(480, 114, 320, 18, "Right column second sentence here."),
+            b(480, 138, 320, 18, "Right column third sentence here."),
+        ];
+        let md = markdown_from_blocks(&two_col);
+        let left_pos = md.find("Left column third").expect("left column present");
+        let right_pos = md.find("Right column first").expect("right column present");
+        assert!(left_pos < right_pos, "left column must finish before right column: {md}");
+
+        // Compact two-column table must remain a GFM table, not split as prose columns.
+        let table = vec![
+            b(40, 40, 90, 18, "Name"),
+            b(300, 40, 80, 18, "Value"),
+            b(40, 70, 90, 18, "Alpha"),
+            b(300, 70, 80, 18, "100"),
+            b(40, 100, 90, 18, "Beta"),
+            b(300, 100, 80, 18, "200"),
+        ];
+        let table_md = markdown_from_blocks(&table);
+        assert!(table_md.contains("| Name | Value |"), "table should stay GFM table: {table_md}");
     }
 }

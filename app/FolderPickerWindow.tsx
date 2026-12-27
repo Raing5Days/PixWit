@@ -6,6 +6,7 @@ import { PixWitCore } from "pixwit-native";
 import closeIcon from "./assets/icons/close.svg";
 import folderIcon from "./assets/icons/folder.svg";
 import { t, tr } from "./i18n";
+import { pixTooltip } from "./PixTooltip";
 import { activeThemeId, getTheme } from "./theme";
 import { createFolderPickerWindowOptions } from "./windowOptions";
 
@@ -317,7 +318,7 @@ export function FolderPickerWindow() {
           }}
           disabled={!parentPath()}
           accessibilityLabel={t("picker.up")}
-          tooltip={t("picker.up")}
+          tooltip={pixTooltip(t("picker.up"))}
           hoverStyle={{ backgroundColor: F.bgHover }}
           disabledStyle={{ opacity: 0.32 }}
           style={{

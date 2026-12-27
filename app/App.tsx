@@ -1,6 +1,7 @@
 import { clearTimer, createWindowOwner } from "./lifecycle";
 import { Canvas, Image, mount, Notifications, PanResponder, Scroll, signal, Text, View, type ViewRef } from "nsh";
 import { Button, Input } from "nsh/base";
+import { pixTooltip } from "./PixTooltip";
 import {
   Application,
   displays,
@@ -26,6 +27,17 @@ import rectIcon from "./assets/icons/rect.svg";
 import saveIcon from "./assets/icons/save.svg";
 import scanIcon from "./assets/icons/scan.svg";
 import { SelectionTranslateButton } from "./SelectionTranslateButton";
+import {
+  pickDefaultOcrView,
+  resolveOcrCopyPayload,
+  type OcrAsyncPoll,
+  type OcrBox,
+  type OcrFigure,
+  type OcrLayoutBlock,
+  type OcrViewMode,
+} from "./ocrLogic";
+import { OcrResultPanel } from "./OcrResultPanel";
+import { OcrTextOverlay } from "./OcrTextOverlay";
 import textIcon from "./assets/icons/text.svg";
 import undoIcon from "./assets/icons/undo.svg";
 import {
@@ -362,7 +374,19 @@ const stickyCropRect = signal<Rect | null>(null);
 const stickyLayoutSize = signal<{ width: number; height: number }>({ width: 0, height: 0 });
 
 const overlayOcrText = signal<string | null>(null);
+const overlayOcrMarkdown = signal<string>("");
+const overlayOcrView = signal<OcrViewMode>("markdown");
 const overlayOcrMs = signal<number>(0);
+const overlayOcrBusy = signal<boolean>(false);
+const overlayOcrStage = signal<string>("");
+const overlayOcrProgress = signal<{ done: number; total: number }>({ done: 0, total: 0 });
+const overlayOcrBlocks = signal<OcrBox[]>([]);
+const overlayOcrImageSize = signal<{ width: number; height: number }>({ width: 0, height: 0 });
+const overlayOcrLayout = signal<OcrLayoutBlock[]>([]);
+const overlayOcrFigures = signal<OcrFigure[]>([]);
+const overlayOcrOverlayVisible = signal<boolean>(false);
+const overlayOcrSelectedBoxes = signal<number[]>([]);
+const overlayOcrError = signal<string | null>(null);
 const recState = signal<{ recording: boolean; paused: boolean }>({
   recording: false,
   paused: false,
@@ -407,11 +431,28 @@ let recFrameBlinkTimer: number | undefined;
 let scrollStatusPollTimer: number | undefined;
 let toastTimer: number | undefined;
 const overlayWindow = createWindowOwner<WindowRef>();
+let overlayVisible = false;
+let warmedOverlayBounds: { x: number; y: number; width: number; height: number } | null = null;
+let overlayIdleDestroyTimer: number | undefined;
+const OVERLAY_IDLE_DESTROY_MS = 60_000;
+function isOverlayActive(): boolean {
+  return overlayVisible && overlayWindow.current() !== null;
+}
+let capsuleVisible = true;
+let lastCapsuleSetting = true;
 const stickyWindow = createWindowOwner<WindowRef>();
 const recordingBar = createWindowOwner<WindowRef>();
 const annotationWindow = createWindowOwner<WindowRef>();
 const scrollBar = createWindowOwner<WindowRef>();
 let overlayOcrTimer: number | undefined;
+let overlayOcrRequestId = 0;
+let pendingDragRect: Rect | null = null;
+let dragCoalesceTimer: number | undefined;
+let lastDragCommitTs = 0;
+function cancelPendingDragRect() {
+  dragCoalesceTimer = clearTimer(dragCoalesceTimer, clearTimeout);
+  pendingDragRect = null;
+}
 let finalizeBarDismissed = false;
 
 let lastControlProbeKey = "";
@@ -691,6 +732,8 @@ function showCapsule(force = false) {
   if (mainWin) {
     mainWin.show();
     mainWin.focus();
+    capsuleVisible = true;
+    lastCapsuleSetting = isFloatingCapsuleEnabled();
   }
 }
 
@@ -791,6 +834,7 @@ function logOverlayBarLayout(barSize: { width: number; height: number }) {
 
 function hideCapsule() {
   if (!isAvailable) return;
+  capsuleVisible = false;
   Window.get("main")?.hide();
 }
 
@@ -819,20 +863,51 @@ function openWindowSafely(
   }
 }
 
-function clearOverlayFrontendState() {
-  stopControlProbeWait();
+function clearOverlayOcrState() {
+  overlayOcrRequestId += 1;
   overlayOcrTimer = clearTimer(overlayOcrTimer, clearTimeout);
+  if (
+    !overlayOcrBusy() &&
+    overlayOcrText() === null &&
+    overlayOcrBlocks().length === 0 &&
+    overlayOcrError() === null
+  ) {
+    return;
+  }
+  overlayOcrBusy.set(false);
+  overlayOcrStage.set("");
+  overlayOcrProgress.set({ done: 0, total: 0 });
   overlayOcrText.set(null);
+  overlayOcrMarkdown.set("");
+  overlayOcrMs.set(0);
+  overlayOcrBlocks.set([]);
+  overlayOcrImageSize.set({ width: 0, height: 0 });
+  overlayOcrLayout.set([]);
+  overlayOcrFigures.set([]);
+  overlayOcrOverlayVisible.set(false);
+  overlayOcrSelectedBoxes.set([]);
+  overlayOcrError.set(null);
+}
+
+function clearOverlayFrontendState() {
+  cancelPendingDragRect();
+  stopControlProbeWait();
+  clearOverlayOcrState();
   frozenUrl.set("");
   detectedWindows.set([]);
   hoverWindowRect.set(null);
   hoverControlHover.set(null);
   pendingControlSnap = null;
   annotatedUrl.set("");
+  colorSample.set(null);
   imgWidth.set(0);
   imgHeight.set(0);
   frozenWidth.set(0);
   frozenHeight.set(0);
+  selRect.set({ x: 0, y: 0, w: 0, h: 0 });
+  overlayStage.set("idle");
+  dragMode.set("none");
+  isAnnotDragging.set(false);
   regionCommitted.set(false);
   activeTool.set("none");
   undoDepth.set(0);
@@ -866,16 +941,32 @@ function openStickyNoteWindow(x: number, y: number, width: number, height: numbe
     pinHeight.set(0);
     stickyLayoutSize.set({ width: 0, height: 0 });
     PixWitCore.releasePin();
-    if (!overlayWindow.current() && !scrollBar.current() && !recState().recording) showCapsule();
+    if (!isOverlayActive() && !scrollBar.current() && !recState().recording) showCapsule();
   });
   return win;
 }
 
-function closeOverlaySilently(restoreCapsule: boolean, keepLastCapture = false) {
-  overlayWindow.close();
+function closeOverlaySilently(restoreCapsule: boolean, keepLastCapture = false, destroyWindow = false) {
+  overlayIdleDestroyTimer = clearTimer(overlayIdleDestroyTimer, clearTimeout);
+  overlayVisible = false;
   clearOverlayFrontendState();
   if (keepLastCapture) PixWitCore.releaseOverlayBuffers();
   else PixWitCore.clearCaptureBuffers();
+  const existingWin = overlayWindow.current();
+  if (destroyWindow || !isAvailable || !existingWin) {
+    warmedOverlayBounds = null;
+    overlayWindow.close();
+  } else {
+    // Warm-hide for fast re-trigger; auto-destroy after 60s idle to avoid retaining native surfaces.
+    existingWin.hide();
+    overlayIdleDestroyTimer = setTimeout(() => {
+      overlayIdleDestroyTimer = undefined;
+      if (!overlayVisible) {
+        warmedOverlayBounds = null;
+        overlayWindow.close();
+      }
+    }, OVERLAY_IDLE_DESTROY_MS);
+  }
   if (restoreCapsule) showCapsule();
 }
 
@@ -885,7 +976,8 @@ let altWOpenEndTs = 0;
 let altWLayoutLogged = false;
 
 function executeFreezeAndOpenOverlay(preselectFullScreen = false) {
-  if (overlayWindow.current() || scrollBar.current()) return;
+  if (isOverlayActive() || scrollBar.current()) return;
+  overlayIdleDestroyTimer = clearTimer(overlayIdleDestroyTimer, clearTimeout);
   altWStartTs = Date.now();
   altWLayoutLogged = false;
   const res = parseJson<FreezeResult>(PixWitCore.freezeScreen(), {
@@ -926,7 +1018,7 @@ function executeFreezeAndOpenOverlay(preselectFullScreen = false) {
   activeTool.set("none");
   regionCommitted.set(false);
   annotatedUrl.set("");
-  overlayOcrText.set(null);
+  clearOverlayOcrState();
   undoDepth.set(0);
   stepCounter.set(1);
   freehandPoints.set([]);
@@ -955,34 +1047,74 @@ function executeFreezeAndOpenOverlay(preselectFullScreen = false) {
   }
 
   if (isAvailable) {
-    const overlayOpts = createRegionOverlayWindowOptions(
-      mb.origin.x,
-      mb.origin.y,
-      mb.size.width,
-      mb.size.height,
-    );
-    const overlayWin = openWindowSafely(
-      RegionSelectorOverlay,
-      overlayOpts,
-      "选区窗口打开失败",
-    );
-    if (overlayWin) {
-      altWOpenEndTs = Date.now();
+    const targetBounds = {
+      x: Math.round(mb.origin.x),
+      y: Math.round(mb.origin.y),
+      width: Math.max(320, Math.round(mb.size.width)),
+      height: Math.max(200, Math.round(mb.size.height)),
+    };
+    const warmedWin = overlayWindow.current();
+    const canReuseWarmed =
+      warmedWin !== null &&
+      warmedOverlayBounds !== null &&
+      warmedOverlayBounds.x === targetBounds.x &&
+      warmedOverlayBounds.y === targetBounds.y &&
+      warmedOverlayBounds.width === targetBounds.width &&
+      warmedOverlayBounds.height === targetBounds.height;
+    if (canReuseWarmed && warmedWin) {
+      overlayVisible = true;
       overlayScreenOrigin.set({ x: mb.origin.x, y: mb.origin.y });
-      overlayWindow.bind(overlayWin, () => {
-        statusHint.set("已取消");
-        closeOverlaySilently(true);
-      });
-      overlayWin.focus();
+      warmedWin.show();
+      warmedWin.focus();
+      altWOpenEndTs = Date.now();
+      altWLayoutLogged = true;
+      PixWitCore.logViewerEvent(
+        `alt_w_e2e: reused=1 freeze_ffi=${altWFreezeEndTs - altWStartTs}ms show_win=${Math.max(0, altWOpenEndTs - altWFreezeEndTs)}ms total=${altWOpenEndTs - altWStartTs}ms`,
+      );
     } else {
-      closeOverlaySilently(true);
+      if (warmedWin) {
+        warmedOverlayBounds = null;
+        overlayWindow.close();
+      }
+      const overlayOpts = createRegionOverlayWindowOptions(
+        mb.origin.x,
+        mb.origin.y,
+        mb.size.width,
+        mb.size.height,
+      );
+      const overlayWin = openWindowSafely(
+        RegionSelectorOverlay,
+        overlayOpts,
+        "选区窗口打开失败",
+      );
+      if (overlayWin) {
+        altWOpenEndTs = Date.now();
+        overlayVisible = true;
+        warmedOverlayBounds = targetBounds;
+        overlayScreenOrigin.set({ x: mb.origin.x, y: mb.origin.y });
+        overlayWindow.bind(overlayWin, () => {
+          overlayVisible = false;
+          warmedOverlayBounds = null;
+          overlayIdleDestroyTimer = clearTimer(overlayIdleDestroyTimer, clearTimeout);
+          statusHint.set("已取消");
+          closeOverlaySilently(true, false, true);
+        });
+        overlayWin.focus();
+      } else {
+        closeOverlaySilently(true, false, true);
+      }
     }
   }
 }
 
 function startCaptureFlow(preselectFullScreen = false) {
   if (isAvailable) {
-    if (isFloatingCapsuleEnabled()) {
+    const capsuleEnabled = isFloatingCapsuleEnabled();
+    if (capsuleEnabled && !lastCapsuleSetting) {
+      capsuleVisible = true;
+    }
+    lastCapsuleSetting = capsuleEnabled;
+    if (capsuleEnabled && capsuleVisible) {
       hideCapsule();
       setTimeout(() => executeFreezeAndOpenOverlay(preselectFullScreen), 24);
     } else {
@@ -1163,7 +1295,8 @@ function handleOverlayPin() {
   stickyCropRect.set(null);
   stickyCropOrigin = null;
 
-  pinPreviewUrl.set(annotatedUrl());
+  const pinUrl = annotatedUrl() || PixWitCore.getCurrentCapturePreview();
+  pinPreviewUrl.set(pinUrl);
   pinWidth.set(imgWidth());
   pinHeight.set(imgHeight());
   closeOverlaySilently(false, true);
@@ -1719,25 +1852,115 @@ function handleOverlayOcr() {
   if (!ensureRegionCommitted()) {
     return;
   }
-  statusHint.set("正在离线识别文字...");
-  overlayOcrTimer = clearTimer(overlayOcrTimer, clearTimeout);
-  overlayOcrTimer = setTimeout(() => {
+  clearOverlayOcrState();
+  overlayOcrBusy.set(true);
+  overlayOcrStage.set("detecting");
+  overlayOcrProgress.set({ done: 0, total: 0 });
+  statusHint.set(tr("正在后台离线识别文字…", "Running offline OCR in background..."));
+  const token = parseJson<{ requestId: number }>(PixWitCore.requestOcrCurrentCaptureAsync(), {
+    requestId: 0,
+  });
+  const tokenId = token.requestId;
+  if (!(tokenId > 0)) {
+    overlayOcrBusy.set(false);
+    overlayOcrError.set("无法启动离线 OCR 任务");
+    overlayOcrText.set("");
+    statusHint.set("无法启动离线 OCR 任务");
+    return;
+  }
+  overlayOcrRequestId = tokenId;
+  const poll = () => {
     overlayOcrTimer = undefined;
-    const res = parseJson<OcrResult>(PixWitCore.ocrCurrentCapture(), {
-      ok: false,
-      text: "",
-      elapsedMs: 0,
-      error: "OCR 失败",
+    if (overlayOcrRequestId !== tokenId || !isOverlayActive()) return;
+    const asyncRes = parseJson<OcrAsyncPoll>(PixWitCore.pollOcrImage(), {
+      ready: false,
+      inFlight: false,
+      requestId: 0,
+      stage: "",
+      progressDone: 0,
+      progressTotal: 0,
+      result: null,
     });
-    if (res.ok) {
-      overlayOcrMs.set(res.elapsedMs);
-      overlayOcrText.set(res.text || "(未检测到文字)");
-      statusHint.set(`OCR 完成 (${Math.round(res.elapsedMs)}ms)`);
-    } else {
-      overlayOcrText.set(res.error ?? "OCR 失败");
-      statusHint.set(res.error ?? "OCR 失败");
+    if (asyncRes.inFlight && asyncRes.requestId === tokenId) {
+      if (asyncRes.stage) overlayOcrStage.set(asyncRes.stage);
+      overlayOcrProgress.set({
+        done: asyncRes.progressDone ?? 0,
+        total: asyncRes.progressTotal ?? 0,
+      });
     }
-  }, 16);
+    if (!(asyncRes.ready && !asyncRes.inFlight && asyncRes.requestId === tokenId && asyncRes.result)) {
+      overlayOcrTimer = setTimeout(poll, 50);
+      return;
+    }
+    overlayOcrBusy.set(false);
+    overlayOcrStage.set("done");
+    const res = asyncRes.result;
+    if (!res.ok) {
+      const msg = res.error ?? "OCR 失败";
+      overlayOcrError.set(msg);
+      overlayOcrText.set("");
+      overlayOcrMarkdown.set("");
+      overlayOcrBlocks.set([]);
+      statusHint.set(msg);
+      return;
+    }
+    const text = (res.text ?? "").trim();
+    const md = (res.markdown ?? "").trim() ? (res.markdown as string) : text;
+    const blocks = Array.isArray(res.blocks) ? res.blocks : [];
+    overlayOcrMs.set(res.elapsedMs ?? 0);
+    overlayOcrText.set(text || (md.trim() ? md : ""));
+    overlayOcrMarkdown.set(md);
+    overlayOcrView.set(pickDefaultOcrView(text, md));
+    overlayOcrBlocks.set(blocks);
+    overlayOcrImageSize.set({
+      width: res.imageWidth && res.imageWidth > 0 ? res.imageWidth : imgWidth(),
+      height: res.imageHeight && res.imageHeight > 0 ? res.imageHeight : imgHeight(),
+    });
+    overlayOcrLayout.set(Array.isArray(res.layout) ? res.layout : []);
+    overlayOcrFigures.set(Array.isArray(res.figures) ? res.figures : []);
+    overlayOcrSelectedBoxes.set([]);
+    overlayOcrOverlayVisible.set(blocks.length > 0);
+    statusHint.set(
+      text || md.trim()
+        ? tr(
+            `OCR 完成 (${Math.round(res.elapsedMs)}ms) · ${blocks.length} 行`,
+            `OCR complete (${Math.round(res.elapsedMs)}ms) · ${blocks.length} lines`,
+          )
+        : tr("OCR 完成（未检测到文字）", "OCR complete (no text detected)"),
+    );
+  };
+  poll();
+}
+
+function toggleOverlayOcrBoxSelection(idx: number) {
+  overlayOcrSelectedBoxes.update((prev) =>
+    prev.includes(idx) ? prev.filter((i) => i !== idx) : [...prev, idx],
+  );
+}
+
+function handleCopyOverlayOcr(closeAfter: boolean) {
+  const payload = resolveOcrCopyPayload({
+    view: overlayOcrView(),
+    text: overlayOcrText() ?? "",
+    markdown: overlayOcrMarkdown(),
+    blocks: overlayOcrBlocks(),
+    selectedIndices: overlayOcrSelectedBoxes(),
+  });
+  if (!payload.content.trim()) {
+    statusHint.set(tr("当前没有可复制的 OCR 内容", "No OCR content to copy"));
+    return;
+  }
+  PixWitCore.copyText(payload.content);
+  statusHint.set(
+    payload.isSelection
+      ? tr(`已复制选中的 ${overlayOcrSelectedBoxes().length} 行文字`, `Copied ${overlayOcrSelectedBoxes().length} selected lines`)
+      : overlayOcrView() === "markdown"
+        ? tr("已复制 OCR Markdown", "OCR Markdown copied")
+        : tr("已复制 OCR 文本", "OCR text copied"),
+  );
+  if (closeAfter) {
+    closeOverlaySilently(true);
+  }
 }
 
 function openGalleryViewer() {
@@ -1777,7 +2000,7 @@ function openImageFileInViewer(filePath: string) {
 }
 
 function pinImageFileToSticky(filePath: string) {
-  if (overlayWindow.current() || scrollBar.current()) return;
+  if (isOverlayActive() || scrollBar.current()) return;
   if (!isAvailable || !filePath) return;
   const res = parseJson<{ ok: boolean; width: number; height: number; previewUrl: string; error?: string | null }>(
     PixWitCore.loadImageFileAsCapture(filePath),
@@ -1819,7 +2042,7 @@ function pinImageFileToSticky(filePath: string) {
 }
 
 function pinClipboardToSticky() {
-  if (overlayWindow.current() || scrollBar.current()) return;
+  if (isOverlayActive() || scrollBar.current()) return;
   if (!isAvailable) return;
   const res = parseJson<{
     ok: boolean;
@@ -2114,7 +2337,7 @@ function MainCapsuleView() {
       {/* 截图入口 */}
       <Button
         onPress={() => startCaptureFlow(false)}
-        tooltip={tr(`区域截图 (${captureShortcutLabel(activeCaptureShortcut())})`, `Region capture (${captureShortcutLabel(activeCaptureShortcut())})`)}
+        tooltip={pixTooltip(tr(`区域截图 (${captureShortcutLabel(activeCaptureShortcut())})`, `Region capture (${captureShortcutLabel(activeCaptureShortcut())})`))}
         accessibilityLabel={tr("区域截图", "Region capture")}
         hoverStyle={{ backgroundColor: T.accentHover, borderColor: T.violetTint }}
         activeStyle={{ backgroundColor: T.accentActive, transform: [{ scale: 0.94 }] }}
@@ -2137,7 +2360,7 @@ function MainCapsuleView() {
       {/* 收起到托盘 */}
       <Button
         onPress={hideCapsule}
-        tooltip={tr("隐藏到系统托盘", "Hide to system tray")}
+        tooltip={pixTooltip(tr("隐藏到系统托盘", "Hide to system tray"))}
         accessibilityLabel={tr("隐藏到系统托盘", "Hide to system tray")}
         hoverStyle={{ backgroundColor: T.dangerHoverBg }}
         activeStyle={{ backgroundColor: "rgba(244, 63, 94, 0.34)", transform: [{ scale: 0.94 }] }}
@@ -2184,10 +2407,38 @@ function cursorForDragMode(mode: DragMode, tool: ToolId) {
 
 // 2. Snipaste 一体化全屏遮罩：自动窗口探测 + 8 手柄精调 + 原地实时标注与紧凑工具条
 function RegionSelectorOverlay() {
+  const sameRect = (a: Rect, b: Rect) => a.x === b.x && a.y === b.y && a.w === b.w && a.h === b.h;
+  const commitDragRect = (next: Rect) => {
+    lastDragCommitTs = Date.now();
+    if (!sameRect(selRect(), next)) {
+      selRect.set(next);
+    }
+  };
+  const scheduleDragRect = (next: Rect) => {
+    const baseline = pendingDragRect ?? selRect();
+    if (sameRect(baseline, next)) return;
+    const now = Date.now();
+    if (dragCoalesceTimer === undefined && now - lastDragCommitTs >= 8) {
+      commitDragRect(next);
+      return;
+    }
+    pendingDragRect = next;
+    if (dragCoalesceTimer === undefined) {
+      const delay = Math.max(1, 8 - (now - lastDragCommitTs));
+      dragCoalesceTimer = setTimeout(() => {
+        dragCoalesceTimer = undefined;
+        const queued = pendingDragRect;
+        pendingDragRect = null;
+        if (queued) commitDragRect(queued);
+      }, delay);
+    }
+  };
+
   const overlayPan = PanResponder.create({
     onStartShouldSetPanResponder: () => true,
     onMoveShouldSetPanResponder: () => true,
     onPanResponderGrant: (e) => {
+      cancelPendingDragRect();
       const r = selRect();
       const tool = activeTool();
 
@@ -2219,6 +2470,7 @@ function RegionSelectorOverlay() {
         regionCommitted.set(false);
         annotatedUrl.set("");
         undoDepth.set(0);
+        clearOverlayOcrState();
       }
 
       dragMode.set(mode);
@@ -2231,7 +2483,7 @@ function RegionSelectorOverlay() {
       overlayStage.set("dragging");
 
       if (mode === "new") {
-        selRect.set({ x: Math.round(e.locationX), y: Math.round(e.locationY), w: 1, h: 1 });
+        commitDragRect({ x: Math.round(e.locationX), y: Math.round(e.locationY), w: 1, h: 1 });
       }
     },
     onPanResponderMove: (e) => {
@@ -2269,7 +2521,7 @@ function RegionSelectorOverlay() {
         ob.height,
         16,
       );
-      selRect.set(next);
+      scheduleDragRect(next);
     },
     onPanResponderRelease: (e) => {
       const mode = dragMode();
@@ -2340,6 +2592,9 @@ function RegionSelectorOverlay() {
 
       if (mode === "none") return;
 
+      const latestRect = pendingDragRect ?? selRect();
+      cancelPendingDragRect();
+
       const ob = overlayBounds();
       const dist = Math.hypot(e.locationX - dragOrigin().x, e.locationY - dragOrigin().y);
       if (mode === "new" && dist < 6) {
@@ -2377,7 +2632,7 @@ function RegionSelectorOverlay() {
       }
       pendingControlSnap = null;
 
-      const finalRect = clampRectToBounds(selRect(), ob.width, ob.height, 16);
+      const finalRect = clampRectToBounds(latestRect, ob.width, ob.height, 16);
       selRect.set(finalRect);
       overlayStage.set("selected");
     },
@@ -2391,6 +2646,11 @@ function RegionSelectorOverlay() {
     }
     const r = selRect();
     return r.w > 0 && r.h > 0 ? r : null;
+  };
+  const hasSelection = () => {
+    if (stage() === "idle") return hoverWindowRect() !== null;
+    const r = selRect();
+    return r.w > 0 && r.h > 0;
   };
   const r = () => selRect();
   const ob = () => overlayBounds();
@@ -2423,17 +2683,13 @@ function RegionSelectorOverlay() {
   };
 
   return (
-    <View style={{ flex: 1 }}>
-      {(() => {
-        const T = getTheme();
-        return (
     <View
       focusable
       onKeyDown={(e) => {
         const mod = e.modifiers.control || e.modifiers.platform;
         if (e.key === "Escape") {
-          if (overlayOcrText() !== null) {
-            overlayOcrText.set(null);
+          if (overlayOcrBusy() || overlayOcrText() !== null) {
+            clearOverlayOcrState();
           } else if (activeTool() !== "none") {
             polylinePoints.set([]);
             activeTool.set("none");
@@ -2486,10 +2742,18 @@ function RegionSelectorOverlay() {
             `alt_w_e2e: freeze_ffi=${altWFreezeEndTs - altWStartTs}ms open_win=${Math.max(0, altWOpenEndTs - altWFreezeEndTs)}ms first_layout=${Math.max(0, now - altWOpenEndTs)}ms total=${now - altWStartTs}ms`,
           );
         }
-        overlayBounds.set({ width: e.bounds.size.width, height: e.bounds.size.height });
+        const nextW = e.bounds.size.width;
+        const nextH = e.bounds.size.height;
+        const prevBounds = overlayBounds();
+        if (prevBounds.width !== nextW || prevBounds.height !== nextH) {
+          overlayBounds.set({ width: nextW, height: nextH });
+        }
         const origin = Window.get("region-selector")?.state()?.bounds.origin;
         if (origin) {
-          overlayScreenOrigin.set({ x: origin.x, y: origin.y });
+          const prevOrigin = overlayScreenOrigin();
+          if (prevOrigin.x !== origin.x || prevOrigin.y !== origin.y) {
+            overlayScreenOrigin.set({ x: origin.x, y: origin.y });
+          }
         }
       }}
       style={{ flex: 1, backgroundColor: "transparent" }}
@@ -2520,8 +2784,21 @@ function RegionSelectorOverlay() {
               frozenWidth(),
               frozenHeight(),
             );
-            hoverWindowRect.set(hit);
-            hoverZone.set("new");
+            const prevHit = hoverWindowRect();
+            const sameHit =
+              (prevHit === null && hit === null) ||
+              (prevHit !== null &&
+                hit !== null &&
+                prevHit.x === hit.x &&
+                prevHit.y === hit.y &&
+                prevHit.w === hit.w &&
+                prevHit.h === hit.h);
+            if (!sameHit) {
+              hoverWindowRect.set(hit);
+            }
+            if (hoverZone() !== "new") {
+              hoverZone.set("new");
+            }
             const winInfo = hit
               ? findDetectedWindowAtPoint(
                   detectedWindows(),
@@ -2600,7 +2877,10 @@ function RegionSelectorOverlay() {
               if (res && res.ok) colorSample.set(res);
             }
           } else if (st === "selected") {
-            hoverZone.set(hitTestSelection(e.position.x, e.position.y, r(), 10));
+            const nextZone = hitTestSelection(e.position.x, e.position.y, r(), 10);
+            if (hoverZone() !== nextZone) {
+              hoverZone.set(nextZone);
+            }
           }
         }}
         onMouseLeave={() => {
@@ -2617,7 +2897,9 @@ function RegionSelectorOverlay() {
             commitPolyline();
             return;
           }
-          if (activeTool() !== "none") {
+          if (overlayOcrBusy() || overlayOcrText() !== null) {
+            clearOverlayOcrState();
+          } else if (activeTool() !== "none") {
             polylinePoints.set([]);
             activeTool.set("none");
           } else if (stage() === "selected") {
@@ -2626,6 +2908,7 @@ function RegionSelectorOverlay() {
             annotatedUrl.set("");
             undoDepth.set(0);
             polylinePoints.set([]);
+            clearOverlayOcrState();
             overlayStage.set("idle");
           } else {
             handleCancelRegion();
@@ -2643,62 +2926,94 @@ function RegionSelectorOverlay() {
       >
         {/* 空闲态整屏微暗提示，无强塞预设选区框 */}
         {stage() === "idle" && !hoverWindowRect() ? (
-          <View style={{ position: "absolute", left: 0, top: 0, right: 0, bottom: 0, backgroundColor: T.idleDimMask }} />
+          <View style={{ position: "absolute", left: 0, top: 0, right: 0, bottom: 0, backgroundColor: getTheme().idleDimMask }} />
         ) : null}
 
-        {/* 悬停高亮窗口 / 拖拽选区 / 已锁定选区的 4 象限遮罩 + 边框 */}
-        {(() => {
-          const box = activeSelection();
-          if (!box) return null;
-          const isIdleHover = stage() === "idle";
-          const maskColor = isIdleHover ? T.idleDimMask : T.dimMask;
-          const pillLeft = box.y < 28 ? box.x + 8 : box.x;
-          const pillTop = box.y >= 28 ? box.y - 26 : box.y + 8;
-          const ctrlHover = isIdleHover ? hoverControlHover() : null;
-          const ctrlBox = ctrlHover ? ctrlHover.rect : null;
-          const ctrlLabel = ctrlHover ? formatControlLabel(ctrlHover.controlType, ctrlHover.name, 26) : "";
-          const curOverlay = ob();
-          const ctrlPillLeft = ctrlBox
-            ? Math.max(0, Math.min(ctrlBox.x, Math.max(0, curOverlay.width - 236)))
-            : 0;
-          let ctrlPillTop = ctrlBox
-            ? ctrlBox.y >= 28
-              ? ctrlBox.y - 24
-              : ctrlBox.y + ctrlBox.h + 4
-            : 0;
-          if (ctrlBox && ctrlPillTop + 20 > curOverlay.height) {
-            ctrlPillTop = Math.max(0, curOverlay.height - 20);
-          }
-          return (
-            <>
-              <View style={{ position: "absolute", left: 0, top: 0, right: 0, height: Math.max(0, box.y), backgroundColor: maskColor }} />
-              <View style={{ position: "absolute", left: 0, top: box.y + box.h, right: 0, bottom: 0, backgroundColor: maskColor }} />
-              <View style={{ position: "absolute", left: 0, top: box.y, width: Math.max(0, box.x), height: box.h, backgroundColor: maskColor }} />
-              <View style={{ position: "absolute", left: box.x + box.w, top: box.y, right: 0, height: box.h, backgroundColor: maskColor }} />
+        {/* 悬停高亮窗口 / 拖拽选区 / 已锁定选区的 4 象限遮罩 + 边框（持久化节点原地更新样式，拖拽零重建） */}
+        {hasSelection() ? (
+          <>
+            <View
+              style={{
+                position: "absolute",
+                left: 0,
+                top: 0,
+                right: 0,
+                height: Math.max(0, activeSelection()?.y ?? 0),
+                backgroundColor: stage() === "idle" ? getTheme().idleDimMask : getTheme().dimMask,
+              }}
+            />
+            <View
+              style={{
+                position: "absolute",
+                left: 0,
+                top: (activeSelection()?.y ?? 0) + (activeSelection()?.h ?? 0),
+                right: 0,
+                bottom: 0,
+                backgroundColor: stage() === "idle" ? getTheme().idleDimMask : getTheme().dimMask,
+              }}
+            />
+            <View
+              style={{
+                position: "absolute",
+                left: 0,
+                top: activeSelection()?.y ?? 0,
+                width: Math.max(0, activeSelection()?.x ?? 0),
+                height: activeSelection()?.h ?? 0,
+                backgroundColor: stage() === "idle" ? getTheme().idleDimMask : getTheme().dimMask,
+              }}
+            />
+            <View
+              style={{
+                position: "absolute",
+                left: (activeSelection()?.x ?? 0) + (activeSelection()?.w ?? 0),
+                top: activeSelection()?.y ?? 0,
+                right: 0,
+                height: activeSelection()?.h ?? 0,
+                backgroundColor: stage() === "idle" ? getTheme().idleDimMask : getTheme().dimMask,
+              }}
+            />
 
-              {/* 已开启标注后的 1:1 就地图像层 */}
-              {!isIdleHover && annotatedUrl() ? (
-                <Image
-                  src={annotatedUrl()}
-                  style={{ position: "absolute", left: box.x, top: box.y, width: box.w, height: box.h, objectFit: "fill" }}
-                />
-              ) : null}
-
-              {/* 选区 / 窗口探测紫罗兰细边框 */}
-              <View
+            {/* 已开启标注后的 1:1 就地图像层 */}
+            {stage() !== "idle" && annotatedUrl() ? (
+              <Image
+                src={annotatedUrl()}
                 style={{
                   position: "absolute",
-                  left: box.x,
-                  top: box.y,
-                  width: box.w,
-                  height: box.h,
-                  borderWidth: isIdleHover ? 2 : 1.5,
-                  borderColor: isIdleHover ? T.violetTint : T.selectionBorder,
+                  left: activeSelection()?.x ?? 0,
+                  top: activeSelection()?.y ?? 0,
+                  width: activeSelection()?.w ?? 0,
+                  height: activeSelection()?.h ?? 0,
+                  objectFit: "fill",
                 }}
               />
+            ) : null}
 
-              {/* 悬停窗口内的 UIA/MSAA 子控件精细吸附高亮 */}
-              {ctrlBox ? (
+            {/* 选区 / 窗口探测紫罗兰细边框 */}
+            <View
+              style={{
+                position: "absolute",
+                left: activeSelection()?.x ?? 0,
+                top: activeSelection()?.y ?? 0,
+                width: activeSelection()?.w ?? 0,
+                height: activeSelection()?.h ?? 0,
+                borderWidth: stage() === "idle" ? 2 : 1.5,
+                borderColor: stage() === "idle" ? getTheme().violetTint : getTheme().selectionBorder,
+              }}
+            />
+
+            {/* 悬停窗口内的 UIA/MSAA 子控件精细吸附高亮（仅 idle 态渲染） */}
+            {stage() === "idle" && hoverControlHover() ? (() => {
+              const T = getTheme();
+              const ctrlHover = hoverControlHover()!;
+              const ctrlBox = ctrlHover.rect;
+              const ctrlLabel = formatControlLabel(ctrlHover.controlType, ctrlHover.name, 26);
+              const curOverlay = ob();
+              const ctrlPillLeft = Math.max(0, Math.min(ctrlBox.x, Math.max(0, curOverlay.width - 236)));
+              let ctrlPillTop = ctrlBox.y >= 28 ? ctrlBox.y - 24 : ctrlBox.y + ctrlBox.h + 4;
+              if (ctrlPillTop + 20 > curOverlay.height) {
+                ctrlPillTop = Math.max(0, curOverlay.height - 20);
+              }
+              return (
                 <>
                   <View
                     style={{
@@ -2745,60 +3060,58 @@ function RegionSelectorOverlay() {
                     </Text>
                   </View>
                 </>
-              ) : null}
+              );
+            })() : null}
 
-              {/* 8 个 Snipaste 风格调大小手柄 */}
-              {!isIdleHover && activeTool() === "none" && box.w >= 20 && box.h >= 20
-                ? getSelectionHandles(box).map((h) => (
-                    <View
-                      style={{
-                        position: "absolute",
-                        left: Math.round(h.x - 4),
-                        top: Math.round(h.y - 4),
-                        width: 8,
-                        height: 8,
-                        borderRadius: 2,
-                        backgroundColor: "#FFFFFF",
-                        borderWidth: 1.5,
-                        borderColor: T.accentSolid,
-                      }}
-                    />
-                  ))
-                : null}
-
-              {/* 左上角分辨率小标签 */}
-              {box.w >= 24 && box.h >= 16 ? (
-                <View
-                  style={{
-                    position: "absolute",
-                    left: pillLeft,
-                    top: pillTop,
-                    height: 22,
-                    borderRadius: 6,
-                    backgroundColor: T.glassToolbar,
-                    borderWidth: 1,
-                    borderColor: T.borderHairline,
-                    paddingLeft: 8,
-                    paddingRight: 8,
-                    justifyContent: "center",
-                    boxShadow: [{ x: 0, y: 2, blur: 8, color: "rgba(0, 0, 0, 0.38)" }],
-                  }}
-                >
-                  <Text
+            {/* 8 个 Snipaste 风格调大小手柄（仅锁定选区后渲染，拖拽画框期零开销） */}
+            {stage() === "selected" && activeTool() === "none" && r().w >= 20 && r().h >= 20
+              ? getSelectionHandles(r()).map((h) => (
+                  <View
                     style={{
-                      color: T.textPrimary,
-                      fontSize: 11,
-                      fontWeight: "600",
-                      fontVariant: ["tabular-nums"],
+                      position: "absolute",
+                      left: Math.round(h.x - 4),
+                      top: Math.round(h.y - 4),
+                      width: 8,
+                      height: 8,
+                      borderRadius: 2,
+                      backgroundColor: "#FFFFFF",
+                      borderWidth: 1.5,
+                      borderColor: getTheme().accentSolid,
                     }}
-                  >
-                    {sizePillText()}
-                  </Text>
-                </View>
-              ) : null}
-            </>
-          );
-        })()}
+                  />
+                ))
+              : null}
+
+            {/* 左上角分辨率小标签（持久化节点原地更新位置与文字） */}
+            <View
+              style={{
+                position: "absolute",
+                left: (activeSelection()?.y ?? 0) < 28 ? (activeSelection()?.x ?? 0) + 8 : (activeSelection()?.x ?? 0),
+                top: (activeSelection()?.y ?? 0) >= 28 ? (activeSelection()?.y ?? 0) - 26 : (activeSelection()?.y ?? 0) + 8,
+                height: 22,
+                borderRadius: 6,
+                backgroundColor: getTheme().glassToolbar,
+                borderWidth: 1,
+                borderColor: getTheme().borderHairline,
+                paddingLeft: 8,
+                paddingRight: 8,
+                justifyContent: "center",
+                opacity: (activeSelection()?.w ?? 0) >= 24 && (activeSelection()?.h ?? 0) >= 16 ? 1 : 0,
+              }}
+            >
+              <Text
+                style={{
+                  color: getTheme().textPrimary,
+                  fontSize: 11,
+                  fontWeight: "600",
+                  fontVariant: ["tabular-nums"],
+                }}
+              >
+                {sizePillText()}
+              </Text>
+            </View>
+          </>
+        ) : null}
 
         {/* 所见即所得实时标注预览层（支持箭头/直线/椭圆/矩形/画笔/折线/涂抹/马赛克/文字） */}
         {(isAnnotDragging() || (activeTool() === "polyline" && polylinePoints().length > 0)) &&
@@ -2954,7 +3267,9 @@ function RegionSelectorOverlay() {
         ) : null}
 
         {/* 顶部轻量操作提示 */}
-        {stage() === "idle" ? (
+        {stage() === "idle" ? (() => {
+          const T = getTheme();
+          return (
           <View style={{ position: "absolute", top: 16, left: 0, right: 0, alignItems: "center" }}>
             <View
               style={{
@@ -3010,10 +3325,12 @@ function RegionSelectorOverlay() {
               </View>
             </View>
           </View>
-        ) : null}
+          );
+        })() : null}
 
         {/* 屏幕拾色器 8× 放大镜浮层（idle 悬停显示，方向键微调，C 复制 HEX） */}
         {stage() === "idle" && colorSample() && colorSample()!.ok ? (() => {
+          const T = getTheme();
           const cs = colorSample()!;
           const ptr = colorPointerPos();
           const curOb = ob();
@@ -3082,7 +3399,9 @@ function RegionSelectorOverlay() {
       </View>
 
       {/* Snipaste 一体化就地浮动工具栏（兄弟节点，不被遮罩拖拽手势抢夺） */}
-      {showToolbar() ? (
+      {showToolbar() ? (() => {
+        const T = getTheme();
+        return (
         <>
           <View
             onLayout={(e) => {
@@ -3122,7 +3441,7 @@ function RegionSelectorOverlay() {
                 return (
                   <Button
                     onPress={() => handleToggleTool(item.id)}
-                    tooltip={item.label}
+                    tooltip={pixTooltip(item.label)}
                     accessibilityLabel={item.label}
                     hoverStyle={{ backgroundColor: selected ? T.accentSoftBg : T.ghostHover }}
                     activeStyle={{ transform: [{ scale: 0.94 }] }}
@@ -3158,7 +3477,7 @@ function RegionSelectorOverlay() {
             <Button
               onPress={handleUndo}
               disabled={undoDepth() === 0}
-              tooltip={undoDepth() > 0 ? `撤销 (${undoDepth()})` : "撤销"}
+              tooltip={pixTooltip(undoDepth() > 0 ? `撤销 (${undoDepth()})` : "撤销")}
               accessibilityLabel="撤销"
               hoverStyle={{ backgroundColor: T.ghostHover }}
               activeStyle={{ transform: [{ scale: 0.94 }] }}
@@ -3182,7 +3501,7 @@ function RegionSelectorOverlay() {
             <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
               <Button
                 onPress={handleOverlayOcr}
-                tooltip="离线 OCR 识别文字"
+                tooltip={pixTooltip("离线 OCR 识别文字")}
                 accessibilityLabel="OCR识字"
                 hoverStyle={{ backgroundColor: T.accentSoftBg }}
                 activeStyle={{ transform: [{ scale: 0.94 }] }}
@@ -3208,7 +3527,7 @@ function RegionSelectorOverlay() {
 
               <Button
                 onPress={handleOverlayRecord}
-                tooltip="录制当前选区为 MP4"
+                tooltip={pixTooltip("录制当前选区为 MP4")}
                 accessibilityLabel="录制选区"
                 hoverStyle={{ backgroundColor: T.dangerHover }}
                 activeStyle={{ transform: [{ scale: 0.94 }] }}
@@ -3243,7 +3562,7 @@ function RegionSelectorOverlay() {
 
               <Button
                 onPress={handleOverlayScroll}
-                tooltip="沿选区滚动采集长截图（纵/横）"
+                tooltip={pixTooltip("沿选区滚动采集长截图（纵/横）")}
                 accessibilityLabel="滚动长截图"
                 hoverStyle={{ backgroundColor: "rgba(52, 211, 153, 0.22)" }}
                 activeStyle={{ transform: [{ scale: 0.94 }] }}
@@ -3268,7 +3587,7 @@ function RegionSelectorOverlay() {
             <View style={{ flexDirection: "row", alignItems: "center", gap: 2 }}>
               <Button
                 onPress={handleOverlayPin}
-                tooltip="贴图到桌面"
+                tooltip={pixTooltip("贴图到桌面")}
                 accessibilityLabel="贴图"
                 hoverStyle={{ backgroundColor: T.ghostHover }}
                 activeStyle={{ transform: [{ scale: 0.94 }] }}
@@ -3287,7 +3606,7 @@ function RegionSelectorOverlay() {
 
               <Button
                 onPress={handleOverlaySave}
-                tooltip="保存 PNG"
+                tooltip={pixTooltip("保存 PNG")}
                 accessibilityLabel="保存"
                 hoverStyle={{ backgroundColor: T.ghostHover }}
                 activeStyle={{ transform: [{ scale: 0.94 }] }}
@@ -3306,7 +3625,7 @@ function RegionSelectorOverlay() {
 
               <Button
                 onPress={handleCancelRegion}
-                tooltip="关闭 (ESC)"
+                tooltip={pixTooltip("关闭 (ESC)")}
                 accessibilityLabel="关闭"
                 hoverStyle={{ backgroundColor: "rgba(244, 63, 94, 0.18)" }}
                 activeStyle={{ transform: [{ scale: 0.94 }] }}
@@ -3329,7 +3648,7 @@ function RegionSelectorOverlay() {
             {/* 隔离主动作：复制 */}
             <Button
               onPress={handleOverlayCopy}
-              tooltip="复制到剪贴板并完成"
+              tooltip={pixTooltip("复制到剪贴板并完成")}
               accessibilityLabel="复制并完成"
               hoverStyle={{ backgroundColor: T.accentHover }}
               activeStyle={{ backgroundColor: T.accentActive, transform: [{ scale: 0.95 }] }}
@@ -3352,63 +3671,59 @@ function RegionSelectorOverlay() {
             </Button>
           </View>
 
-          {/* 离线 OCR 浮层卡片 */}
-          {overlayOcrText() !== null ? (
-            <View
+          {/* 离线 OCR 原文热区（叠加在截图选区上，点击可选中行并按阅读顺序复制） */}
+          {overlayOcrOverlayVisible() && overlayOcrBlocks().length > 0 ? (
+            <OcrTextOverlay
+              visible={overlayOcrOverlayVisible()}
+              blocks={overlayOcrBlocks()}
+              imageWidth={overlayOcrImageSize().width}
+              imageHeight={overlayOcrImageSize().height}
+              displayRect={{
+                left: r().x,
+                top: r().y,
+                width: r().w,
+                height: r().h,
+              }}
+              selectedIndices={overlayOcrSelectedBoxes()}
+              onToggleIndex={toggleOverlayOcrBoxSelection}
+            />
+          ) : null}
+
+          {/* 离线 OCR 浮层卡片（与图像查看器共用 OcrResultPanel，功能完全一致） */}
+          {overlayOcrBusy() || overlayOcrText() !== null ? (
+            <OcrResultPanel
+              busy={overlayOcrBusy()}
+              stage={overlayOcrStage()}
+              progressDone={overlayOcrProgress().done}
+              progressTotal={overlayOcrProgress().total}
+              elapsedMs={overlayOcrMs()}
+              cached={false}
+              error={overlayOcrError()}
+              text={overlayOcrText() ?? ""}
+              markdown={overlayOcrMarkdown()}
+              view={overlayOcrView()}
+              onViewChange={(mode) => overlayOcrView.set(mode)}
+              blocks={overlayOcrBlocks()}
+              layout={overlayOcrLayout()}
+              figures={overlayOcrFigures()}
+              overlayVisible={overlayOcrOverlayVisible()}
+              onToggleOverlay={() => overlayOcrOverlayVisible.update((v) => !v)}
+              selectedIndices={overlayOcrSelectedBoxes()}
+              onClearSelection={() => overlayOcrSelectedBoxes.set([])}
+              onSelectAll={() => overlayOcrSelectedBoxes.set(overlayOcrBlocks().map((_, i) => i))}
+              onCopy={() => handleCopyOverlayOcr(false)}
+              onCopyAndFinish={() => handleCopyOverlayOcr(true)}
+              onRerun={handleOverlayOcr}
+              onClose={() => clearOverlayOcrState()}
               style={{
                 position: "absolute",
-                left: Math.max(16, Math.min(vp().width - 356, r().x)),
-                top: Math.max(16, Math.min(vp().height - 220, r().y + 8)),
-                width: 340,
-                maxHeight: 280,
+                left: Math.max(16, Math.min(vp().width - 384, r().x)),
+                top: Math.max(16, Math.min(vp().height - 340, r().y + 8)),
                 backgroundColor: T.glassToolbar,
-                borderRadius: 10,
-                borderWidth: 1,
                 borderColor: T.borderActiveViolet,
-                padding: 12,
-                gap: 8,
-                boxShadow: [{ x: 0, y: 8, blur: 24, color: "rgba(0, 0, 0, 0.55)" }],
               }}
-            >
-              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
-                <Text style={{ color: T.violetTint, fontSize: 12, fontWeight: "600" }}>
-                  {`离线 OCR · ${Math.round(overlayOcrMs())}ms`}
-                </Text>
-                <View style={{ flexDirection: "row", gap: 6 }}>
-                  <Button
-                    onPress={() => {
-                      const txt = overlayOcrText() ?? "";
-                      PixWitCore.copyText(txt);
-                      statusHint.set("已复制 OCR 文本");
-                      closeOverlaySilently(true);
-                    }}
-                    hoverStyle={{ backgroundColor: T.accentHover }}
-                    style={{
-                      height: 24,
-                      paddingLeft: 9,
-                      paddingRight: 9,
-                      borderRadius: 5,
-                      backgroundColor: T.accentSolid,
-                      justifyContent: "center",
-                    }}
-                  >
-                    <Text style={{ color: T.textOnAccent, fontSize: 11, fontWeight: "600" }}>复制并完成</Text>
-                  </Button>
-                  <Button
-                    onPress={() => overlayOcrText.set(null)}
-                    hoverStyle={{ backgroundColor: T.ghostHover }}
-                    style={{ width: 24, height: 24, borderRadius: 5, alignItems: "center", justifyContent: "center" }}
-                  >
-                    <Image src={closeIcon} style={{ width: 10, height: 10, tintColor: T.textSecondary }} />
-                  </Button>
-                </View>
-              </View>
-              <Scroll style={{ maxHeight: 190 }}>
-                <Text style={{ color: T.textPrimary, fontSize: 12 }}>
-                  {overlayOcrText()}
-                </Text>
-              </Scroll>
-            </View>
+              scrollMaxHeight={200}
+            />
           ) : null}
 
           {/* 渐进式样式二级浮条（选中标注工具后出现） */}
@@ -3448,7 +3763,7 @@ function RegionSelectorOverlay() {
                     return (
                       <Button
                         onPress={() => activeThickness.set(opt.value)}
-                        tooltip={`粗细: ${opt.label}`}
+                        tooltip={pixTooltip(`粗细: ${opt.label}`)}
                         hoverStyle={{ backgroundColor: T.ghostHover }}
                         style={{
                           width: 22,
@@ -3604,9 +3919,12 @@ function RegionSelectorOverlay() {
             </View>
           ) : null}
         </>
-      ) : null}
+        );
+      })() : null}
 
-      {toastMessage() ? (
+      {toastMessage() ? (() => {
+        const T = getTheme();
+        return (
         <View style={{ position: "absolute", bottom: 24, left: 0, right: 0, alignItems: "center", pointerEvents: "none" }}>
           <View
             style={{
@@ -3624,10 +3942,8 @@ function RegionSelectorOverlay() {
             <Text style={{ color: T.textPrimary, fontSize: 11.5, fontWeight: "500" }}>{toastMessage()}</Text>
           </View>
         </View>
-      ) : null}
-    </View>
         );
-      })()}
+      })() : null}
     </View>
   );
 }
@@ -4072,7 +4388,7 @@ function StickyNoteView() {
           >
             <Button
               onPress={() => applyStickyZoom(stickyZoom() - 0.25)}
-              tooltip="缩小 (也可使用滚轮)"
+              tooltip={pixTooltip("缩小 (也可使用滚轮)")}
               hoverStyle={{ backgroundColor: T.ghostHover }}
               style={{ width: 18, height: 18, borderRadius: 999, alignItems: "center", justifyContent: "center" }}
             >
@@ -4083,7 +4399,7 @@ function StickyNoteView() {
             </Text>
             <Button
               onPress={() => applyStickyZoom(stickyZoom() + 0.25)}
-              tooltip="放大 (也可使用滚轮)"
+              tooltip={pixTooltip("放大 (也可使用滚轮)")}
               hoverStyle={{ backgroundColor: T.ghostHover }}
               style={{ width: 18, height: 18, borderRadius: 999, alignItems: "center", justifyContent: "center" }}
             >
@@ -4091,7 +4407,7 @@ function StickyNoteView() {
             </Button>
             <Button
               onPress={cycleOpacity}
-              tooltip="切换透明度"
+              tooltip={pixTooltip("切换透明度")}
               hoverStyle={{ backgroundColor: T.ghostHover }}
               style={{ paddingLeft: 5, paddingRight: 5, height: 18, borderRadius: 999, alignItems: "center", justifyContent: "center" }}
             >
@@ -4112,7 +4428,7 @@ function StickyNoteView() {
                 }
                 showToast(res.message);
               }}
-              tooltip="一键透明纯色背景 / 恢复"
+              tooltip={pixTooltip("一键透明纯色背景 / 恢复")}
               hoverStyle={{ backgroundColor: T.ghostHover }}
               style={{ paddingLeft: 5, paddingRight: 5, height: 18, borderRadius: 999, alignItems: "center", justifyContent: "center" }}
             >
@@ -4127,7 +4443,7 @@ function StickyNoteView() {
                   enterStickyCropMode();
                 }
               }}
-              tooltip="局部裁剪 (Ctrl+X)"
+              tooltip={pixTooltip("局部裁剪 (Ctrl+X)")}
               hoverStyle={{ backgroundColor: T.ghostHover }}
               style={{
                 paddingLeft: 5,
@@ -4146,7 +4462,7 @@ function StickyNoteView() {
 
             <Button
               onPress={handleStickyCopy}
-              tooltip="复制"
+              tooltip={pixTooltip("复制")}
               hoverStyle={{ backgroundColor: T.ghostHover }}
               style={{ width: 20, height: 20, borderRadius: 999, alignItems: "center", justifyContent: "center" }}
             >
@@ -4154,7 +4470,7 @@ function StickyNoteView() {
             </Button>
             <Button
               onPress={handleStickySave}
-              tooltip="保存"
+              tooltip={pixTooltip("保存")}
               hoverStyle={{ backgroundColor: T.ghostHover }}
               style={{ width: 20, height: 20, borderRadius: 999, alignItems: "center", justifyContent: "center" }}
             >
@@ -4164,7 +4480,7 @@ function StickyNoteView() {
               onPress={() => {
                 if (isAvailable) Window.get("sticky-note")?.close();
               }}
-              tooltip="关闭贴图"
+              tooltip={pixTooltip("关闭贴图")}
               hoverStyle={{ backgroundColor: T.dangerHoverBg }}
               style={{ width: 20, height: 20, borderRadius: 999, alignItems: "center", justifyContent: "center" }}
             >
@@ -4350,7 +4666,7 @@ function RecordingBarView() {
 
               <Button
                 onPress={() => setRecordingAnnotationActive(!recAnnotActive())}
-                tooltip={tr("切换录制实时标注（本轮笔迹会进入视频）", "Toggle live annotation during recording (strokes are burned into the video)")}
+                tooltip={pixTooltip(tr("切换录制实时标注（本轮笔迹会进入视频）", "Toggle live annotation during recording (strokes are burned into the video)"))}
                 hoverStyle={{ backgroundColor: annotOn ? T.accentSoftBg : T.ghostHover }}
                 style={{
                   height: 26,

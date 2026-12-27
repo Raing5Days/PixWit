@@ -1,5 +1,6 @@
 import { Image, List, PanResponder, Scroll, signal, Text, Video, View, type ViewRef } from "nsh";
 import { Button, Input } from "nsh/base";
+import { pixTooltip } from "./PixTooltip";
 import { isAvailable, Window } from "nsh/desktop";
 import { PixWitCore } from "pixwit-native";
 
@@ -34,6 +35,17 @@ import {
   resolveViewerOcrTargetPath,
   shouldCaptureViewerNavKeys,
 } from "./viewerLogic";
+import {
+  computeContainedImageRect,
+  pickDefaultOcrView,
+  resolveOcrCopyPayload,
+  type OcrAsyncPoll,
+  type OcrBox,
+  type OcrFigure,
+  type OcrLayoutBlock,
+} from "./ocrLogic";
+import { OcrResultPanel } from "./OcrResultPanel";
+import { OcrTextOverlay } from "./OcrTextOverlay";
 import { openVideoPicker } from "./VideoPickerWindow";
 import {
   clampPlaybackTime,
@@ -165,39 +177,6 @@ interface CopyResult {
   message: string;
 }
 
-interface OcrLayoutBlock {
-  kind: string;
-  text: string;
-  x: number;
-  y: number;
-  width: number;
-  height: number;
-}
-
-interface OcrFigure {
-  index: number;
-  x: number;
-  y: number;
-  width: number;
-  height: number;
-  areaRatio?: number;
-}
-
-interface OcrAsyncResult {
-  ready: boolean;
-  inFlight: boolean;
-  requestId: number;
-  result?: {
-    ok: boolean;
-    text?: string;
-    markdown?: string;
-    layout?: OcrLayoutBlock[];
-    figures?: OcrFigure[];
-    elapsedMs?: number;
-    error?: string | null;
-  } | null;
-}
-
 interface InsightResult {
   ok: boolean;
   path?: string;
@@ -306,11 +285,19 @@ const viewerOcrText = signal<string | null>(null);
 const viewerOcrMarkdown = signal<string>("");
 const viewerOcrView = signal<"markdown" | "text">("markdown");
 const viewerOcrElapsed = signal<number>(0);
+const viewerOcrCached = signal<boolean>(false);
+const viewerOcrBlocks = signal<OcrBox[]>([]);
+const viewerOcrImageSize = signal<{ width: number; height: number }>({ width: 0, height: 0 });
 const viewerOcrLayout = signal<OcrLayoutBlock[]>([]);
 const viewerOcrFigures = signal<OcrFigure[]>([]);
 const viewerOcrHasContent = signal<boolean>(false);
 const viewerOcrBusy = signal<boolean>(false);
+const viewerOcrStage = signal<string>("");
+const viewerOcrProgress = signal<{ done: number; total: number }>({ done: 0, total: 0 });
+const viewerOcrOverlayVisible = signal<boolean>(false);
+const viewerOcrSelectedBoxes = signal<number[]>([]);
 const viewerOcrError = signal<string | null>(null);
+const viewerStageSize = signal<{ width: number; height: number }>({ width: 0, height: 0 });
 const viewerInsightOpen = signal<boolean>(false);
 const viewerInsightSummary = signal<string>("");
 const viewerInsightMarkdown = signal<string>("");
@@ -407,6 +394,13 @@ function clearViewerOcrState() {
   viewerOcrPollTimer = clearViewerPollTimer(viewerOcrPollTimer);
   viewerOcrTargetPath = "";
   viewerOcrBusy.set(false);
+  viewerOcrStage.set("");
+  viewerOcrProgress.set({ done: 0, total: 0 });
+  viewerOcrCached.set(false);
+  viewerOcrBlocks.set([]);
+  viewerOcrImageSize.set({ width: 0, height: 0 });
+  viewerOcrOverlayVisible.set(false);
+  viewerOcrSelectedBoxes.set([]);
   viewerOcrError.set(null);
   viewerOcrText.set(null);
   viewerOcrMarkdown.set("");
@@ -1590,7 +1584,7 @@ function requireSavedViewerImage(): boolean {
   return false;
 }
 
-function handleViewerOcr() {
+function handleViewerOcr(forceRefresh = false) {
   if (!requireSavedViewerImage()) return;
   clearViewerInsightState();
   clearViewerOcrState();
@@ -1625,9 +1619,11 @@ function handleViewerOcr() {
   }
 
   viewerOcrBusy.set(true);
+  viewerOcrStage.set("detecting");
+  viewerOcrProgress.set({ done: 0, total: 0 });
   viewerOcrError.set(null);
   galleryStatus.set(tr("正在离线识别文字并生成 Markdown（后台线程）...", "Running offline OCR and building Markdown in background..."));
-  const tokenId = parseRequestToken(PixWitCore.requestOcrImageAsync(requestPath, true));
+  const tokenId = parseRequestToken(PixWitCore.requestOcrImageAsyncForce(requestPath, true, forceRefresh));
   if (tokenId <= 0) {
     viewerOcrBusy.set(false);
     const msg = "无法启动离线 OCR 任务";
@@ -1639,12 +1635,22 @@ function handleViewerOcr() {
   viewerOcrTargetPath = requestPath;
   const poll = () => {
     if (viewerOcrRequestId !== tokenId) return;
-    const asyncRes = parseJson<OcrAsyncResult>(PixWitCore.pollOcrImage(), {
+    const asyncRes = parseJson<OcrAsyncPoll>(PixWitCore.pollOcrImage(), {
       ready: false,
       inFlight: false,
       requestId: 0,
+      stage: "",
+      progressDone: 0,
+      progressTotal: 0,
       result: null,
     });
+    if (asyncRes.inFlight && asyncRes.requestId === tokenId) {
+      if (asyncRes.stage) viewerOcrStage.set(asyncRes.stage);
+      viewerOcrProgress.set({
+        done: asyncRes.progressDone ?? 0,
+        total: asyncRes.progressTotal ?? 0,
+      });
+    }
     if (!(asyncRes.ready && !asyncRes.inFlight && asyncRes.requestId === tokenId && asyncRes.result)) {
       viewerOcrPollTimer = setTimeout(poll, 50);
       return;
@@ -1666,25 +1672,35 @@ function handleViewerOcr() {
       return;
     }
     viewerOcrBusy.set(false);
+    viewerOcrStage.set("done");
     const res = asyncRes.result;
     if (!res.ok) {
       const msg = res.error ?? "OCR 失败";
       viewerOcrError.set(msg);
       viewerOcrText.set("");
       viewerOcrMarkdown.set("");
+      viewerOcrBlocks.set([]);
       viewerOcrHasContent.set(false);
       galleryStatus.set(msg);
       return;
     }
     const text = (res.text ?? "").trim();
     const md = (res.markdown ?? "").trim() ? (res.markdown as string) : text;
+    const blocks = Array.isArray(res.blocks) ? res.blocks : [];
+    const imgW = res.imageWidth && res.imageWidth > 0 ? res.imageWidth : (shown.width || 0);
+    const imgH = res.imageHeight && res.imageHeight > 0 ? res.imageHeight : (shown.height || 0);
     viewerOcrElapsed.set(res.elapsedMs ?? 0);
+    viewerOcrCached.set(Boolean(res.cached));
+    viewerOcrBlocks.set(blocks);
+    viewerOcrImageSize.set({ width: imgW, height: imgH });
+    viewerOcrSelectedBoxes.set([]);
+    viewerOcrOverlayVisible.set(blocks.length > 0);
     viewerOcrLayout.set(Array.isArray(res.layout) ? res.layout : []);
     viewerOcrFigures.set(Array.isArray(res.figures) ? res.figures : []);
     viewerOcrHasContent.set(Boolean(text || md.trim()));
     viewerOcrText.set(text || (md.trim() ? md : ""));
     viewerOcrMarkdown.set(md);
-    viewerOcrView.set(md.trim() && md.trim() !== text.trim() ? "markdown" : "text");
+    viewerOcrView.set(pickDefaultOcrView(text, md));
     if (text) {
       const targetKey = normalizePathKey(requestPath);
       galleryItems.update((list) =>
@@ -1694,10 +1710,13 @@ function handleViewerOcr() {
     const layoutCount = viewerOcrLayout().length;
     const figureCount = viewerOcrFigures().length;
     if (viewerOcrHasContent()) {
+      const timing = res.cached
+        ? tr("缓存命中", "cache hit")
+        : `${viewerOcrElapsed().toFixed(0)} ms`;
       galleryStatus.set(
         tr(
-          `OCR 完成（${viewerOcrElapsed().toFixed(0)} ms）· ${layoutCount} 个版式块 · ${figureCount} 个图区块`,
-          `OCR complete (${viewerOcrElapsed().toFixed(0)} ms) · ${layoutCount} layout blocks · ${figureCount} figure regions`,
+          `OCR 完成（${timing}）· ${layoutCount} 个版式块 · ${figureCount} 个图区块`,
+          `OCR complete (${timing}) · ${layoutCount} layout blocks · ${figureCount} figure regions`,
         ),
       );
     } else {
@@ -1707,18 +1726,32 @@ function handleViewerOcr() {
   poll();
 }
 
-function currentViewerOcrTextForCopy(): string {
-  return viewerOcrView() === "markdown" ? (viewerOcrMarkdown() || viewerOcrText() || "") : (viewerOcrText() || "");
+function toggleViewerOcrBoxSelection(idx: number) {
+  viewerOcrSelectedBoxes.update((prev) =>
+    prev.includes(idx) ? prev.filter((i) => i !== idx) : [...prev, idx],
+  );
 }
 
 function handleCopyViewerOcr() {
-  if (!viewerOcrHasContent()) {
+  const payload = resolveOcrCopyPayload({
+    view: viewerOcrView(),
+    text: viewerOcrText() ?? "",
+    markdown: viewerOcrMarkdown(),
+    blocks: viewerOcrBlocks(),
+    selectedIndices: viewerOcrSelectedBoxes(),
+  });
+  if (!payload.content.trim()) {
     galleryStatus.set(tr("当前没有可复制的 OCR 内容", "No OCR content to copy"));
     return;
   }
-  const txt = currentViewerOcrTextForCopy();
-  if (PixWitCore.copyText(txt)) {
-    galleryStatus.set(viewerOcrView() === "markdown" ? tr("已复制 Markdown", "Markdown copied") : tr("已复制识别文本", "Recognized text copied"));
+  if (PixWitCore.copyText(payload.content)) {
+    galleryStatus.set(
+      payload.isSelection
+        ? tr(`已复制选中的 ${viewerOcrSelectedBoxes().length} 行文字`, `Copied ${viewerOcrSelectedBoxes().length} selected lines`)
+        : viewerOcrView() === "markdown"
+          ? tr("已复制 Markdown", "Markdown copied")
+          : tr("已复制识别文本", "Recognized text copied"),
+    );
   }
 }
 
@@ -3134,8 +3167,14 @@ export function ViewerWindow() {
           ) : (
           <View
             onLayout={(e) => {
-              viewerStageWidth = e.bounds.size.width;
-              viewerStageHeight = e.bounds.size.height;
+              const w = e.bounds.size.width;
+              const h = e.bounds.size.height;
+              viewerStageWidth = w;
+              viewerStageHeight = h;
+              const prev = viewerStageSize();
+              if (prev.width !== w || prev.height !== h) {
+                viewerStageSize.set({ width: w, height: h });
+              }
             }}
             {...viewerPan.panHandlers}
             onWheel={(e) => {
@@ -3166,6 +3205,15 @@ export function ViewerWindow() {
               const displayed = currentDisplayedViewerImage();
               const loading = viewerImageLoading();
               if (displayed?.ok && displayed.dataUrl) {
+                const ocrBlocks = viewerOcrBlocks();
+                const showLiveText = !currentIsVideo() && viewerOcrOverlayVisible() && ocrBlocks.length > 0;
+                const stage = viewerStageSize();
+                const ocrImgSize = viewerOcrImageSize();
+                const boxImgW = ocrImgSize.width > 0 ? ocrImgSize.width : (displayed.width || 0);
+                const boxImgH = ocrImgSize.height > 0 ? ocrImgSize.height : (displayed.height || 0);
+                const containedRect = showLiveText
+                  ? computeContainedImageRect(stage.width * 0.92, stage.height * 0.86, boxImgW, boxImgH)
+                  : { left: 0, top: 0, width: 0, height: 0 };
                 return (
                   <>
                     <View
@@ -3180,14 +3228,33 @@ export function ViewerWindow() {
                           { scale: viewerZoom() },
                           { rotate: `${viewerRotation()}deg` },
                         ],
-                        // Keep the transformed image out of hit testing so location coordinates stay on the stable stage.
-                        pointerEvents: "none",
+                        // Keep the transformed image out of hit testing when Live Text overlay is hidden;
+                        // when visible, use box-none so text boxes are clickable while empty space still pans.
+                        pointerEvents: showLiveText ? "box-none" : "none",
                       }}
                     >
-                      <Image
-                        src={displayed.dataUrl}
-                        style={{ width: "92%", height: "86%", objectFit: "contain" }}
-                      />
+                      <View
+                        style={{
+                          width: "92%",
+                          height: "86%",
+                          position: "relative",
+                          pointerEvents: showLiveText ? "box-none" : "none",
+                        }}
+                      >
+                        <Image
+                          src={displayed.dataUrl}
+                          style={{ width: "100%", height: "100%", objectFit: "contain", pointerEvents: "none" }}
+                        />
+                        <OcrTextOverlay
+                          visible={showLiveText}
+                          blocks={ocrBlocks}
+                          imageWidth={boxImgW}
+                          imageHeight={boxImgH}
+                          displayRect={containedRect}
+                          selectedIndices={viewerOcrSelectedBoxes()}
+                          onToggleIndex={toggleViewerOcrBoxSelection}
+                        />
+                      </View>
                     </View>
                     {loading ? (
                       <View
@@ -3311,141 +3378,37 @@ export function ViewerWindow() {
             return (
               <>
           {!currentIsVideo() && (viewerOcrBusy() || viewerOcrText() !== null) ? (
-            <View
+            <OcrResultPanel
+              busy={viewerOcrBusy()}
+              stage={viewerOcrStage()}
+              progressDone={viewerOcrProgress().done}
+              progressTotal={viewerOcrProgress().total}
+              elapsedMs={viewerOcrElapsed()}
+              cached={viewerOcrCached()}
+              error={viewerOcrError()}
+              text={viewerOcrText() ?? ""}
+              markdown={viewerOcrMarkdown()}
+              view={viewerOcrView()}
+              onViewChange={(mode) => viewerOcrView.set(mode)}
+              blocks={viewerOcrBlocks()}
+              layout={viewerOcrLayout()}
+              figures={viewerOcrFigures()}
+              overlayVisible={viewerOcrOverlayVisible()}
+              onToggleOverlay={() => viewerOcrOverlayVisible.update((v) => !v)}
+              selectedIndices={viewerOcrSelectedBoxes()}
+              onClearSelection={() => viewerOcrSelectedBoxes.set([])}
+              onSelectAll={() => viewerOcrSelectedBoxes.set(viewerOcrBlocks().map((_, i) => i))}
+              onCopy={handleCopyViewerOcr}
+              onExportMarkdown={handleExportViewerOcrMarkdown}
+              onRerun={() => handleViewerOcr(true)}
+              onClose={() => clearViewerOcrState()}
               style={{
                 position: "absolute",
                 top: 18,
                 right: 18,
-                width: 360,
-                maxHeight: 420,
-                backgroundColor: V.bgElevated,
-                borderRadius: 10,
-                borderWidth: 1,
-                borderColor: V.borderViolet,
-                padding: 12,
-                gap: 8,
-                boxShadow: [{ x: 0, y: 8, blur: 24, color: "rgba(0, 0, 0, 0.55)" }],
               }}
-            >
-              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
-                <Text style={{ color: V.violetTint, fontSize: 12, fontWeight: "600" }}>
-                  {viewerOcrBusy()
-                    ? tr("离线 OCR 识别中（后台线程）…", "Offline OCR running (background thread)...")
-                    : tr(`离线 OCR 结果 · ${viewerOcrElapsed().toFixed(0)}ms`, `Offline OCR result · ${viewerOcrElapsed().toFixed(0)}ms`)}
-                </Text>
-                <View style={{ flexDirection: "row", gap: 6 }}>
-                  <Button
-                    onPress={handleCopyViewerOcr}
-                    disabled={viewerOcrBusy() || !viewerOcrHasContent()}
-                    hoverStyle={{ backgroundColor: V.accentHover }}
-                    style={{
-                      height: 22,
-                      paddingLeft: 8,
-                      paddingRight: 8,
-                      borderRadius: 5,
-                      backgroundColor: V.accentSolid,
-                      justifyContent: "center",
-                      opacity: viewerOcrBusy() || !viewerOcrHasContent() ? 0.45 : 1,
-                    }}
-                  >
-                    <Text style={{ color: V.textOnAccent, fontSize: 11, fontWeight: "600" }}>
-                      {viewerOcrView() === "markdown" ? t("viewer.ocrCopyMd") : tr("复制文字", "Copy text")}
-                    </Text>
-                  </Button>
-                  <Button
-                    onPress={() => clearViewerOcrState()}
-                    hoverStyle={{ backgroundColor: V.ghostHover }}
-                    style={{ width: 22, height: 22, borderRadius: 5, alignItems: "center", justifyContent: "center", backgroundColor: V.bgCard }}
-                  >
-                    <Image src={closeIcon} style={{ width: 10, height: 10, tintColor: V.textSecondary }} />
-                  </Button>
-                </View>
-              </View>
-              <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                {(["markdown", "text"] as const).map((mode) => {
-                  const active = viewerOcrView() === mode;
-                  return (
-                    <Button
-                      onPress={() => viewerOcrView.set(mode)}
-                      disabled={viewerOcrBusy() || !viewerOcrHasContent()}
-                      hoverStyle={{ backgroundColor: active ? V.accentHover : V.ghostHover }}
-                      style={{
-                        height: 24,
-                        paddingLeft: 9,
-                        paddingRight: 9,
-                        borderRadius: 5,
-                        backgroundColor: active ? V.accentSoft : V.bgCard,
-                        borderWidth: 1,
-                        borderColor: active ? V.borderViolet : V.borderHairline,
-                        justifyContent: "center",
-                      }}
-                    >
-                      <Text style={{ color: active ? V.violetTint : V.textSecondary, fontSize: 10.5, fontWeight: active ? "600" : "500" }}>
-                        {mode === "markdown" ? "Markdown" : t("viewer.ocrText")}
-                      </Text>
-                    </Button>
-                  );
-                })}
-                <View style={{ flex: 1 }} />
-                <Button
-                  onPress={handleExportViewerOcrMarkdown}
-                  disabled={viewerOcrBusy() || !viewerOcrHasContent()}
-                  hoverStyle={{ backgroundColor: V.accentHover }}
-                  style={{
-                    height: 24,
-                    paddingLeft: 9,
-                    paddingRight: 9,
-                    borderRadius: 5,
-                    backgroundColor: V.accentSolid,
-                    justifyContent: "center",
-                    opacity: viewerOcrBusy() || !viewerOcrHasContent() ? 0.45 : 1,
-                  }}
-                >
-                  <Text style={{ color: V.textOnAccent, fontSize: 10.5, fontWeight: "600" }}>{t("viewer.ocrExportMd")}</Text>
-                </Button>
-              </View>
-              {!viewerOcrBusy() ? (
-                <Text style={{ color: V.textMuted, fontSize: 10, numberOfLines: 2 }}>
-                  {(() => {
-                    const layout = viewerOcrLayout();
-                    const figures = viewerOcrFigures();
-                    const tables = layout.filter((b) => b.kind === "table").length;
-                    const formulas = layout.filter((b) => b.kind === "formula").length;
-                    return tr(
-                      `Stage B 版式：${layout.length} 块 · 表格 ${tables} · 公式 ${formulas} · 图区块 ${figures.length}`,
-                      `Stage B layout: ${layout.length} blocks · ${tables} tables · ${formulas} formulas · ${figures.length} figures`,
-                    );
-                  })()}
-                </Text>
-              ) : null}
-              <Scroll style={{ maxHeight: 265 }}>
-                {viewerOcrBusy() ? (
-                  <Text style={{ color: V.textSecondary, fontSize: 12 }}>{tr("正在释放 UI 线程：后台解码、识别并生成 Markdown/LaTeX…", "Keeping the UI thread free: decoding, recognizing and generating Markdown/LaTeX in background...")}</Text>
-                ) : viewerOcrError() ? (
-                  <Text style={{ color: V.dangerText, fontSize: 12 }}>{viewerOcrError()}</Text>
-                ) : !viewerOcrHasContent() ? (
-                  <Text style={{ color: V.textSecondary, fontSize: 12 }}>{tr("（未检测到可导出的文字或图区块）", "(No exportable text or figure blocks detected)")}</Text>
-                ) : (
-                  <View style={{ gap: 8 }}>
-                    <Text style={{ color: V.textPrimary, fontSize: 12 }}>
-                      {viewerOcrView() === "markdown" ? (viewerOcrMarkdown() || viewerOcrText() || "") : (viewerOcrText() || "")}
-                    </Text>
-                    {viewerOcrFigures().length > 0 ? (
-                      <View style={{ gap: 4, paddingTop: 6, borderTopWidth: 1, borderTopColor: V.borderHairline }}>
-                        <Text style={{ color: V.textSection, fontSize: 10.5, fontWeight: "600" }}>
-                          {tr("图区块（导出 .md 时自动裁剪为 assets）", "Figure blocks (cropped to assets when exporting .md)")}
-                        </Text>
-                        {viewerOcrFigures().map((fig) => (
-                          <Text style={{ color: V.textSecondary, fontSize: 10.5 }}>
-                            {tr(`图 ${fig.index} · ${fig.width}×${fig.height} @ (${fig.x}, ${fig.y})`, `Figure ${fig.index} · ${fig.width}×${fig.height} @ (${fig.x}, ${fig.y})`)}
-                          </Text>
-                        ))}
-                      </View>
-                    ) : null}
-                  </View>
-                )}
-              </Scroll>
-            </View>
+              scrollMaxHeight={240}
+            />
           ) : null}
 
           {/* 本地离线图像解读浮层 */}
@@ -3688,7 +3651,7 @@ export function ViewerWindow() {
               >
                 <Button
                   onPress={() => stepViewerImage(-1)}
-                  tooltip="上一项 (PageUp)"
+                  tooltip={pixTooltip("上一项 (PageUp)")}
                   hoverStyle={{ backgroundColor: V.ghostHover }}
                   style={{ height: 28, paddingLeft: 7, paddingRight: 7, borderRadius: 6, justifyContent: "center" }}
                 >
@@ -3700,7 +3663,7 @@ export function ViewerWindow() {
                   return (
                     <Button
                       onPress={toggleViewerPlayback}
-                      tooltip="播放 / 暂停 (Space)"
+                      tooltip={pixTooltip("播放 / 暂停 (Space)")}
                       disabled={playDisabled}
                       disabledStyle={{ opacity: 1 }}
                       hoverStyle={{ backgroundColor: playDisabled ? disabledColors.backgroundColor : V.accentHover }}
@@ -3723,7 +3686,7 @@ export function ViewerWindow() {
                 })()}
                 <Button
                   onPress={() => stepViewerImage(1)}
-                  tooltip="下一项 (PageDown)"
+                  tooltip={pixTooltip("下一项 (PageDown)")}
                   hoverStyle={{ backgroundColor: V.ghostHover }}
                   style={{ height: 28, paddingLeft: 7, paddingRight: 7, borderRadius: 6, justifyContent: "center" }}
                 >
@@ -3798,7 +3761,7 @@ export function ViewerWindow() {
 
                 <Button
                   onPress={() => viewerVideoRate.set(nextPlaybackRate(viewerVideoRate()))}
-                  tooltip="切换播放倍速 (S)"
+                  tooltip={pixTooltip("切换播放倍速 (S)")}
                   hoverStyle={{ backgroundColor: V.ghostHover }}
                   style={{ height: 28, paddingLeft: 7, paddingRight: 7, borderRadius: 6, justifyContent: "center" }}
                 >
@@ -3808,7 +3771,7 @@ export function ViewerWindow() {
                 </Button>
                 <Button
                   onPress={() => viewerVideoMuted.set(!viewerVideoMuted())}
-                  tooltip="静音切换 (M)"
+                  tooltip={pixTooltip("静音切换 (M)")}
                   hoverStyle={{ backgroundColor: V.ghostHover }}
                   style={{
                     height: 28,
@@ -3828,7 +3791,7 @@ export function ViewerWindow() {
 
                 <Button
                   onPress={handleEnterViewerEditor}
-                  tooltip="进入视频剪辑与导出 (E)"
+                  tooltip={pixTooltip("进入视频剪辑与导出 (E)")}
                   hoverStyle={{ backgroundColor: V.accentHover }}
                   style={{
                     height: 28,
@@ -3845,7 +3808,7 @@ export function ViewerWindow() {
                 </Button>
                 <Button
                   onPress={handleViewerReveal}
-                  tooltip="在文件管理器中定位"
+                  tooltip={pixTooltip("在文件管理器中定位")}
                   hoverStyle={{ backgroundColor: V.ghostHover }}
                   style={{ height: 28, paddingLeft: 7, paddingRight: 7, borderRadius: 6, justifyContent: "center" }}
                 >
@@ -3853,7 +3816,7 @@ export function ViewerWindow() {
                 </Button>
                 <Button
                   onPress={() => showInfoHud.set(!showInfoHud())}
-                  tooltip="切换信息面板 (I)"
+                  tooltip={pixTooltip("切换信息面板 (I)")}
                   hoverStyle={{ backgroundColor: V.ghostHover }}
                   style={{
                     height: 28,
@@ -3868,7 +3831,7 @@ export function ViewerWindow() {
                 </Button>
                 <Button
                   onPress={handleLeaveViewerToList}
-                  tooltip="返回媒体网格 (Esc)"
+                  tooltip={pixTooltip("返回媒体网格 (Esc)")}
                   hoverStyle={{ backgroundColor: V.ghostHover }}
                   style={{ width: 28, height: 28, borderRadius: 6, alignItems: "center", justifyContent: "center" }}
                 >
@@ -3919,7 +3882,7 @@ export function ViewerWindow() {
                   viewerZoom.set(1.0);
                   viewerOffset.set({ x: 0, y: 0 });
                 }}
-                tooltip="重置适应窗口 (0)"
+                tooltip={pixTooltip("重置适应窗口 (0)")}
                 hoverStyle={{ backgroundColor: V.ghostHover }}
                 style={{ height: 26, paddingLeft: 8, paddingRight: 8, borderRadius: 6, justifyContent: "center" }}
               >
@@ -3930,7 +3893,7 @@ export function ViewerWindow() {
                   viewerZoom.set(viewerZoom() >= 1.9 ? 1.0 : 2.0);
                   if (viewerZoom() === 1.0) viewerOffset.set({ x: 0, y: 0 });
                 }}
-                tooltip="点击切换 100% / 200% 细节放大"
+                tooltip={pixTooltip("点击切换 100% / 200% 细节放大")}
                 hoverStyle={{ backgroundColor: V.ghostHover }}
                 style={{ height: 26, paddingLeft: 8, paddingRight: 8, borderRadius: 6, justifyContent: "center" }}
               >
@@ -3940,7 +3903,7 @@ export function ViewerWindow() {
               </Button>
               <Button
                 onPress={rotateViewerImage}
-                tooltip="顺时针旋转 90° (R)"
+                tooltip={pixTooltip("顺时针旋转 90° (R)")}
                 hoverStyle={{ backgroundColor: V.ghostHover }}
                 style={{ height: 26, paddingLeft: 8, paddingRight: 8, borderRadius: 6, alignItems: "center", justifyContent: "center", flexDirection: "row", gap: 4 }}
               >
@@ -3952,7 +3915,7 @@ export function ViewerWindow() {
 
               <Button
                 onPress={handleViewerPin}
-                tooltip="贴图到桌面 (P)"
+                tooltip={pixTooltip("贴图到桌面 (P)")}
                 hoverStyle={{ backgroundColor: V.ghostHover }}
                 style={{ height: 26, paddingLeft: 8, paddingRight: 8, borderRadius: 6, flexDirection: "row", alignItems: "center", gap: 4 }}
               >
@@ -3961,7 +3924,7 @@ export function ViewerWindow() {
               </Button>
               <Button
                 onPress={() => showInfoHud.set(!showInfoHud())}
-                tooltip="切换信息面板 (I)"
+                tooltip={pixTooltip("切换信息面板 (I)")}
                 hoverStyle={{ backgroundColor: V.ghostHover }}
                 style={{
                   height: 26,
@@ -3976,7 +3939,7 @@ export function ViewerWindow() {
               </Button>
               <Button
                 onPress={handleToggleFavorite}
-                tooltip="收藏 / 取消收藏"
+                tooltip={pixTooltip("收藏 / 取消收藏")}
                 hoverStyle={{ backgroundColor: V.ghostHover }}
                 style={{ height: 26, paddingLeft: 7, paddingRight: 7, borderRadius: 6, justifyContent: "center" }}
               >
@@ -3987,7 +3950,7 @@ export function ViewerWindow() {
               <Button
                 onPress={() => handleExportFormat("jpg")}
                 disabled={viewerExportBusy()}
-                tooltip="同目录导出 JPG（后台线程）"
+                tooltip={pixTooltip("同目录导出 JPG（后台线程）")}
                 hoverStyle={{ backgroundColor: V.ghostHover }}
                 style={{ height: 26, paddingLeft: 6, paddingRight: 6, borderRadius: 6, justifyContent: "center", opacity: viewerExportBusy() ? 0.45 : 1 }}
               >
@@ -3996,7 +3959,7 @@ export function ViewerWindow() {
               <Button
                 onPress={() => handleExportFormat("webp")}
                 disabled={viewerExportBusy()}
-                tooltip="同目录导出 WebP（后台线程）"
+                tooltip={pixTooltip("同目录导出 WebP（后台线程）")}
                 hoverStyle={{ backgroundColor: V.ghostHover }}
                 style={{ height: 26, paddingLeft: 6, paddingRight: 6, borderRadius: 6, justifyContent: "center", opacity: viewerExportBusy() ? 0.45 : 1 }}
               >
@@ -4005,7 +3968,7 @@ export function ViewerWindow() {
               <Button
                 onPress={() => handleExportFormat("ico")}
                 disabled={viewerExportBusy()}
-                tooltip="同目录导出 ICO 图标（后台线程）"
+                tooltip={pixTooltip("同目录导出 ICO 图标（后台线程）")}
                 hoverStyle={{ backgroundColor: V.ghostHover }}
                 style={{ height: 26, paddingLeft: 6, paddingRight: 6, borderRadius: 6, justifyContent: "center", opacity: viewerExportBusy() ? 0.45 : 1 }}
               >
@@ -4014,7 +3977,7 @@ export function ViewerWindow() {
               <Button
                 onPress={() => handleExportFormat("pdf")}
                 disabled={viewerExportBusy()}
-                tooltip="同目录导出单页 PDF（后台线程）"
+                tooltip={pixTooltip("同目录导出单页 PDF（后台线程）")}
                 hoverStyle={{ backgroundColor: V.ghostHover }}
                 style={{ height: 26, paddingLeft: 6, paddingRight: 6, borderRadius: 6, justifyContent: "center", opacity: viewerExportBusy() ? 0.45 : 1 }}
               >
@@ -4022,7 +3985,7 @@ export function ViewerWindow() {
               </Button>
               <Button
                 onPress={() => showEditMenu.set(!showEditMenu())}
-                tooltip="压缩调尺寸与快速裁剪"
+                tooltip={pixTooltip("压缩调尺寸与快速裁剪")}
                 hoverStyle={{ backgroundColor: V.ghostHover }}
                 style={{
                   height: 26,
@@ -4038,7 +4001,7 @@ export function ViewerWindow() {
               <Button
                 onPress={handleViewerOcr}
                 disabled={viewerOcrBusy()}
-                tooltip="离线 OCR 识别（后台线程，支持 Markdown/LaTeX 与图区块导出）"
+                tooltip={pixTooltip("离线 OCR 识别（后台线程，支持 Markdown/LaTeX 与图区块导出）")}
                 hoverStyle={{ backgroundColor: V.ghostHover }}
                 style={{ height: 26, paddingLeft: 8, paddingRight: 8, borderRadius: 6, justifyContent: "center", opacity: viewerOcrBusy() ? 0.5 : 1 }}
               >

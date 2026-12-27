@@ -2,6 +2,7 @@ import { Image, Text, View } from "nsh";
 import { Button } from "nsh/base";
 import translateIcon from "./assets/icons/translate.svg";
 import { tr } from "./i18n";
+import { pixTooltip } from "./PixTooltip";
 import { getTheme } from "./theme";
 
 export function selectionTranslateNotice(): string {
@@ -16,7 +17,7 @@ export function SelectionTranslateButton(props: { onPress: (message: string) => 
         return (
           <Button
             onPress={() => props.onPress(selectionTranslateNotice())}
-            tooltip={tr("翻译（功能待接入）", "Translate (not available yet)")}
+            tooltip={pixTooltip(tr("翻译（功能待接入）", "Translate (not available yet)"))}
             accessibilityLabel={tr("翻译", "Translate")}
             hoverStyle={{ backgroundColor: T.accentSoftBg }}
             activeStyle={{ transform: [{ scale: 0.94 }] }}

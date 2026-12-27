@@ -100,6 +100,10 @@ const nativeStubs = {
   "PixWitCore.cancelViewerImageLoad": (): boolean => true,
   "PixWitCore.requestExportImageFormatAsync": (): string => JSON.stringify({ requestId: 0 }),
   "PixWitCore.pollExportImageFormat": (): string => JSON.stringify({ ready: false, inFlight: false, requestId: 0, result: null }),
+  "PixWitCore.requestOcrCurrentCaptureAsync": (): string => JSON.stringify({ requestId: 0 }),
+  "PixWitCore.requestOcrImageAsyncForce": (): string => JSON.stringify({ requestId: 0 }),
+  "PixWitCore.pollOcrImage": (): string => JSON.stringify({ ready: false, inFlight: false, requestId: 0, stage: "", progressDone: 0, progressTotal: 0, result: null }),
+  "PixWitCore.getCurrentCapturePreview": (): string => "",
   "PixWitCore.logViewerEvent": (): boolean => {
     stubCalls.logViewerEvent++;
     return true;
