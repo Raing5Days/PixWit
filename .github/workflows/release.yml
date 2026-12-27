@@ -114,6 +114,8 @@ jobs:
           PIXWIT_RELEASE_TAG: ${{ inputs.tag }}
         run: node app/scripts/release-package.mjs
       - name: Verify update manifest and archive
+        env:
+          PIXWIT_RELEASE_TAG: ${{ inputs.tag }}
         run: |
           $meta = Get-Content -Raw app/nsh.json | ConvertFrom-Json
           node app/scripts/release-package.mjs --verify app/package "app/package/PixWit-$($meta.version)-windows-x86_64.zip"
