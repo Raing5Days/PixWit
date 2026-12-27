@@ -2,10 +2,10 @@
 
 PixWit 是面向 Windows 的截图、录屏与高性能媒体查看器。当前仓库是上游 GPL-3.0 项目的 NSH 混合架构分支：界面使用 TSX，原生能力由 Rust `pixwit-native` 实现，旧 Qt6/C++ 实现已从当前分支代码中移除。
 
-- **当前版本**：`v2.1.9-nsh.4`
+- **当前版本**：`v2.2.0-nsh.5`
 - **开发分支**：`perf/optimization`
-- **下载（Windows x64 便携包）**：[PixWit-2.1.9-windows-x64.zip](https://github.com/Raing5Days/PixWit/releases/download/v2.1.9-nsh.4/PixWit-2.1.9-windows-x64.zip)
-- **发布与更新日志**：[GitHub Releases](https://github.com/Raing5Days/PixWit/releases/tag/v2.1.9-nsh.4)
+- **下载（Windows x64 便携包）**：[PixWit-2.2.0-windows-x64.zip](https://github.com/Raing5Days/PixWit/releases/download/v2.2.0-nsh.5/PixWit-2.2.0-windows-x64.zip)
+- **发布与更新日志**：[GitHub Releases](https://github.com/Raing5Days/PixWit/releases/tag/v2.2.0-nsh.5)
 - 缺陷、需求与优化进度统一在 [GitHub Issues](https://github.com/Raing5Days/PixWit/issues) 跟踪
 - **研发知识库 / 约束库**：[docs/KNOWLEDGE_BASE.md](docs/KNOWLEDGE_BASE.md)（缺陷模式与回归防护）、[docs/CONSTRAINTS.md](docs/CONSTRAINTS.md)（硬约束与 PR 检查单）
 - **术语表**：[GLOSSARY.md](GLOSSARY.md)（遮罩、选区、主工具条、贴图、查看器等本项目的领域词汇）；**工程速查**：[docs/WORKFLOW_REFERENCE.md](docs/WORKFLOW_REFERENCE.md)（`KB-xx`/`C-xx` 代号、`nsh` 命令、坐标与日志字段）
@@ -61,12 +61,12 @@ nsh package --target windows
 
 发布整理脚本位于 `app/scripts/finalize-release.ps1`，详见 [app/README.md](app/README.md)。
 
-签名发布也可在 GitHub Actions 中执行：先在仓库 Secrets 配置 `PIXWIT_UPDATE_SECRET_B64`（`update.secret` 原始字节的 Base64，私钥不进仓库），再在默认分支手动运行 `Release Build` 工作流并填写尚未创建的标签（如 `v2.1.9-nsh.4`）。工作流会校验版本、运行无头测试、生成签名产物并创建 Latest Release，最后核对远端 `latest.json` 与本地一致。标签必须由工作流创建，不要在运行前手动打 tag。
+签名发布也可在 GitHub Actions 中执行：先在仓库 Secrets 配置 `PIXWIT_UPDATE_SECRET_B64`（`update.secret` 原始字节的 Base64，私钥不进仓库），再在默认分支手动运行 `Release Build` 工作流并填写尚未创建的标签（如 `v2.2.0-nsh.5`）。工作流会校验版本、运行无头测试、生成签名产物并创建 Latest Release，最后核对远端 `latest.json` 与本地一致。标签必须由工作流创建，不要在运行前手动打 tag。
 
 ## 当前范围与已知限制
 
 - 已实现录屏暂存与校验后原子落盘、自定义唯一全局截图快捷键、系统打印、调整尺寸/快速裁剪的预览后保存、旋转后复制、多段视频删减、异步波形/关键帧吸附、倍速调速、GIF 逐帧编辑、暗/浅/跟随系统主题及本地离线图像解读。透视校正已移除，部分界面尚未完整接入中英文切换。
-- 截图选区菜单 OCR 当前提供纯文本，查看器/编辑器 OCR 已提供启发式 Markdown、基础 LaTeX、表格及图区块导出，质量仍需改进。文档化输出由 [#5](https://github.com/Raing5Days/PixWit/issues/5) 跟踪，输出质量由 [#19](https://github.com/Raing5Days/PixWit/issues/19) 跟踪，均按用户决定延期。
+- 截图选区菜单与查看器/编辑器 OCR 已共用同一套异步管线与结果面板：后台识别并显示进度、Markdown / 纯文本切换、原文热区多选按阅读顺序复制、重识（绕过缓存）、启发式 Markdown、基础 LaTeX、表格及图区块导出（查看器另支持导出 `.md`），复杂版面和公式的准确度仍需改进。文档化输出由 [#5](https://github.com/Raing5Days/PixWit/issues/5) 跟踪，输出质量由 [#19](https://github.com/Raing5Days/PixWit/issues/19) 跟踪，均按用户决定延期。
 - 选区工具栏的「翻译」入口位于 OCR 后、录屏前，当前仅提示功能待接入并保持选区。完整链路由 [#37](https://github.com/Raing5Days/PixWit/issues/37) 跟踪，提供方与交互方案尚待明确。
 - 视频打开实际不到 1 秒但仍有顿挫感，优化由 [#22](https://github.com/Raing5Days/PixWit/issues/22) 保留跟踪。内存占用与交互响应的通用优化由 [#43](https://github.com/Raing5Days/PixWit/issues/43) 汇总。
 - 不包含二维码/条码扫描；不提供百度 OCR 或云端 AI 服务。

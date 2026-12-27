@@ -1,6 +1,6 @@
 # PixWit 使用手册
 
-适用版本：`v2.1.9-nsh.4`（Windows 10 1809+ x64 / Windows 11 x64）
+适用版本：`v2.2.0-nsh.5`（Windows 10 1809+ x64 / Windows 11 x64）
 
 PixWit 是 Windows 平台的截图、录屏与高性能媒体查看器。本分支采用 NSH（TSX）界面与 Rust 原生引擎，当前版本的主要功能为：`Alt+W` 截图与标注、滚动长截图、桌面贴图、WGC/WASAPI 录屏、SQLite 历史画廊、统一图片/视频查看器、按需内嵌视频剪辑与本地离线 OCR。
 
@@ -8,7 +8,7 @@ PixWit 是 Windows 平台的截图、录屏与高性能媒体查看器。本分�
 
 ## 1. 安装与首次运行
 
-1. 从 [GitHub Releases](https://github.com/Raing5Days/PixWit/releases/tag/v2.1.9-nsh.4) 下载 `PixWit-2.1.9-windows-x64.zip` 并解压到普通目录。
+1. 从 [GitHub Releases](https://github.com/Raing5Days/PixWit/releases/tag/v2.2.0-nsh.5) 下载 `PixWit-2.2.0-windows-x64.zip` 并解压到普通目录。
 2. 运行 `PixWit.exe`。程序启动后驻留系统托盘，默认不显示主窗口；是否显示悬浮胶囊由持久化设置 `showFloatingCapsule` 决定。
 3. 按当前截图快捷键（默认 `Alt+W`）截图，或右键托盘图标打开菜单。
 
@@ -206,12 +206,12 @@ GIF 图片另有逐帧编辑面板，支持帧重排、复制、删除、逐帧�
 
 - OCR 仅使用本地离线 PaddleOCR 模型与 `onnxruntime`，不联网、不上传图片，也不包含百度 OCR 或其他云端识别。
 - 触发入口：截图标注栏中的 OCR；图片查看器中的 OCR 面板；查看器后期工具「本地解读」。
-- 查看器 OCR 浮层支持 Markdown / 纯文本切换、复制当前视图与导出 `.md`；Rust 侧按 OCR 行块坐标启发式生成标题、段落、列表、GFM 表格、代码围栏，并将常见 Unicode 数学符号（`∫ ∑ √ ≤ ≥ α` 等）转为基础 LaTeX。
+- 截图选区菜单与查看器 OCR 共用同一套后台异步管线与结果面板：识别过程显示进度且界面不卡顿，支持 Markdown / 纯文本切换、原文热区点击多选并按阅读顺序复制、重识（绕过缓存）与缓存命中提示；查看器另支持导出 `.md`。Rust 侧按 OCR 行块坐标启发式生成标题、段落、列表、GFM 表格、代码围栏，并将常见 Unicode 数学符号（`∫ ∑ √ ≤ ≥ α` 等）转为基础 LaTeX；长截图会自动分块检测去重，超宽行分段识别拼接，双栏文档按「通栏页眉 → 左栏 → 右栏 → 通栏页脚」还原阅读顺序。
 - 识别结果可复制；截图历史中的 OCR 文本可被画廊搜索命中。
 - 本地离线图像解读输出格式、尺寸、平均色并在本机 OCR 模型可用时附带 OCR Markdown，明确不联网、不使用外部大模型。
 - 若提示缺少运行环境，在偏好设置 →「运行环境与离线依赖」检查 `onnxruntime.dll`、PP-OCR 模型/字典与 VC++ x64 运行库。
 
-低对比度、艺术字体、手写文字或过小字号会影响识别准确率，可放大图片或提高截图清晰度后重试。截图选区菜单 OCR 当前提供纯文本。查看器/编辑器的结构化输出使用启发式规则，已支持表格、基础 LaTeX 与图区块裁剪导出，复杂版面和公式的准确度仍有不足。两处入口的文档化输出改进由 [#5](https://github.com/Raing5Days/PixWit/issues/5) 与 [#19](https://github.com/Raing5Days/PixWit/issues/19) 跟踪，按用户决定延期。
+低对比度、艺术字体、手写文字或过小字号会影响识别准确率，可放大图片或提高截图清晰度后重试。截图选区菜单与查看器/编辑器已共用同一套结构化输出（启发式规则，支持表格、基础 LaTeX 与图区块裁剪导出），复杂版面和公式的准确度仍有不足。两处入口的文档化输出改进由 [#5](https://github.com/Raing5Days/PixWit/issues/5) 与 [#19](https://github.com/Raing5Days/PixWit/issues/19) 跟踪，按用户决定延期。
 
 ## 8. 偏好设置
 
@@ -351,7 +351,7 @@ Windows 10/11 对默认应用的 `UserChoice` 有系统级管控：即使已写�
 
 后续事项统一在 GitHub Issues 记录进度和验收结果。
 
-- [#5 OCR 文档化输出](https://github.com/Raing5Days/PixWit/issues/5) 与 [#19 OCR 输出质量](https://github.com/Raing5Days/PixWit/issues/19) 按用户决定延期。截图选区菜单仍提供纯文本，查看器/编辑器已有结构化输出，复杂表格、公式和图文混排质量仍需改进。
+- [#5 OCR 文档化输出](https://github.com/Raing5Days/PixWit/issues/5) 与 [#19 OCR 输出质量](https://github.com/Raing5Days/PixWit/issues/19) 按用户决定延期。截图选区菜单与查看器/编辑器已共用同一套异步管线与结构化输出，复杂表格、公式和图文混排质量仍需改进。
 - [#22 视频打开体验](https://github.com/Raing5Days/PixWit/issues/22) 保留为优化项。本机验收打开实际不到 1 秒，仍有顿挫感。
 - [#37 截图选区翻译链路](https://github.com/Raing5Days/PixWit/issues/37) 仍待明确方案，当前翻译按钮只显示待接入提示。
 - [#43 内存与交互响应优化](https://github.com/Raing5Days/PixWit/issues/43) 作为持续收集场景和测量结果的通用跟踪项。
