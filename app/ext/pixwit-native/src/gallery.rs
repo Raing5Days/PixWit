@@ -16,6 +16,7 @@ use std::thread;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const VIEWER_LRU_CAP: usize = 12;
+const VIEWER_LRU_MAX_BYTES: usize = 128 * 1024 * 1024;
 const THUMB_LRU_CAP: usize = 256;
 const THUMB_PENDING_CAP: usize = 128;
 const THUMB_RESULT_CAP: usize = 128;
@@ -51,11 +52,21 @@ pub struct GalleryItem {
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct GalleryVideoEntry {
+    pub name: String,
+    pub path: String,
+    pub file_size: u64,
+    pub modified_ts: i64,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct GalleryListResult {
     pub ok: bool,
     pub total: i64,
     pub folder: String,
     pub items: Vec<GalleryItem>,
+    pub videos: Vec<GalleryVideoEntry>,
     pub elapsed_ms: f64,
     pub error: Option<String>,
 }
@@ -110,6 +121,24 @@ pub struct ViewerLoadResult {
     pub error: Option<String>,
 }
 
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AsyncViewerLoadResult {
+    pub ready: bool,
+    pub in_flight: bool,
+    pub request_id: u64,
+    pub result: Option<ViewerLoadResult>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AsyncExportImageResult {
+    pub ready: bool,
+    pub in_flight: bool,
+    pub request_id: u64,
+    pub result: Option<ExportImageResult>,
+}
+
 #[derive(Clone)]
 struct CachedViewerEntry {
     key: String,
@@ -127,6 +156,7 @@ struct CachedThumbEntry {
 
 struct GalleryCaches {
     viewer: Vec<CachedViewerEntry>,
+    viewer_bytes: usize,
     thumbs: Vec<CachedThumbEntry>,
 }
 
@@ -134,6 +164,7 @@ impl GalleryCaches {
     fn new() -> Self {
         Self {
             viewer: Vec::with_capacity(VIEWER_LRU_CAP),
+            viewer_bytes: 0,
             thumbs: Vec::with_capacity(THUMB_LRU_CAP),
         }
     }
@@ -146,12 +177,21 @@ impl GalleryCaches {
     }
 
     fn put_viewer(&mut self, entry: CachedViewerEntry) {
+        self.put_viewer_with_limits(entry, VIEWER_LRU_CAP, VIEWER_LRU_MAX_BYTES);
+    }
+
+    fn put_viewer_with_limits(&mut self, entry: CachedViewerEntry, max_entries: usize, max_bytes: usize) {
         if let Some(pos) = self.viewer.iter().position(|e| e.key == entry.key) {
-            self.viewer.remove(pos);
-        } else if self.viewer.len() >= VIEWER_LRU_CAP {
-            self.viewer.remove(0);
+            let old = self.viewer.remove(pos);
+            self.viewer_bytes = self.viewer_bytes.saturating_sub(old.data_url.len());
         }
+        self.viewer_bytes = self.viewer_bytes.saturating_add(entry.data_url.len());
         self.viewer.push(entry);
+        let cap = max_entries.max(1);
+        while self.viewer.len() > cap || (self.viewer.len() > 1 && self.viewer_bytes > max_bytes) {
+            let evicted = self.viewer.remove(0);
+            self.viewer_bytes = self.viewer_bytes.saturating_sub(evicted.data_url.len());
+        }
     }
 
     fn get_thumb(&mut self, key: &str) -> Option<String> {
@@ -174,6 +214,7 @@ impl GalleryCaches {
     fn evict_path_prefix(&mut self, path_str: &str) {
         let prefix = format!("{path_str}|");
         self.viewer.retain(|e| !e.key.starts_with(&prefix));
+        self.viewer_bytes = self.viewer.iter().map(|e| e.data_url.len()).sum();
         let hash_prefix = format!("{}_", fnv1a_hex(path_str));
         self.thumbs.retain(|e| !e.key.starts_with(&hash_prefix));
     }
@@ -346,9 +387,45 @@ fn gallery_list_error(folder: &Path, elapsed_ms: f64, error: String) -> GalleryL
         total: 0,
         folder: folder.to_string_lossy().into_owned(),
         items: Vec::new(),
+        videos: Vec::new(),
         elapsed_ms,
         error: Some(error),
     }
+}
+
+fn list_folder_videos(folder: &Path) -> Vec<GalleryVideoEntry> {
+    let mut videos = Vec::new();
+    let Ok(entries) = fs::read_dir(folder) else {
+        return videos;
+    };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !crate::media_kinds::is_video_name(&name) {
+            continue;
+        }
+        let metadata = entry.metadata().ok();
+        let file_size = metadata.as_ref().map(|m| m.len()).unwrap_or(0);
+        let modified_ts = metadata
+            .as_ref()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        videos.push(GalleryVideoEntry {
+            name,
+            path: entry.path().to_string_lossy().into_owned(),
+            file_size,
+            modified_ts,
+        });
+    }
+    videos.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    videos
 }
 
 fn run_gallery_list_task(task: &GalleryListTask) -> (GalleryListResult, f64) {
@@ -365,7 +442,12 @@ fn run_gallery_list_task(task: &GalleryListTask) -> (GalleryListResult, f64) {
             task.limit,
             task.offset,
         ) {
-            Ok(res) => res,
+            Ok(mut res) => {
+                if !task.favorites_only {
+                    res.videos = list_folder_videos(&task.target_dir);
+                }
+                res
+            }
             Err(err) => gallery_list_error(&task.target_dir, 0.0, err),
         },
     };
@@ -717,6 +799,7 @@ pub fn query_images_with_filter(
         total,
         folder: folder_str,
         items,
+        videos: Vec::new(),
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
         error: None,
     })
@@ -941,6 +1024,120 @@ pub fn export_image_as_format(src_path: &Path, format: &str, quality: u8) -> Exp
         format: ext.to_owned(),
         file_size: bytes.len() as u64,
         message: format!("已导出为 {}（{} KB）", ext.to_ascii_uppercase(), (bytes.len() / 1024).max(1)),
+    }
+}
+
+struct ExportWorkerState {
+    latest_seq: u64,
+    busy: bool,
+    pending: Option<(u64, PathBuf, String, u8)>,
+    latest_done: Option<AsyncExportImageResult>,
+}
+
+struct ExportWorker {
+    pair: Arc<(Mutex<ExportWorkerState>, Condvar)>,
+}
+
+static EXPORT_WORKER: OnceLock<ExportWorker> = OnceLock::new();
+
+fn export_worker() -> &'static ExportWorker {
+    EXPORT_WORKER.get_or_init(|| {
+        let pair = Arc::new((
+            Mutex::new(ExportWorkerState {
+                latest_seq: 0,
+                busy: false,
+                pending: None,
+                latest_done: None,
+            }),
+            Condvar::new(),
+        ));
+        let worker_pair = Arc::clone(&pair);
+        let _ = thread::Builder::new()
+            .name("pixwit-image-export".to_owned())
+            .spawn(move || {
+                let (lock, cvar) = &*worker_pair;
+                loop {
+                    let task = {
+                        let Ok(mut st) = lock.lock() else {
+                            return;
+                        };
+                        while st.pending.is_none() {
+                            st = match cvar.wait(st) {
+                                Ok(guard) => guard,
+                                Err(_) => return,
+                            };
+                        }
+                        st.busy = true;
+                        st.pending.take()
+                    };
+                    if let Some((req_id, src_path, format, quality)) = task {
+                        let res = export_image_as_format(&src_path, &format, quality);
+                        if let Ok(mut st) = lock.lock() {
+                            st.busy = st.pending.is_some();
+                            if req_id != st.latest_seq {
+                                continue;
+                            }
+                            let should_store = st
+                                .latest_done
+                                .as_ref()
+                                .is_none_or(|prev| req_id >= prev.request_id);
+                            if should_store {
+                                st.latest_done = Some(AsyncExportImageResult {
+                                    ready: req_id >= st.latest_seq && !st.busy,
+                                    in_flight: st.busy || req_id < st.latest_seq,
+                                    request_id: req_id,
+                                    result: Some(res),
+                                });
+                            }
+                        }
+                    }
+                }
+            });
+        ExportWorker { pair }
+    })
+}
+
+/// Queues an off-thread image format export (JPG/WebP/BMP/ICO/PDF/PNG), latest request wins.
+pub fn request_export_image_format_async(src_path: &Path, format: &str, quality: u8) -> GalleryRequestToken {
+    let _lifecycle = lifecycle_gate().lock().ok();
+    let worker = export_worker();
+    let (lock, cvar) = &*worker.pair;
+    let Ok(mut st) = lock.lock() else {
+        return GalleryRequestToken { request_id: 0 };
+    };
+    st.latest_seq = st.latest_seq.saturating_add(1);
+    let seq = st.latest_seq;
+    st.busy = true;
+    st.pending = Some((seq, src_path.to_path_buf(), format.to_owned(), quality));
+    cvar.notify_one();
+    GalleryRequestToken { request_id: seq }
+}
+
+/// Polls background format export status without blocking the UI thread.
+pub fn poll_export_image_format() -> AsyncExportImageResult {
+    let worker = export_worker();
+    let (lock, _) = &*worker.pair;
+    let Ok(st) = lock.lock() else {
+        return AsyncExportImageResult {
+            ready: false,
+            in_flight: false,
+            request_id: 0,
+            result: None,
+        };
+    };
+    let in_flight = st.busy || st.pending.is_some();
+    if let Some(ref done) = st.latest_done {
+        let mut out = done.clone();
+        out.in_flight = in_flight || out.request_id < st.latest_seq;
+        out.ready = out.request_id >= st.latest_seq && !in_flight;
+        out
+    } else {
+        AsyncExportImageResult {
+            ready: false,
+            in_flight,
+            request_id: 0,
+            result: None,
+        }
     }
 }
 
@@ -1569,6 +1766,55 @@ pub fn crop_image_file(src_path: &Path, x_pct: f64, y_pct: f64, w_pct: f64, h_pc
     ExportImageResult { ok: true, output_path: out_path.to_string_lossy().into_owned(), format: preview.format, file_size: bytes.len() as u64, message: format!("已裁剪为 {}×{}（{} KB）", preview.width, preview.height, (bytes.len() / 1024).max(1)) }
 }
 
+fn file_modified_ns_and_size(path: &Path) -> (i64, u64) {
+    let Ok(meta) = fs::metadata(path) else {
+        return (0, 0);
+    };
+    let modified_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos().min(i64::MAX as u128) as i64)
+        .unwrap_or(0);
+    (modified_ns, meta.len())
+}
+
+fn viewer_cache_key(path_str: &str, modified_ns: i64, file_size: u64) -> String {
+    format!("{path_str}|{modified_ns}|{file_size}")
+}
+
+fn dimensions_from_bytes(bytes: &[u8]) -> (u32, u32) {
+    image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()
+        .and_then(|reader| reader.into_dimensions().ok())
+        .unwrap_or_else(|| {
+            image::load_from_memory(bytes)
+                .map(|img| (img.width(), img.height()))
+                .unwrap_or((0, 0))
+        })
+}
+
+fn try_get_cached_viewer_image(path: &Path) -> Option<ViewerLoadResult> {
+    let t0 = Instant::now();
+    let path_str = path.to_string_lossy().into_owned();
+    let (modified_ns, meta_size) = file_modified_ns_and_size(path);
+    let cache_key = viewer_cache_key(&path_str, modified_ns, meta_size);
+    let mut guard = caches().lock().ok()?;
+    let hit = guard.get_viewer(&cache_key)?;
+    Some(ViewerLoadResult {
+        ok: true,
+        path: path_str,
+        data_url: hit.data_url,
+        width: hit.width,
+        height: hit.height,
+        file_size: hit.file_size,
+        cached: true,
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        error: None,
+    })
+}
+
 pub fn load_viewer_image(path: &Path) -> ViewerLoadResult {
     load_viewer_image_generation(path, Some(lifecycle_generation()))
 }
@@ -1576,11 +1822,11 @@ pub fn load_viewer_image(path: &Path) -> ViewerLoadResult {
 fn load_viewer_image_generation(path: &Path, generation: Option<u64>) -> ViewerLoadResult {
     let t0 = Instant::now();
     let path_str = path.to_string_lossy().into_owned();
-    let modified_ns = file_modified_ns(path);
-    let cache_key = format!("{path_str}|{modified_ns}");
+    let (modified_ns, meta_size) = file_modified_ns_and_size(path);
+    let lookup_key = viewer_cache_key(&path_str, modified_ns, meta_size);
 
     if let Ok(mut guard) = caches().lock()
-        && let Some(hit) = guard.get_viewer(&cache_key)
+        && let Some(hit) = guard.get_viewer(&lookup_key)
     {
         return ViewerLoadResult {
             ok: true,
@@ -1613,11 +1859,8 @@ fn load_viewer_image_generation(path: &Path, generation: Option<u64>) -> ViewerL
     };
 
     let file_size = bytes.len() as u64;
-    let (width, height) = image::image_dimensions(path).unwrap_or_else(|_| {
-        image::load_from_memory(&bytes)
-            .map(|img| (img.width(), img.height()))
-            .unwrap_or((0, 0))
-    });
+    let store_key = viewer_cache_key(&path_str, modified_ns, file_size);
+    let (width, height) = dimensions_from_bytes(&bytes);
 
     let mime = mime_for_path(path);
     let b64 = super::base64_encode(&bytes);
@@ -1626,7 +1869,7 @@ fn load_viewer_image_generation(path: &Path, generation: Option<u64>) -> ViewerL
     if let Ok(mut guard) = caches().lock() {
         if generation.is_none_or(|g| g == lifecycle_generation()) {
             guard.put_viewer(CachedViewerEntry {
-                key: cache_key,
+                key: store_key,
                 data_url: data_url.clone(),
                 width,
                 height,
@@ -1645,6 +1888,167 @@ fn load_viewer_image_generation(path: &Path, generation: Option<u64>) -> ViewerL
         cached: false,
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
         error: None,
+    }
+}
+
+struct ViewerLoadWorkerState {
+    latest_seq: u64,
+    busy: bool,
+    pending: Option<(u64, u64, PathBuf)>,
+    latest_done: Option<AsyncViewerLoadResult>,
+}
+
+struct ViewerLoadWorker {
+    pair: Arc<(Mutex<ViewerLoadWorkerState>, Condvar)>,
+}
+
+static VIEWER_LOAD_WORKER: OnceLock<ViewerLoadWorker> = OnceLock::new();
+
+fn viewer_load_worker() -> &'static ViewerLoadWorker {
+    VIEWER_LOAD_WORKER.get_or_init(|| {
+        let pair = Arc::new((
+            Mutex::new(ViewerLoadWorkerState {
+                latest_seq: 0,
+                busy: false,
+                pending: None,
+                latest_done: None,
+            }),
+            Condvar::new(),
+        ));
+        let worker_pair = Arc::clone(&pair);
+        let _ = thread::Builder::new()
+            .name("pixwit-viewer-load".to_owned())
+            .spawn(move || {
+                let (lock, cvar) = &*worker_pair;
+                loop {
+                    let task = {
+                        let Ok(mut st) = lock.lock() else {
+                            return;
+                        };
+                        while st.pending.is_none() {
+                            st = match cvar.wait(st) {
+                                Ok(guard) => guard,
+                                Err(_) => return,
+                            };
+                        }
+                        st.busy = true;
+                        st.pending.take()
+                    };
+                    if let Some((req_id, generation, path)) = task {
+                        if lifecycle_generation() != generation {
+                            if let Ok(mut st) = lock.lock() {
+                                st.busy = st.pending.is_some();
+                            }
+                            continue;
+                        }
+                        let res = load_viewer_image_generation(&path, Some(generation));
+                        if let Ok(mut st) = lock.lock() {
+                            st.busy = st.pending.is_some();
+                            if req_id != st.latest_seq || lifecycle_generation() != generation {
+                                continue;
+                            }
+                            let should_store = st
+                                .latest_done
+                                .as_ref()
+                                .is_none_or(|prev| req_id >= prev.request_id);
+                            if should_store {
+                                st.latest_done = Some(AsyncViewerLoadResult {
+                                    ready: req_id >= st.latest_seq && !st.busy,
+                                    in_flight: st.busy || req_id < st.latest_seq,
+                                    request_id: req_id,
+                                    result: Some(res),
+                                });
+                            }
+                        }
+                    }
+                }
+            });
+        ViewerLoadWorker { pair }
+    })
+}
+
+/// Fast-path LRU check; on cache miss queues background disk read + base64 encode (latest request wins).
+pub fn request_viewer_image_async(path: &Path) -> AsyncViewerLoadResult {
+    let _lifecycle = lifecycle_gate().lock().ok();
+    let generation = lifecycle_generation();
+    let worker = viewer_load_worker();
+    let (lock, cvar) = &*worker.pair;
+    if let Some(hit) = try_get_cached_viewer_image(path) {
+        let seq = if let Ok(mut st) = lock.lock() {
+            st.latest_seq = st.latest_seq.saturating_add(1);
+            st.pending = None;
+            st.busy = false;
+            st.latest_done = None;
+            st.latest_seq
+        } else {
+            0
+        };
+        return AsyncViewerLoadResult {
+            ready: true,
+            in_flight: false,
+            request_id: seq,
+            result: Some(hit),
+        };
+    }
+    let Ok(mut st) = lock.lock() else {
+        return AsyncViewerLoadResult {
+            ready: false,
+            in_flight: false,
+            request_id: 0,
+            result: None,
+        };
+    };
+    st.latest_seq = st.latest_seq.saturating_add(1);
+    let seq = st.latest_seq;
+    st.busy = true;
+    st.pending = Some((seq, generation, path.to_path_buf()));
+    cvar.notify_one();
+    AsyncViewerLoadResult {
+        ready: false,
+        in_flight: true,
+        request_id: seq,
+        result: None,
+    }
+}
+
+/// Polls background viewer image load without blocking the UI thread.
+pub fn poll_viewer_image() -> AsyncViewerLoadResult {
+    let worker = viewer_load_worker();
+    let (lock, _) = &*worker.pair;
+    let Ok(st) = lock.lock() else {
+        return AsyncViewerLoadResult {
+            ready: false,
+            in_flight: false,
+            request_id: 0,
+            result: None,
+        };
+    };
+    let in_flight = st.busy || st.pending.is_some();
+    if let Some(ref done) = st.latest_done {
+        let mut out = done.clone();
+        out.in_flight = in_flight || out.request_id < st.latest_seq;
+        out.ready = out.request_id >= st.latest_seq && !in_flight;
+        out
+    } else {
+        AsyncViewerLoadResult {
+            ready: false,
+            in_flight,
+            request_id: 0,
+            result: None,
+        }
+    }
+}
+
+/// Cancels any pending viewer image load (e.g., when switching to video or returning to grid).
+pub fn cancel_viewer_image_load() {
+    if let Some(worker) = VIEWER_LOAD_WORKER.get() {
+        let (lock, _) = &*worker.pair;
+        if let Ok(mut st) = lock.lock() {
+            st.latest_seq = st.latest_seq.saturating_add(1);
+            st.busy = false;
+            st.pending = None;
+            st.latest_done = None;
+        }
     }
 }
 
@@ -1967,6 +2371,24 @@ fn release_viewer_session() {
             state.latest_done = None;
             state.busy = false;
             state.edits.clear();
+        }
+    }
+    if let Some(worker) = VIEWER_LOAD_WORKER.get() {
+        let (lock, _) = &*worker.pair;
+        if let Ok(mut state) = lock.lock() {
+            state.latest_seq = state.latest_seq.saturating_add(1);
+            state.busy = false;
+            state.pending = None;
+            state.latest_done = None;
+        }
+    }
+    if let Some(worker) = EXPORT_WORKER.get() {
+        let (lock, _) = &*worker.pair;
+        if let Ok(mut state) = lock.lock() {
+            state.latest_seq = state.latest_seq.saturating_add(1);
+            state.busy = false;
+            state.pending = None;
+            state.latest_done = None;
         }
     }
 }
@@ -2834,7 +3256,8 @@ mod tests {
         let old_generation = 0;
         let loaded = load_viewer_image_generation(&path, Some(old_generation));
         assert!(loaded.ok);
-        let key = format!("{}|{}", path.to_string_lossy(), file_modified_ns(&path));
+        let (modified_ns, file_size) = file_modified_ns_and_size(&path);
+        let key = viewer_cache_key(&path.to_string_lossy(), modified_ns, file_size);
         assert!(caches().lock().unwrap().viewer.iter().all(|entry| entry.key != key));
         let thumb = get_thumbnail_data_url_generation(&path, &base.join("thumbs"), 240, Some(old_generation));
         assert!(thumb.ok);
@@ -3319,6 +3742,105 @@ mod tests {
         }
         assert!(failed.ready);
         assert!(!failed.result.expect("failure insight").ok);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_viewer_lru_byte_budget_and_size_key() {
+        let mut cache = GalleryCaches::new();
+        cache.put_viewer_with_limits(
+            CachedViewerEntry {
+                key: viewer_cache_key("a.png", 100, 10),
+                data_url: "x".repeat(60),
+                width: 10,
+                height: 10,
+                file_size: 10,
+            },
+            12,
+            100,
+        );
+        cache.put_viewer_with_limits(
+            CachedViewerEntry {
+                key: viewer_cache_key("b.png", 100, 10),
+                data_url: "y".repeat(60),
+                width: 10,
+                height: 10,
+                file_size: 10,
+            },
+            12,
+            100,
+        );
+        assert_eq!(cache.viewer.len(), 1, "byte budget should evict oldest entry");
+        assert_eq!(cache.viewer[0].key, viewer_cache_key("b.png", 100, 10));
+        assert_eq!(cache.viewer_bytes, 60);
+        assert_ne!(viewer_cache_key("a.png", 100, 10), viewer_cache_key("a.png", 100, 20));
+    }
+
+    #[test]
+    fn test_async_viewer_load_export_and_gallery_videos() {
+        let base = std::env::temp_dir().join("pixwit_gallery_async_viewer_export_test");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let img_path = base.join("photo.png");
+        write_test_png(&img_path, 96, 64);
+        let video_path = base.join("clip.mp4");
+        fs::write(&video_path, b"placeholder video bytes").unwrap();
+
+        // 1. Background gallery list includes video entries
+        let db_path = base.join("history.db");
+        let (listed, _) = run_gallery_list_task(&GalleryListTask {
+            request_id: 1,
+            db_path,
+            target_dir: base.clone(),
+            query: String::new(),
+            favorites_only: false,
+            limit: 50,
+            offset: 0,
+        });
+        assert!(listed.ok);
+        assert_eq!(listed.items.len(), 1);
+        assert_eq!(listed.videos.len(), 1);
+        assert_eq!(listed.videos[0].name, "clip.mp4");
+
+        // 2. Async viewer load miss -> background -> fast-path cache hit
+        caches().lock().unwrap().evict_path_prefix(&img_path.to_string_lossy());
+        let first = request_viewer_image_async(&img_path);
+        assert!(!first.ready && first.in_flight);
+        let mut polled = poll_viewer_image();
+        for _ in 0..200 {
+            polled = poll_viewer_image();
+            if polled.ready && polled.request_id == first.request_id {
+                break;
+            }
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(polled.ready);
+        let loaded = polled.result.expect("viewer load result");
+        assert!(loaded.ok);
+        assert_eq!((loaded.width, loaded.height), (96, 64));
+
+        let second = request_viewer_image_async(&img_path);
+        assert!(second.ready && !second.in_flight);
+        let cached = second.result.expect("cached viewer hit");
+        assert!(cached.cached);
+        assert_eq!((cached.width, cached.height), (96, 64));
+
+        // 3. Async export image format
+        let exp_tok = request_export_image_format_async(&img_path, "jpg", 90);
+        assert!(exp_tok.request_id > 0);
+        let mut exp_done = poll_export_image_format();
+        for _ in 0..200 {
+            exp_done = poll_export_image_format();
+            if exp_done.ready && exp_done.request_id == exp_tok.request_id {
+                break;
+            }
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(exp_done.ready);
+        let exported = exp_done.result.expect("export result");
+        assert!(exported.ok, "async export failed: {}", exported.message);
+        assert!(Path::new(&exported.output_path).is_file());
 
         let _ = fs::remove_dir_all(&base);
     }

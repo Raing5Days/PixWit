@@ -95,6 +95,11 @@ const nativeStubs = {
   },
   "PixWitCore.listVisibleWindows": (): string => "[]",
   "PixWitCore.focusUpdateWindow": (): boolean => false,
+  "PixWitCore.requestViewerImageAsync": (): string => JSON.stringify({ ready: false, inFlight: false, requestId: 0, result: null }),
+  "PixWitCore.pollViewerImage": (): string => JSON.stringify({ ready: false, inFlight: false, requestId: 0, result: null }),
+  "PixWitCore.cancelViewerImageLoad": (): boolean => true,
+  "PixWitCore.requestExportImageFormatAsync": (): string => JSON.stringify({ requestId: 0 }),
+  "PixWitCore.pollExportImageFormat": (): string => JSON.stringify({ ready: false, inFlight: false, requestId: 0, result: null }),
   "PixWitCore.logViewerEvent": (): boolean => {
     stubCalls.logViewerEvent++;
     return true;

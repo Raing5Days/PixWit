@@ -108,3 +108,89 @@ export function canApplyViewerEditResult(gate: ViewerOcrResultGate & {
   return Boolean(key) && normalizeMediaPathKey(gate.displayedPath) === key
     && normalizeMediaPathKey(gate.selectedPath) === key;
 }
+
+export interface Point2D {
+  x: number;
+  y: number;
+}
+
+/**
+ * Computes the compensated pan offset so wheel zooming stays anchored under the pointer.
+ * Resets to (0, 0) when zooming back down to fit (<= 1.0x).
+ */
+export function computePointerCenteredZoomOffset(params: {
+  currentZoom: number;
+  nextZoom: number;
+  currentOffset: Point2D;
+  pointerX: number;
+  pointerY: number;
+  stageWidth: number;
+  stageHeight: number;
+}): Point2D {
+  const { currentZoom, nextZoom, currentOffset, pointerX, pointerY, stageWidth, stageHeight } = params;
+  if (!Number.isFinite(nextZoom) || nextZoom <= 1.001) {
+    return { x: 0, y: 0 };
+  }
+  if (
+    !Number.isFinite(currentZoom)
+    || currentZoom <= 0
+    || !Number.isFinite(stageWidth)
+    || !Number.isFinite(stageHeight)
+    || stageWidth <= 0
+    || stageHeight <= 0
+    || !Number.isFinite(pointerX)
+    || !Number.isFinite(pointerY)
+  ) {
+    return { x: currentOffset.x, y: currentOffset.y };
+  }
+  const ratio = nextZoom / currentZoom;
+  const dx = pointerX - stageWidth / 2;
+  const dy = pointerY - stageHeight / 2;
+  return {
+    x: Math.round((dx - ratio * (dx - currentOffset.x)) * 100) / 100,
+    y: Math.round((dy - ratio * (dy - currentOffset.y)) * 100) / 100,
+  };
+}
+
+/**
+ * Direction-aware neighbor prefetch order: prioritizes two steps ahead in the
+ * current browsing direction, plus one step behind for quick backtracking.
+ */
+export function computePrefetchOffsets(direction: 1 | -1): [number, number, number] {
+  return direction < 0 ? [-1, -2, 1] : [1, 2, -1];
+}
+
+export function shouldCaptureViewerNavKeys(params: {
+  viewMode: string;
+  gifEditorOpen: boolean;
+  searchFocused: boolean;
+}): boolean {
+  return params.viewMode === "viewer" && !params.gifEditorOpen && !params.searchFocused;
+}
+
+export function resolveViewerImageNavStep(params: {
+  key: string;
+  viewMode: string;
+  isVideo: boolean;
+  gifEditorOpen: boolean;
+  searchFocused: boolean;
+  ctrlKey?: boolean;
+  altKey?: boolean;
+  metaKey?: boolean;
+}): -1 | 1 | 0 {
+  if (
+    params.viewMode !== "viewer"
+    || params.isVideo
+    || params.gifEditorOpen
+    || params.searchFocused
+    || params.ctrlKey
+    || params.altKey
+    || params.metaKey
+  ) {
+    return 0;
+  }
+  const key = params.key.toLowerCase();
+  if (key === "arrowleft" || key === "left" || key === "a") return -1;
+  if (key === "arrowright" || key === "right" || key === "d") return 1;
+  return 0;
+}

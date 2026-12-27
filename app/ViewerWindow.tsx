@@ -1,4 +1,4 @@
-import { Image, List, PanResponder, Scroll, signal, Text, Video, View } from "nsh";
+import { Image, List, PanResponder, Scroll, signal, Text, Video, View, type ViewRef } from "nsh";
 import { Button, Input } from "nsh/base";
 import { isAvailable, Window } from "nsh/desktop";
 import { PixWitCore } from "pixwit-native";
@@ -25,10 +25,14 @@ import {
   canApplyViewerOcrResult,
   canApplyViewerEditResult,
   canExportViewerOcrSession,
+  computePointerCenteredZoomOffset,
+  computePrefetchOffsets,
   findMediaIndexByPath,
   normalizeMediaPathKey as normalizePathKey,
   resolveGallerySelectionAfterUpdate,
+  resolveViewerImageNavStep,
   resolveViewerOcrTargetPath,
+  shouldCaptureViewerNavKeys,
 } from "./viewerLogic";
 import { openVideoPicker } from "./VideoPickerWindow";
 import {
@@ -94,6 +98,7 @@ interface GalleryListResult {
   total: number;
   folder: string;
   items: GalleryItem[];
+  videos?: VideoListEntry[];
   elapsedMs: number;
   error?: string | null;
 }
@@ -139,6 +144,20 @@ interface ViewerLoadResult {
   cached: boolean;
   elapsedMs: number;
   error?: string | null;
+}
+
+interface AsyncViewerLoadResult {
+  ready: boolean;
+  inFlight: boolean;
+  requestId: number;
+  result?: ViewerLoadResult | null;
+}
+
+interface AsyncExportImageResult {
+  ready: boolean;
+  inFlight: boolean;
+  requestId: number;
+  result?: { ok: boolean; outputPath: string; format: string; fileSize: number; message: string } | null;
 }
 
 interface CopyResult {
@@ -433,12 +452,63 @@ function cancelPrintWork() {
   printError.set(null);
 }
 
+let viewerRootRef: ViewRef | null = null;
+let viewerFocusTimer: ReturnType<typeof setTimeout> | undefined;
+const searchInputFocused = signal(false);
+let lastStepDirection: 1 | -1 = 1;
+let viewerStageWidth = 0;
+let viewerStageHeight = 0;
+
+const viewerImageLoading = signal(false);
+let viewerImageRequestId = 0;
+let viewerImagePollTimer: ReturnType<typeof setTimeout> | undefined;
+
+const viewerExportBusy = signal(false);
+let viewerExportRequestId = 0;
+let viewerExportPollTimer: ReturnType<typeof setTimeout> | undefined;
+
+function clearViewerFocusTimer() {
+  viewerFocusTimer = clearViewerPollTimer(viewerFocusTimer);
+}
+
+function focusViewerRoot(attempts = 4) {
+  clearViewerFocusTimer();
+  if (viewerWindowClosed || searchInputFocused()) return;
+  viewerRootRef?.focus();
+  if (attempts <= 1) return;
+  let remaining = attempts - 1;
+  const tick = () => {
+    viewerFocusTimer = undefined;
+    if (viewerWindowClosed || searchInputFocused() || viewMode() !== "viewer") return;
+    viewerRootRef?.focus();
+    remaining -= 1;
+    if (remaining > 0) {
+      viewerFocusTimer = setTimeout(tick, 40);
+    }
+  };
+  viewerFocusTimer = setTimeout(tick, 40);
+}
+
+function cancelViewerImageLoadWork() {
+  viewerImageRequestId += 1;
+  viewerImagePollTimer = clearViewerPollTimer(viewerImagePollTimer);
+  viewerImageLoading.set(false);
+  PixWitCore.cancelViewerImageLoad();
+}
+
+function cancelViewerExportWork() {
+  viewerExportRequestId += 1;
+  viewerExportPollTimer = clearViewerPollTimer(viewerExportPollTimer);
+  viewerExportBusy.set(false);
+}
+
 function resetViewerToolsState() {
   clearViewerOcrState();
   clearViewerInsightState();
   cancelViewerEditWork();
   cancelViewerCopyWork();
   cancelPrintWork();
+  cancelViewerExportWork();
   if (gifEditorOpen()) closeGifEditor();
 }
 
@@ -576,18 +646,92 @@ function requestThumbnailsAsync(paths: string[]) {
   }
 }
 
-function listVideoEntriesForFolder(folder: string): VideoListEntry[] {
-  if (!folder) return [];
-  const res = parseJson<VideoListResult>(PixWitCore.listVideoEntries(folder), {
-    ok: false,
-    path: folder,
-    parent: "",
-    dirs: [],
-    videos: [],
-    error: null,
+function loadViewerImageAsync(
+  targetPath: string,
+  fallbackMeta: { width: number; height: number; fileSize: number },
+  onLoaded?: (res: ViewerLoadResult) => void,
+) {
+  cancelViewerImageLoadWork();
+  const reqToken = viewerImageRequestId;
+  const initial = parseJson<AsyncViewerLoadResult>(PixWitCore.requestViewerImageAsync(targetPath), {
+    ready: false,
+    inFlight: false,
+    requestId: 0,
+    result: null,
   });
-  if (!res.ok || !Array.isArray(res.videos)) return [];
-  return res.videos.filter((v): v is VideoListEntry => Boolean(v && typeof v.path === "string"));
+  if (initial.ready && initial.result) {
+    viewerImageLoading.set(false);
+    viewerImage.set(initial.result);
+    galleryStatus.set(initial.result.cached ? "内存 LRU 秒开" : `直读耗时 ${initial.result.elapsedMs.toFixed(1)} ms`);
+    onLoaded?.(initial.result);
+    return;
+  }
+  if (!(initial.requestId > 0)) {
+    const failed: ViewerLoadResult = {
+      ok: false,
+      path: targetPath,
+      dataUrl: "",
+      width: fallbackMeta.width,
+      height: fallbackMeta.height,
+      fileSize: fallbackMeta.fileSize,
+      cached: false,
+      elapsedMs: 0,
+      error: "加载失败",
+    };
+    viewerImageLoading.set(false);
+    viewerImage.set(failed);
+    galleryStatus.set("加载图片失败");
+    return;
+  }
+  const nativeRequestId = initial.requestId;
+  viewerImageLoading.set(true);
+  const thumbFallback = thumbUrlMap()[targetPath] ?? "";
+  if (thumbFallback) {
+    viewerImage.set({
+      ok: true,
+      path: targetPath,
+      dataUrl: thumbFallback,
+      width: fallbackMeta.width,
+      height: fallbackMeta.height,
+      fileSize: fallbackMeta.fileSize,
+      cached: false,
+      elapsedMs: 0,
+      error: null,
+    });
+  } else {
+    viewerImage.set(null);
+  }
+  galleryStatus.set(tr("正在后台读取原图...", "Loading full image in background..."));
+  const poll = () => {
+    viewerImagePollTimer = undefined;
+    if (viewerWindowClosed || viewerImageRequestId !== reqToken) return;
+    const polled = parseJson<AsyncViewerLoadResult>(PixWitCore.pollViewerImage(), {
+      ready: false,
+      inFlight: true,
+      requestId: 0,
+      result: null,
+    });
+    if (viewerWindowClosed || viewerImageRequestId !== reqToken) return;
+    if (polled.ready && !polled.inFlight && polled.requestId === nativeRequestId && polled.result) {
+      viewerImageLoading.set(false);
+      viewerImage.set(polled.result);
+      galleryStatus.set(
+        polled.result.ok
+          ? polled.result.cached
+            ? "内存 LRU 秒开"
+            : `后台直读 ${polled.result.elapsedMs.toFixed(1)} ms`
+          : polled.result.error ?? "加载失败",
+      );
+      onLoaded?.(polled.result);
+      return;
+    }
+    if (!polled.inFlight && polled.requestId >= nativeRequestId && !polled.result) {
+      viewerImageLoading.set(false);
+      return;
+    }
+    viewerImagePollTimer = setTimeout(poll, 16);
+  };
+  viewerImagePollTimer = setTimeout(poll, 16);
 }
 
 /**
@@ -797,7 +941,7 @@ export function refreshGallery(
       let total = res.total;
 
       if (folder && !favOnly) {
-        const videos = listVideoEntriesForFolder(folder);
+        const videos = Array.isArray(res.videos) ? res.videos : [];
         items = mergeFolderMediaItems(imageItems, videos, query);
         videoCount = items.filter((it) => itemMediaKind(it) === "video").length;
         total = Math.max(res.total + videoCount, items.length);
@@ -886,6 +1030,7 @@ function openImageInViewer(idx: number, source: VideoOpenSource = "grid") {
   viewerVideoSeekGate = null;
 
   if (kind === "video") {
+    cancelViewerImageLoadWork();
     viewerVideoSrc.set(target.path);
     viewerImage.set(null);
     viewerVideoLoaded.set(false);
@@ -897,6 +1042,7 @@ function openImageInViewer(idx: number, source: VideoOpenSource = "grid") {
     viewerVideoRate.set(1);
     beginViewerVideoOpen(target.path, source);
     galleryStatus.set(`原生视频播放 · ${fileExtension(target.path).toUpperCase()}`);
+    focusViewerRoot();
     return;
   }
 
@@ -909,20 +1055,13 @@ function openImageInViewer(idx: number, source: VideoOpenSource = "grid") {
   viewerVideoTime.set(0);
   viewerVideoResumeSec.set(0);
 
-  const res = parseJson<ViewerLoadResult>(PixWitCore.loadViewerImage(target.path), {
-    ok: false,
-    path: target.path,
-    dataUrl: "",
+  loadViewerImageAsync(target.path, {
     width: target.width,
     height: target.height,
     fileSize: target.fileSize,
-    cached: false,
-    elapsedMs: 0,
-    error: "加载失败",
   });
-  viewerImage.set(res);
-  galleryStatus.set(res.cached ? "内存 LRU 秒开" : `直读耗时 ${res.elapsedMs.toFixed(1)} ms`);
-  prefetchImageNeighbors(items, idx, [1, -1, 2]);
+  prefetchImageNeighbors(items, idx, computePrefetchOffsets(lastStepDirection));
+  focusViewerRoot();
 }
 
 export function openDirectMediaFile(rawPath: string, startSec = 0) {
@@ -953,48 +1092,6 @@ export function openDirectMediaFile(rawPath: string, startSec = 0) {
   showInfoHud.set(false);
   pendingDeletePath.set(null);
 
-  let loadedWidth = 0;
-  let loadedHeight = 0;
-  let loadedSize = 0;
-  if (kind === "video") {
-    viewerVideoSrc.set(filePath);
-    viewerImage.set(null);
-    viewerVideoLoaded.set(false);
-    viewerVideoError.set(null);
-    viewerVideoBuffering.set(false);
-    viewerVideoDuration.set(0);
-    const initial = Number.isFinite(startSec) && startSec > 0 ? startSec : 0;
-    viewerVideoTime.set(initial);
-    viewerVideoResumeSec.set(initial);
-    viewerVideoRate.set(1);
-    beginViewerVideoOpen(filePath, "direct");
-  } else {
-    resetViewerVideoOpenState();
-    viewerVideoSrc.set("");
-    viewerVideoLoaded.set(false);
-    viewerVideoError.set(null);
-    viewerVideoBuffering.set(false);
-    viewerVideoDuration.set(0);
-    viewerVideoTime.set(0);
-    viewerVideoResumeSec.set(0);
-    const loaded = parseJson<ViewerLoadResult>(PixWitCore.loadViewerImage(filePath), {
-      ok: false,
-      path: filePath,
-      dataUrl: "",
-      width: 0,
-      height: 0,
-      fileSize: 0,
-      cached: false,
-      elapsedMs: 0,
-      error: "加载失败",
-    });
-    viewerImage.set(loaded);
-    loadedWidth = loaded.width;
-    loadedHeight = loaded.height;
-    loadedSize = loaded.fileSize;
-    galleryStatus.set(loaded.cached ? "内存 LRU 秒开" : `直读耗时 ${loaded.elapsedMs.toFixed(1)} ms`);
-  }
-
   const sepIdx = Math.max(filePath.lastIndexOf("\\"), filePath.lastIndexOf("/"));
   const fileName = sepIdx >= 0 ? filePath.slice(sepIdx + 1) : filePath;
   let parentDir = sepIdx >= 0 ? filePath.slice(0, sepIdx) : "";
@@ -1006,17 +1103,14 @@ export function openDirectMediaFile(rawPath: string, startSec = 0) {
   if (normalizePathKey(parentDir) !== normalizePathKey(currentFolder())) resetThumbnailSession();
   currentFolder.set(parentDir);
   activeFolderLabel.set(folderParts[folderParts.length - 1] ?? (parentDir || (kind === "video" ? "视频" : "图片")));
-  if (kind === "video") {
-    galleryStatus.set(`正在加载视频 · ${fileExtension(filePath).toUpperCase()}`);
-  }
 
   const fallbackItem: GalleryItem = {
     path: filePath,
     folder: parentDir,
     filename: fileName,
-    width: loadedWidth,
-    height: loadedHeight,
-    fileSize: loadedSize,
+    width: 0,
+    height: 0,
+    fileSize: 0,
     modifiedTs: Math.floor(Date.now() / 1000),
     ocrText: "",
     mediaKind: kind,
@@ -1024,6 +1118,43 @@ export function openDirectMediaFile(rawPath: string, startSec = 0) {
   galleryItems.set([fallbackItem]);
   galleryTotal.set(1);
   selectedIndex.set(0);
+
+  if (kind === "video") {
+    cancelViewerImageLoadWork();
+    viewerVideoSrc.set(filePath);
+    viewerImage.set(null);
+    viewerVideoLoaded.set(false);
+    viewerVideoError.set(null);
+    viewerVideoBuffering.set(false);
+    viewerVideoDuration.set(0);
+    const initial = Number.isFinite(startSec) && startSec > 0 ? startSec : 0;
+    viewerVideoTime.set(initial);
+    viewerVideoResumeSec.set(initial);
+    viewerVideoRate.set(1);
+    beginViewerVideoOpen(filePath, "direct");
+    galleryStatus.set(`正在加载视频 · ${fileExtension(filePath).toUpperCase()}`);
+  } else {
+    resetViewerVideoOpenState();
+    viewerVideoSrc.set("");
+    viewerVideoLoaded.set(false);
+    viewerVideoError.set(null);
+    viewerVideoBuffering.set(false);
+    viewerVideoDuration.set(0);
+    viewerVideoTime.set(0);
+    viewerVideoResumeSec.set(0);
+    loadViewerImageAsync(filePath, { width: 0, height: 0, fileSize: 0 }, (loaded) => {
+      if (!loaded.ok) return;
+      const key = normalizePathKey(filePath);
+      galleryItems.update((list) =>
+        list.map((it) =>
+          normalizePathKey(it.path) === key && (it.width === 0 || it.height === 0 || it.fileSize === 0)
+            ? { ...it, width: loaded.width, height: loaded.height, fileSize: loaded.fileSize }
+            : it,
+        ),
+      );
+    });
+  }
+  focusViewerRoot();
 
   if (!parentDir) return;
   const loadSiblingGallery = () => {
@@ -1037,7 +1168,7 @@ export function openDirectMediaFile(rawPath: string, startSec = 0) {
       onReady: (imgRes) => {
         if (!imgRes.ok) return;
         const imageItems = imgRes.items;
-        const videoEntries = listVideoEntriesForFolder(parentDir);
+        const videoEntries = Array.isArray(imgRes.videos) ? imgRes.videos : [];
         if (imageItems.length === 0 && videoEntries.length === 0) return;
 
         const targetKey = normalizePathKey(filePath);
@@ -1053,7 +1184,7 @@ export function openDirectMediaFile(rawPath: string, startSec = 0) {
           Math.max(imgRes.total, items.length),
           idx,
         );
-        prefetchImageNeighbors(items, resolvedIdx, [1, -1, 2]);
+        prefetchImageNeighbors(items, resolvedIdx, computePrefetchOffsets(lastStepDirection));
       },
     });
   };
@@ -1287,6 +1418,7 @@ function exitEditorToViewer(path: string, timeSec: number) {
     viewMode.set("viewer");
     viewerShowsVideo.set(true);
     galleryStatus.set(tr("已返回查看 · Space 播放/暂停 · E 编辑", "Back to viewer · Space play/pause · E edit"));
+    focusViewerRoot();
     return;
   }
   if (path) {
@@ -1294,6 +1426,7 @@ function exitEditorToViewer(path: string, timeSec: number) {
   } else {
     viewMode.set("viewer");
     viewerShowsVideo.set(cur ? itemMediaKind(cur) === "video" : false);
+    focusViewerRoot();
   }
 }
 
@@ -1308,6 +1441,8 @@ function handleEnterViewerEditor() {
 }
 
 function handleLeaveViewerToList() {
+  clearViewerFocusTimer();
+  cancelViewerImageLoadWork();
   cancelViewerCopyWork();
   resetViewerVideoOpenState();
   stopViewerVideoPlayback();
@@ -1334,6 +1469,7 @@ function handleOpenVideoPickerFromViewer() {
 function stepViewerImage(delta: number) {
   const items = galleryItems();
   if (items.length === 0) return;
+  lastStepDirection = delta < 0 ? -1 : 1;
   const next = (selectedIndex() + delta + items.length) % items.length;
   openImageInViewer(next, "step");
 }
@@ -1738,17 +1874,48 @@ function handleToggleFavorite() {
 }
 
 function handleExportFormat(format: "jpg" | "webp" | "ico" | "pdf") {
-  if (!requireSavedViewerImage()) return;
+  if (!requireSavedViewerImage() || viewerExportBusy()) return;
   const cur = galleryItems()[selectedIndex()];
   if (!cur || itemMediaKind(cur) !== "image") return;
-  const res = parseJson<{ ok: boolean; outputPath: string; format: string; fileSize: number; message: string }>(
-    PixWitCore.exportImageFormat(cur.path, format),
-    { ok: false, outputPath: "", format, fileSize: 0, message: "导出失败" },
+  cancelViewerExportWork();
+  const token = parseJson<GalleryRequestToken>(
+    PixWitCore.requestExportImageFormatAsync(cur.path, format),
+    { requestId: 0 },
   );
-  galleryStatus.set(res.message);
-  if (res.ok) {
-    refreshGallery(currentFolder(), searchQuery(), favoritesOnly());
+  if (!(token.requestId > 0)) {
+    galleryStatus.set(tr("导出请求启动失败", "Failed to start export"));
+    return;
   }
+  const reqId = token.requestId;
+  viewerExportRequestId = reqId;
+  viewerExportBusy.set(true);
+  galleryStatus.set(tr(`正在后台导出 ${format.toUpperCase()}...`, `Exporting ${format.toUpperCase()} in background...`));
+  const poll = () => {
+    viewerExportPollTimer = undefined;
+    if (viewerWindowClosed || viewerExportRequestId !== reqId) return;
+    const polled = parseJson<AsyncExportImageResult>(PixWitCore.pollExportImageFormat(), {
+      ready: false,
+      inFlight: true,
+      requestId: 0,
+      result: null,
+    });
+    if (viewerWindowClosed || viewerExportRequestId !== reqId) return;
+    if (polled.ready && !polled.inFlight && polled.requestId === reqId && polled.result) {
+      viewerExportBusy.set(false);
+      galleryStatus.set(polled.result.message);
+      if (polled.result.ok) {
+        refreshGallery(currentFolder(), searchQuery(), favoritesOnly());
+      }
+      return;
+    }
+    if (!polled.inFlight && polled.requestId >= reqId && !polled.result) {
+      viewerExportBusy.set(false);
+      galleryStatus.set(tr("导出失败", "Export failed"));
+      return;
+    }
+    viewerExportPollTimer = setTimeout(poll, 40);
+  };
+  viewerExportPollTimer = setTimeout(poll, 40);
 }
 
 function requestImageEditPreview(
@@ -1987,6 +2154,10 @@ function toggleViewerFullscreen() {
 
 function cleanupViewerWindowState() {
   if (viewerWindowClosed) return;
+  clearViewerFocusTimer();
+  viewerRootRef = null;
+  searchInputFocused.set(false);
+  cancelViewerImageLoadWork();
   resetViewerVideoOpenState();
   stopViewerVideoPlayback();
   viewerVideoRef = null;
@@ -2055,6 +2226,7 @@ export function ViewerWindow() {
     onStartShouldSetPanResponder: () => true,
     onMoveShouldSetPanResponder: () => true,
     onPanResponderGrant: (e) => {
+      focusViewerRoot(1);
       const now = Date.now();
       const point = viewerPanSurfacePoint(e);
       const dist = Math.hypot(point.x - lastViewerTapPos.x, point.y - lastViewerTapPos.y);
@@ -2112,12 +2284,23 @@ export function ViewerWindow() {
   const currentIsVideo = () => itemMediaKind(currentItem()) === "video";
 
   return (
-    <View style={{ flex: 1 }}>
-      {(() => {
-        const V = getTheme();
-        return (
-          <View
-            focusable
+    <View
+      ref={(node) => {
+        viewerRootRef = node;
+        if (node && viewMode() === "viewer" && !searchInputFocused()) {
+          node.focus();
+        }
+      }}
+      focusable
+      captureKeys={
+        shouldCaptureViewerNavKeys({
+          viewMode: viewMode(),
+          gifEditorOpen: gifEditorOpen(),
+          searchFocused: searchInputFocused(),
+        })
+          ? ["arrowleft", "arrowright", "arrowup", "arrowdown", "escape"]
+          : "none"
+      }
       onFileDragEnter={() => isDragOver.set(true)}
       onFileDragLeave={() => isDragOver.set(false)}
       onFileDrop={(e) => {
@@ -2141,8 +2324,14 @@ export function ViewerWindow() {
           if (k === "Escape") closeGifEditor();
           return;
         }
+        if (searchInputFocused() && k !== "Escape") {
+          return;
+        }
         if (k === "Escape") {
-          if (viewerInsightOpen()) {
+          if (searchInputFocused()) {
+            searchInputFocused.set(false);
+            focusViewerRoot(2);
+          } else if (viewerInsightOpen()) {
             viewerInsightOpen.set(false);
           } else if (viewerEditPreview() || viewerEditBusy()) {
             cancelViewerEditPreview();
@@ -2163,12 +2352,13 @@ export function ViewerWindow() {
         }
         if (viewMode() !== "viewer") return;
         const cur = currentItem();
-        if (cur && itemMediaKind(cur) === "video") {
+        const isVideo = Boolean(cur && itemMediaKind(cur) === "video");
+        if (isVideo) {
           if (k === " " || k === "Space") {
             toggleViewerPlayback();
-          } else if (k === "ArrowLeft") {
+          } else if (k === "ArrowLeft" || k === "Left") {
             viewerSeekTo(viewerVideoTime() - 1, true);
-          } else if (k === "ArrowRight") {
+          } else if (k === "ArrowRight" || k === "Right") {
             viewerSeekTo(viewerVideoTime() + 1, true);
           } else if (k === "PageUp") {
             stepViewerImage(-1);
@@ -2197,16 +2387,26 @@ export function ViewerWindow() {
           }
           return;
         }
-        if (mod && (k === "c" || k === "C")) {
+        const navStep = resolveViewerImageNavStep({
+          key: k,
+          viewMode: viewMode(),
+          isVideo,
+          gifEditorOpen: gifEditorOpen(),
+          searchFocused: searchInputFocused(),
+          ctrlKey: e.modifiers.control,
+          altKey: e.modifiers.alt,
+          metaKey: e.modifiers.platform,
+        });
+        if (navStep !== 0) {
+          stepViewerImage(navStep);
+        } else if (mod && (k === "c" || k === "C")) {
           handleViewerCopy();
-        } else if (k === "ArrowLeft" || k === "a" || k === "A") {
-          stepViewerImage(-1);
-        } else if (k === "ArrowRight" || k === "d" || k === "D") {
-          stepViewerImage(1);
-        } else if (k === "ArrowUp" || k === "+" || k === "=") {
+        } else if (k === "ArrowUp" || k === "Up" || k === "+" || k === "=") {
           viewerZoom.set(Math.min(8.0, Number((viewerZoom() * 1.15).toFixed(3))));
-        } else if (k === "ArrowDown" || k === "-") {
-          viewerZoom.set(Math.max(0.1, Number((viewerZoom() * 0.87).toFixed(3))));
+        } else if (k === "ArrowDown" || k === "Down" || k === "-") {
+          const nextZoom = Math.max(0.1, Number((viewerZoom() * 0.87).toFixed(3)));
+          viewerZoom.set(nextZoom);
+          if (nextZoom <= 1.001) viewerOffset.set({ x: 0, y: 0 });
         } else if (k === "0" || k === "1") {
           viewerZoom.set(1.0);
           viewerOffset.set({ x: 0, y: 0 });
@@ -2224,15 +2424,18 @@ export function ViewerWindow() {
       }}
       style={{
         flex: 1,
-        backgroundColor: V.bgCanvas,
+        backgroundColor: getTheme().bgCanvas,
         borderRadius: 12,
         borderCurve: "continuous",
         borderWidth: isDragOver() ? 2 : 1,
-        borderColor: isDragOver() ? V.accentHover : V.borderCard,
+        borderColor: isDragOver() ? getTheme().accentHover : getTheme().borderCard,
         overflow: "hidden",
       }}
     >
       {/* 无边框暗色标题栏 */}
+      {(() => {
+        const V = getTheme();
+        return (
       <View
         desktop={{ windowDrag: true }}
         style={{
@@ -2286,9 +2489,14 @@ export function ViewerWindow() {
           </Button>
         </View>
       </View>
+        );
+      })()}
 
       {/* 顶部工具栏（编辑模式由内嵌编辑器接管） */}
-      {viewMode() !== "editor" ? (
+      {(() => {
+        if (viewMode() === "editor") return null;
+        const V = getTheme();
+        return (
       <View
         style={{
           height: 48,
@@ -2432,6 +2640,11 @@ export function ViewerWindow() {
             autoCorrect={false}
             value={searchQuery()}
             placeholder={t("viewer.searchPlaceholder")}
+            onFocus={() => searchInputFocused.set(true)}
+            onBlur={() => {
+              searchInputFocused.set(false);
+              if (viewMode() === "viewer") focusViewerRoot(2);
+            }}
             onChange={(e) => {
               searchQuery.set(e.value);
               refreshGallery(currentFolder(), e.value);
@@ -2495,10 +2708,14 @@ export function ViewerWindow() {
           </Button>
         </View>
       </View>
-      ) : null}
+        );
+      })()}
 
       {/* 主内容区：虚拟化缩略图网格 / 内嵌编辑器 / 高速媒体查看器 */}
       {viewMode() === "grid" ? (
+        (() => {
+          const V = getTheme();
+          return (
         <View
           style={{ flex: 1 }}
           onLayout={(e) => {
@@ -2727,6 +2944,8 @@ export function ViewerWindow() {
             )}
           </List>
         </View>
+          );
+        })()
       ) : viewMode() === "editor" ? (
         <MediaEditorPanel />
       ) : gifEditorOpen() ? (
@@ -2756,6 +2975,9 @@ export function ViewerWindow() {
               }}
             >
               {viewerVideoError() ? (
+                (() => {
+                  const V = getTheme();
+                  return (
                 <View style={{ width: 420, maxWidth: "88%", alignItems: "center", gap: 10, padding: 18 }}>
                   <Text style={{ color: V.dangerText, fontSize: 15, fontWeight: "600" }}>{t("viewer.videoFailed")}</Text>
                   <Text style={{ color: V.textSecondary, fontSize: 12, textAlign: "center" }}>
@@ -2825,6 +3047,8 @@ export function ViewerWindow() {
                     </Button>
                   </View>
                 </View>
+                  );
+                })()
               ) : (
                 <Video
                   ref={(node) => {
@@ -2882,11 +3106,11 @@ export function ViewerWindow() {
                     paddingTop: 6,
                     paddingBottom: 6,
                     borderRadius: 8,
-                    backgroundColor: V.overlaySurface,
+                    backgroundColor: getTheme().overlaySurface,
                     pointerEvents: "none",
                   }}
                 >
-                  <Text style={{ color: V.overlayForeground, fontSize: 12 }}>{t("viewer.videoLoading")}</Text>
+                  <Text style={{ color: getTheme().overlayForeground, fontSize: 12 }}>{t("viewer.videoLoading")}</Text>
                 </View>
               ) : null}
               {!viewerVideoError() && viewerVideoLoaded() && viewerVideoBuffering() ? (
@@ -2900,20 +3124,35 @@ export function ViewerWindow() {
                     paddingTop: 4,
                     paddingBottom: 4,
                     borderRadius: 6,
-                    backgroundColor: V.overlaySurfaceStrong,
+                    backgroundColor: getTheme().overlaySurfaceStrong,
                   }}
                 >
-                  <Text style={{ color: V.overlayForeground, fontSize: 11 }}>{t("viewer.buffering")}</Text>
+                  <Text style={{ color: getTheme().overlayForeground, fontSize: 11 }}>{t("viewer.buffering")}</Text>
                 </View>
               ) : null}
             </View>
           ) : (
           <View
+            onLayout={(e) => {
+              viewerStageWidth = e.bounds.size.width;
+              viewerStageHeight = e.bounds.size.height;
+            }}
             {...viewerPan.panHandlers}
             onWheel={(e) => {
+              const curZoom = viewerZoom();
               const factor = e.delta.y < 0 ? 1.12 : 0.89;
-              const next = Math.max(0.1, Math.min(8.0, Number((viewerZoom() * factor).toFixed(3))));
-              viewerZoom.set(next);
+              const nextZoom = Math.max(0.1, Math.min(8.0, Number((curZoom * factor).toFixed(3))));
+              const nextOffset = computePointerCenteredZoomOffset({
+                currentZoom: curZoom,
+                nextZoom,
+                currentOffset: viewerOffset(),
+                pointerX: e.position.x,
+                pointerY: e.position.y,
+                stageWidth: viewerStageWidth,
+                stageHeight: viewerStageHeight,
+              });
+              viewerZoom.set(nextZoom);
+              viewerOffset.set(nextOffset);
             }}
             style={{
               flex: 1,
@@ -2922,38 +3161,71 @@ export function ViewerWindow() {
               cursor: "grab",
             }}
           >
-            {viewerImage()?.ok && viewerImage()?.dataUrl ? (
-              <View
-                style={{
-                  width: "100%",
-                  height: "100%",
-                  alignItems: "center",
-                  justifyContent: "center",
-                  transform: [
-                    { translateX: viewerOffset().x },
-                    { translateY: viewerOffset().y },
-                    { scale: viewerZoom() },
-                    { rotate: `${viewerRotation()}deg` },
-                  ],
-                  // Keep the transformed image out of hit testing so location coordinates stay on the stable stage.
-                  pointerEvents: "none",
-                }}
-              >
-                <Image
-                  src={currentDisplayedViewerImage()?.dataUrl ?? ""}
-                  style={{ width: "92%", height: "86%", objectFit: "contain" }}
-                />
-              </View>
-            ) : (
-              <Text style={{ color: V.textSecondary, fontSize: 13 }}>
-                {viewerImage()?.error ?? tr("正在加载图像...", "Loading image...")}
-              </Text>
-            )}
+            {(() => {
+              const V = getTheme();
+              const displayed = currentDisplayedViewerImage();
+              const loading = viewerImageLoading();
+              if (displayed?.ok && displayed.dataUrl) {
+                return (
+                  <>
+                    <View
+                      style={{
+                        width: "100%",
+                        height: "100%",
+                        alignItems: "center",
+                        justifyContent: "center",
+                        transform: [
+                          { translateX: viewerOffset().x },
+                          { translateY: viewerOffset().y },
+                          { scale: viewerZoom() },
+                          { rotate: `${viewerRotation()}deg` },
+                        ],
+                        // Keep the transformed image out of hit testing so location coordinates stay on the stable stage.
+                        pointerEvents: "none",
+                      }}
+                    >
+                      <Image
+                        src={displayed.dataUrl}
+                        style={{ width: "92%", height: "86%", objectFit: "contain" }}
+                      />
+                    </View>
+                    {loading ? (
+                      <View
+                        style={{
+                          position: "absolute",
+                          left: 14,
+                          bottom: 68,
+                          paddingLeft: 9,
+                          paddingRight: 9,
+                          paddingTop: 4,
+                          paddingBottom: 4,
+                          borderRadius: 6,
+                          backgroundColor: V.overlaySurface,
+                          pointerEvents: "none",
+                        }}
+                      >
+                        <Text style={{ color: V.overlayForeground, fontSize: 11 }}>
+                          {tr("加载高清原图中…", "Loading full resolution...")}
+                        </Text>
+                      </View>
+                    ) : null}
+                  </>
+                );
+              }
+              return (
+                <Text style={{ color: V.textSecondary, fontSize: 13 }}>
+                  {viewerImage()?.error ?? tr("正在后台加载图像...", "Loading image in background...")}
+                </Text>
+              );
+            })()}
           </View>
           )}
 
           {/* 图像 EXIF / 元信息 HUD 浮层（快捷键 I） */}
-          {showInfoHud() && currentItem() ? (
+          {(() => {
+            if (!showInfoHud() || !currentItem()) return null;
+            const V = getTheme();
+            return (
             <View
               style={{
                 position: "absolute",
@@ -3030,9 +3302,14 @@ export function ViewerWindow() {
                   : tr("快捷键：←/→ 切图 · 双击/滚轮缩放 · P 贴图 · R 旋转 · F 全屏", "Keys: ←/→ images · double-click/wheel zoom · P pin · R rotate · F fullscreen")}
               </Text>
             </View>
-          ) : null}
+            );
+          })()}
 
-          {/* OCR 识字结果浮层 */}
+          {/* OCR / 本地解读 / 快捷编辑浮层 */}
+          {(() => {
+            const V = getTheme();
+            return (
+              <>
           {!currentIsVideo() && (viewerOcrBusy() || viewerOcrText() !== null) ? (
             <View
               style={{
@@ -3383,10 +3660,16 @@ export function ViewerWindow() {
               </View>
             </View>
           ) : null}
+              </>
+            );
+          })()}
 
           {/* 底部悬浮 HUD 控制条（视频播放 / 图片查看） */}
           <View style={{ position: "absolute", bottom: 16, left: 0, right: 0, alignItems: "center" }}>
             {viewerShowsVideo() ? (
+              (() => {
+                const V = getTheme();
+                return (
               <View
                 style={{
                   height: 44,
@@ -3592,7 +3875,12 @@ export function ViewerWindow() {
                   <Image src={closeIcon} style={{ width: 12, height: 12, tintColor: V.textSecondary }} />
                 </Button>
               </View>
+                );
+              })()
             ) : (
+            (() => {
+              const V = getTheme();
+              return (
             <View
               style={{
                 height: 40,
@@ -3698,33 +3986,37 @@ export function ViewerWindow() {
               </Button>
               <Button
                 onPress={() => handleExportFormat("jpg")}
-                tooltip="同目录导出 JPG"
+                disabled={viewerExportBusy()}
+                tooltip="同目录导出 JPG（后台线程）"
                 hoverStyle={{ backgroundColor: V.ghostHover }}
-                style={{ height: 26, paddingLeft: 6, paddingRight: 6, borderRadius: 6, justifyContent: "center" }}
+                style={{ height: 26, paddingLeft: 6, paddingRight: 6, borderRadius: 6, justifyContent: "center", opacity: viewerExportBusy() ? 0.45 : 1 }}
               >
                 <Text style={{ color: V.textSecondary, fontSize: 10.5 }}>JPG</Text>
               </Button>
               <Button
                 onPress={() => handleExportFormat("webp")}
-                tooltip="同目录导出 WebP"
+                disabled={viewerExportBusy()}
+                tooltip="同目录导出 WebP（后台线程）"
                 hoverStyle={{ backgroundColor: V.ghostHover }}
-                style={{ height: 26, paddingLeft: 6, paddingRight: 6, borderRadius: 6, justifyContent: "center" }}
+                style={{ height: 26, paddingLeft: 6, paddingRight: 6, borderRadius: 6, justifyContent: "center", opacity: viewerExportBusy() ? 0.45 : 1 }}
               >
                 <Text style={{ color: V.textSecondary, fontSize: 10.5 }}>WebP</Text>
               </Button>
               <Button
                 onPress={() => handleExportFormat("ico")}
-                tooltip="同目录导出 ICO 图标"
+                disabled={viewerExportBusy()}
+                tooltip="同目录导出 ICO 图标（后台线程）"
                 hoverStyle={{ backgroundColor: V.ghostHover }}
-                style={{ height: 26, paddingLeft: 6, paddingRight: 6, borderRadius: 6, justifyContent: "center" }}
+                style={{ height: 26, paddingLeft: 6, paddingRight: 6, borderRadius: 6, justifyContent: "center", opacity: viewerExportBusy() ? 0.45 : 1 }}
               >
                 <Text style={{ color: V.textSecondary, fontSize: 10.5 }}>ICO</Text>
               </Button>
               <Button
                 onPress={() => handleExportFormat("pdf")}
-                tooltip="同目录导出单页 PDF"
+                disabled={viewerExportBusy()}
+                tooltip="同目录导出单页 PDF（后台线程）"
                 hoverStyle={{ backgroundColor: V.ghostHover }}
-                style={{ height: 26, paddingLeft: 6, paddingRight: 6, borderRadius: 6, justifyContent: "center" }}
+                style={{ height: 26, paddingLeft: 6, paddingRight: 6, borderRadius: 6, justifyContent: "center", opacity: viewerExportBusy() ? 0.45 : 1 }}
               >
                 <Text style={{ color: V.textSecondary, fontSize: 10.5 }}>PDF</Text>
               </Button>
@@ -3804,12 +4096,17 @@ export function ViewerWindow() {
                 <Image src={closeIcon} style={{ width: 12, height: 12, tintColor: V.textSecondary }} />
               </Button>
             </View>
+              );
+            })()
             )}
           </View>
         </View>
       )}
 
       {/* 底部状态条 */}
+      {(() => {
+        const V = getTheme();
+        return (
       <View
         style={{
           height: 28,
@@ -3847,7 +4144,6 @@ export function ViewerWindow() {
         </Text>
         <Text style={{ color: V.violetTint, fontSize: 11 }}>{galleryStatus()}</Text>
       </View>
-    </View>
         );
       })()}
     </View>

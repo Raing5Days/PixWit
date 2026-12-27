@@ -4066,6 +4066,7 @@ impl PixWitCore {
                 total: 0,
                 folder: target_dir.to_string_lossy().into_owned(),
                 items: Vec::new(),
+                videos: Vec::new(),
                 elapsed_ms: 0.0,
                 error: Some(err),
             })
@@ -4078,6 +4079,7 @@ impl PixWitCore {
                 total: 0,
                 folder: target_dir.to_string_lossy().into_owned(),
                 items: Vec::new(),
+                videos: Vec::new(),
                 elapsed_ms: 0.0,
                 error: Some(err),
             })
@@ -4140,6 +4142,7 @@ impl PixWitCore {
                 total: 0,
                 folder: target_dir.to_string_lossy().into_owned(),
                 items: Vec::new(),
+                videos: Vec::new(),
                 elapsed_ms: 0.0,
                 error: Some(err),
             })
@@ -4176,6 +4179,17 @@ impl PixWitCore {
     pub fn export_image_format(path: String, format: String) -> String {
         let res = gallery::export_image_as_format(std::path::Path::new(path.trim()), &format, 92);
         serde_json::to_string(&res).unwrap_or_default()
+    }
+
+    /// Queues an off-thread format export (`jpg`, `webp`, `bmp`, `ico`, `pdf`, `png`), latest wins.
+    pub fn request_export_image_format_async(path: String, format: String) -> String {
+        let tok = gallery::request_export_image_format_async(std::path::Path::new(path.trim()), &format, 92);
+        serde_json::to_string(&tok).unwrap_or_default()
+    }
+
+    /// Polls background format export progress without blocking the UI thread.
+    pub fn poll_export_image_format() -> String {
+        serde_json::to_string(&gallery::poll_export_image_format()).unwrap_or_default()
     }
 
     /// Queues a non-blocking resize preview without creating a file.
@@ -4313,6 +4327,23 @@ impl PixWitCore {
     pub fn load_viewer_image(path: String) -> String {
         let res = gallery::load_viewer_image(std::path::Path::new(path.trim()));
         serde_json::to_string(&res).unwrap_or_default()
+    }
+
+    /// Fast-path LRU lookup; on cache miss loads viewer image off-thread (latest request wins).
+    pub fn request_viewer_image_async(path: String) -> String {
+        let res = gallery::request_viewer_image_async(std::path::Path::new(path.trim()));
+        serde_json::to_string(&res).unwrap_or_default()
+    }
+
+    /// Polls background viewer image load without blocking the UI thread.
+    pub fn poll_viewer_image() -> String {
+        serde_json::to_string(&gallery::poll_viewer_image()).unwrap_or_default()
+    }
+
+    /// Cancels any pending background viewer image load.
+    pub fn cancel_viewer_image_load() -> bool {
+        gallery::cancel_viewer_image_load();
+        true
     }
 
     /// Pre-warms the viewer LRU cache in background for adjacent images.
