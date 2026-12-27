@@ -6296,7 +6296,8 @@ mod tests {
         assert!(sample.ok);
         assert_eq!((sample.r, sample.g, sample.b), (30, 20, 10));
         assert_eq!(sample.hex, "#1E140A");
-        assert!(sample.loupe_url.starts_with("data:image/png;base64,"));
+        // 88x88 loupe (7,744 px <= 16,384) takes the pixel-exact uncompressed BMP fast path.
+        assert!(sample.loupe_url.starts_with("data:image/bmp;base64,"));
 
         let mut work = buf.clone();
         rasterize_annotation(&mut work, w, h, "blur", 10, 10, 30, 30, "#000000", 4).unwrap();
@@ -6526,19 +6527,27 @@ mod tests {
         assert_eq!(json["message"], "已铺设自定义水印");
         assert_eq!(json["undoDepth"], 1);
 
-        // 解码真实预览 PNG 字节，而不是只看 data URL 前缀
+        // 解码真实预览字节，而不是只看 data URL 前缀。
+        // 不透明大图走 GDI+ JPEG（q=92）快速预览，编码失败时才回退 PNG。
         let url = json["previewUrl"].as_str().unwrap();
         let b64 = url
-            .strip_prefix("data:image/png;base64,")
-            .expect("预览必须是 PNG data URL");
-        let png = decode_base64_for_test(b64);
-        let img = image::load_from_memory(&png).expect("预览 PNG 必须可解码").to_rgba8();
+            .strip_prefix("data:image/jpeg;base64,")
+            .or_else(|| url.strip_prefix("data:image/png;base64,"))
+            .unwrap_or_else(|| panic!("预览必须是 JPEG 或 PNG data URL: {}", &url[..url.len().min(32)]));
+        let bytes = decode_base64_for_test(b64);
+        let img = image::load_from_memory(&bytes).expect("预览必须可解码").to_rgba8();
         assert_eq!((img.width(), img.height()), (w as u32, h as u32), "预览必须 1:1 不降采样");
 
-        // 四个象限都必须出现水印像素（旧实现在这里只有顶部 3 行）
+        // 四个象限都必须出现水印像素（旧实现在这里只有顶部 3 行）。
+        // JPEG 有损压缩会让纯色背景产生 ±几级噪声，因此按明显色差判定水印像素。
+        let is_watermark = |px: &image::Rgba<u8>| {
+            px.0.iter()
+                .zip(background.iter())
+                .any(|(a, b)| (*a as i32 - *b as i32).abs() > 24)
+        };
         let mut covered = [0usize; 4];
         for (x, y, px) in img.enumerate_pixels() {
-            if px.0 != background {
+            if is_watermark(px) {
                 let q = (if y >= h as u32 / 2 { 2 } else { 0 })
                     + (if x >= w as u32 / 2 { 1 } else { 0 });
                 covered[q] += 1;
