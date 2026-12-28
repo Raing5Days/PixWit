@@ -15,6 +15,7 @@ import {
   type MediaKind,
 } from "./mediaKinds";
 import { cleanupEditorSession, handleEditorKeyDown, MediaEditorPanel, prepareEditorSession } from "./MediaEditor";
+import { cleanupImageEditorSession, handleImageEditorKeyDown, ImageEditorPanel, prepareImageEditorSession } from "./ImageEditor";
 import { closeGifEditor, GifFrameEditorPanel, gifEditorOpen, openGifEditor } from "./GifFrameEditor";
 import { t, tr } from "./i18n";
 import { captureTrackOriginPageX, trackXFromPointer } from "./pointerTrackLogic";
@@ -271,7 +272,9 @@ const galleryItems = signal<GalleryItem[]>([]);
 const galleryTotal = signal<number>(0);
 const galleryStatus = signal<string>("就绪");
 const galleryLoading = signal<boolean>(false);
-const viewMode = signal<"grid" | "viewer" | "editor">("grid");
+const viewMode = signal<"grid" | "viewer" | "editor" | "image_editor">("grid");
+const showExportMenu = signal<boolean>(false);
+const showMoreMenu = signal<boolean>(false);
 
 const thumbUrlMap = signal<Record<string, string>>({});
 const thumbFailureMap = signal<Record<string, boolean>>({});
@@ -1434,6 +1437,60 @@ function handleEnterViewerEditor() {
   viewMode.set("editor");
 }
 
+function exitImageEditorToViewer(savedPath?: string, mode?: "overwrite" | "new") {
+  viewMode.set("viewer");
+  if (savedPath) {
+    galleryStatus.set(
+      mode === "overwrite"
+        ? tr("已覆盖保存图片", "Image overwritten")
+        : tr("已另存为新图片", "Saved as new image"),
+    );
+    if (mode === "overwrite") {
+      // 覆盖保存后原文件 mtime/体积变化：丢弃旧缩略图与 OCR 结果，
+      // 再按同一路径重新读取新像素（原生缓存键含 mtime+size，不会命中旧图）。
+      const targetKey = normalizePathKey(savedPath);
+      thumbUrlMap.update((map) => {
+        const next = { ...map };
+        for (const key of Object.keys(next)) {
+          if (normalizePathKey(key) === targetKey) delete next[key];
+        }
+        return next;
+      });
+      cancelViewerCopyWork();
+      clearViewerOcrState();
+      clearViewerInsightState();
+      const cur = galleryItems()[selectedIndex()] ?? null;
+      loadViewerImageAsync(savedPath, {
+        width: cur?.width ?? 0,
+        height: cur?.height ?? 0,
+        fileSize: cur?.fileSize ?? 0,
+      });
+      refreshGallery(currentFolder(), searchQuery(), favoritesOnly());
+    } else {
+      openDirectMediaFile(savedPath, 0);
+    }
+  }
+  focusViewerRoot();
+}
+
+function handleEnterImageEditor() {
+  const cur = galleryItems()[selectedIndex()] ?? null;
+  const img = viewerImage();
+  if (!cur || itemMediaKind(cur) !== "image" || !img?.ok) return;
+  showEditMenu.set(false);
+  showExportMenu.set(false);
+  showMoreMenu.set(false);
+  showInfoHud.set(false);
+  prepareImageEditorSession(
+    cur.path,
+    img.dataUrl,
+    img.width || cur.width || 800,
+    img.height || cur.height || 600,
+    exitImageEditorToViewer,
+  );
+  viewMode.set("image_editor");
+}
+
 function handleLeaveViewerToList() {
   clearViewerFocusTimer();
   cancelViewerImageLoadWork();
@@ -1445,10 +1502,14 @@ function handleLeaveViewerToList() {
   viewerVideoSeekGate = null;
   resetViewerToolsState();
   showEditMenu.set(false);
+  showExportMenu.set(false);
+  showMoreMenu.set(false);
   showInfoHud.set(false);
   pendingDeletePath.set(null);
   if (viewMode() === "editor") {
     cleanupEditorSession(true);
+  } else if (viewMode() === "image_editor") {
+    cleanupImageEditorSession();
   }
   viewMode.set("grid");
 }
@@ -2227,6 +2288,7 @@ function cleanupViewerWindowState() {
     deleteConfirmTimer = undefined;
   }
   if (viewMode() === "editor") cleanupEditorSession(false);
+  if (viewMode() === "image_editor") cleanupImageEditorSession();
   viewMode.set("grid");
   PixWitCore.releaseViewerResources();
 }
@@ -2353,6 +2415,13 @@ export function ViewerWindow() {
           }
           return;
         }
+        if (viewMode() === "image_editor") {
+          if (handleImageEditorKeyDown(e)) return;
+          if (k === "f" || k === "F" || k === "F11") {
+            toggleViewerFullscreen();
+          }
+          return;
+        }
         if (gifEditorOpen()) {
           if (k === "Escape") closeGifEditor();
           return;
@@ -2370,7 +2439,9 @@ export function ViewerWindow() {
             cancelViewerEditPreview();
           } else if (viewerOcrText() !== null || viewerOcrBusy()) {
             clearViewerOcrState();
-          } else if (showEditMenu()) {
+          } else if (showExportMenu() || showMoreMenu() || showEditMenu()) {
+            showExportMenu.set(false);
+            showMoreMenu.set(false);
             showEditMenu.set(false);
           } else if (showInfoHud()) {
             showInfoHud.set(false);
@@ -2443,6 +2514,8 @@ export function ViewerWindow() {
         } else if (k === "0" || k === "1") {
           viewerZoom.set(1.0);
           viewerOffset.set({ x: 0, y: 0 });
+        } else if (k === "e" || k === "E") {
+          handleEnterImageEditor();
         } else if (k === "r" || k === "R") {
           rotateViewerImage();
         } else if (k === "i" || k === "I") {
@@ -2488,9 +2561,11 @@ export function ViewerWindow() {
           <Text style={{ color: V.textPrimary, fontSize: 12.5, fontWeight: "600" }}>
             {viewMode() === "editor" && currentItem()
               ? `${currentItem()!.filename} · ${t("viewer.titleEditor")}`
-              : viewMode() === "viewer" && currentItem()
-                ? `${currentItem()!.filename} · ${currentIsVideo() ? t("viewer.titleVideo") : t("viewer.titleImage")}`
-                : t("viewer.titleGallery")}
+              : viewMode() === "image_editor" && currentItem()
+                ? `${currentItem()!.filename} · ${tr("PixWit 图片编辑", "PixWit Image Editor")}`
+                : viewMode() === "viewer" && currentItem()
+                  ? `${currentItem()!.filename} · ${currentIsVideo() ? t("viewer.titleVideo") : t("viewer.titleImage")}`
+                  : t("viewer.titleGallery")}
           </Text>
         </View>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
@@ -2527,7 +2602,7 @@ export function ViewerWindow() {
 
       {/* 顶部工具栏（编辑模式由内嵌编辑器接管） */}
       {(() => {
-        if (viewMode() === "editor") return null;
+        if (viewMode() === "editor" || viewMode() === "image_editor") return null;
         const V = getTheme();
         return (
       <View
@@ -2981,6 +3056,8 @@ export function ViewerWindow() {
         })()
       ) : viewMode() === "editor" ? (
         <MediaEditorPanel />
+      ) : viewMode() === "image_editor" ? (
+        <ImageEditorPanel />
       ) : gifEditorOpen() ? (
         <GifFrameEditorPanel />
       ) : (
@@ -3512,25 +3589,88 @@ export function ViewerWindow() {
             </View>
           ) : null}
 
-          {/* 图片工具（系统打印 / 本地解读） */}
-          {!currentIsVideo() && showEditMenu() && currentItem() ? (
-            <View style={{ position: "absolute", bottom: 106, left: 0, right: 0, alignItems: "center" }}>
+          {/* 导出格式收纳菜单 */}
+          {!currentIsVideo() && showExportMenu() && currentItem() ? (
+            <View style={{ position: "absolute", bottom: 64, left: 0, right: 0, alignItems: "center" }}>
               <View style={{ height: 36, backgroundColor: V.bgElevated, borderRadius: 9, borderWidth: 1, borderColor: V.borderViolet, paddingLeft: 10, paddingRight: 10, flexDirection: "row", alignItems: "center", gap: 6, boxShadow: [{ x: 0, y: 8, blur: 22, color: "rgba(0, 0, 0, 0.55)" }] }}>
-                <Text style={{ color: V.textMuted, fontSize: 10.5 }}>{tr("图片工具:", "Image tools:")}</Text>
+                <Text style={{ color: V.textMuted, fontSize: 10.5 }}>{tr("另存格式:", "Export:")}</Text>
+                {(["jpg", "webp", "ico", "pdf"] as const).map((fmt) => (
+                  <Button
+                    onPress={() => {
+                      showExportMenu.set(false);
+                      handleExportFormat(fmt);
+                    }}
+                    disabled={viewerExportBusy()}
+                    hoverStyle={{ backgroundColor: V.ghostHover }}
+                    style={{ height: 24, paddingLeft: 9, paddingRight: 9, borderRadius: 5, backgroundColor: V.bgCard, justifyContent: "center", opacity: viewerExportBusy() ? 0.45 : 1 }}
+                  >
+                    <Text style={{ color: V.textPrimary, fontSize: 10.5 }}>{fmt.toUpperCase()}</Text>
+                  </Button>
+                ))}
+              </View>
+            </View>
+          ) : null}
+
+          {/* 更多操作收纳菜单（贴图 / 信息 / 收藏 / 定位 / 打印 / 本地解读） */}
+          {!currentIsVideo() && showMoreMenu() && currentItem() ? (
+            <View style={{ position: "absolute", bottom: 64, left: 0, right: 0, alignItems: "center" }}>
+              <View style={{ height: 36, backgroundColor: V.bgElevated, borderRadius: 9, borderWidth: 1, borderColor: V.borderViolet, paddingLeft: 10, paddingRight: 10, flexDirection: "row", alignItems: "center", gap: 6, boxShadow: [{ x: 0, y: 8, blur: 22, color: "rgba(0, 0, 0, 0.55)" }] }}>
                 <Button
                   onPress={() => {
-                    showEditMenu.set(false);
+                    showMoreMenu.set(false);
+                    handleViewerPin();
+                  }}
+                  hoverStyle={{ backgroundColor: V.ghostHover }}
+                  style={{ height: 24, paddingLeft: 8, paddingRight: 8, borderRadius: 5, backgroundColor: V.bgCard, flexDirection: "row", alignItems: "center", gap: 4 }}
+                >
+                  <Image src={pinIcon} style={{ width: 11, height: 11, tintColor: V.textPrimary }} />
+                  <Text style={{ color: V.textPrimary, fontSize: 10.5 }}>{t("viewer.pin")}</Text>
+                </Button>
+                <Button
+                  onPress={() => {
+                    showMoreMenu.set(false);
+                    showInfoHud.set(!showInfoHud());
+                  }}
+                  hoverStyle={{ backgroundColor: V.ghostHover }}
+                  style={{ height: 24, paddingLeft: 8, paddingRight: 8, borderRadius: 5, backgroundColor: showInfoHud() ? V.accentSoft : V.bgCard, justifyContent: "center" }}
+                >
+                  <Text style={{ color: showInfoHud() ? V.violetTint : V.textPrimary, fontSize: 10.5 }}>{t("viewer.info")}</Text>
+                </Button>
+                <Button
+                  onPress={() => {
+                    handleToggleFavorite();
+                  }}
+                  hoverStyle={{ backgroundColor: V.ghostHover }}
+                  style={{ height: 24, paddingLeft: 8, paddingRight: 8, borderRadius: 5, backgroundColor: V.bgCard, justifyContent: "center" }}
+                >
+                  <Text style={{ color: currentItem()?.favorite ? "#FBBF24" : V.textPrimary, fontSize: 10.5 }}>
+                    {currentItem()?.favorite ? tr("★ 已收藏", "★ Starred") : tr("☆ 收藏", "☆ Star")}
+                  </Text>
+                </Button>
+                <Button
+                  onPress={() => {
+                    showMoreMenu.set(false);
+                    handleViewerReveal();
+                  }}
+                  hoverStyle={{ backgroundColor: V.ghostHover }}
+                  style={{ height: 24, paddingLeft: 8, paddingRight: 8, borderRadius: 5, backgroundColor: V.bgCard, justifyContent: "center" }}
+                >
+                  <Text style={{ color: V.textPrimary, fontSize: 10.5 }}>{t("viewer.reveal")}</Text>
+                </Button>
+                <Button
+                  onPress={() => {
+                    showMoreMenu.set(false);
                     handlePrintViewerImage();
                   }}
                   disabled={printBusy()}
                   hoverStyle={{ backgroundColor: V.ghostHover }}
                   style={{ height: 24, paddingLeft: 8, paddingRight: 8, borderRadius: 5, backgroundColor: V.bgCard, justifyContent: "center", opacity: printBusy() ? 0.5 : 1 }}
                 >
-                  <Text style={{ color: V.textPrimary, fontSize: 10.5 }}>{printBusy() ? tr("打印准备中…", "Preparing print...") : t("viewer.print")}</Text>
+                  <Text style={{ color: V.textPrimary, fontSize: 10.5 }}>{printBusy() ? tr("打印中…", "Printing...") : t("viewer.print")}</Text>
                 </Button>
                 <Button
                   onPress={() => {
-                    showEditMenu.set(false);
+                    showMoreMenu.set(false);
                     handleAnalyzeImageLocally();
                   }}
                   disabled={viewerInsightBusy()}
@@ -3538,61 +3678,6 @@ export function ViewerWindow() {
                   style={{ height: 24, paddingLeft: 8, paddingRight: 8, borderRadius: 5, backgroundColor: V.bgCard, justifyContent: "center", opacity: viewerInsightBusy() ? 0.5 : 1 }}
                 >
                   <Text style={{ color: V.textPrimary, fontSize: 10.5 }}>{viewerInsightBusy() ? tr("解读中…", "Analyzing...") : t("viewer.localInsight")}</Text>
-                </Button>
-              </View>
-            </View>
-          ) : null}
-
-          {/* 底部快编栏（调尺寸压缩 + 快速裁剪） */}
-          {!currentIsVideo() && showEditMenu() && currentItem() && !viewerEditPreview() && !viewerEditBusy() ? (
-            <View style={{ position: "absolute", bottom: 64, left: 0, right: 0, alignItems: "center" }}>
-              <View
-                style={{
-                  height: 36,
-                  backgroundColor: V.bgElevated,
-                  borderRadius: 9,
-                  borderWidth: 1,
-                  borderColor: V.borderViolet,
-                  paddingLeft: 10,
-                  paddingRight: 10,
-                  flexDirection: "row",
-                  alignItems: "center",
-                  gap: 6,
-                  boxShadow: [{ x: 0, y: 8, blur: 22, color: "rgba(0, 0, 0, 0.55)" }],
-                }}
-              >
-                <Text style={{ color: V.textMuted, fontSize: 10.5 }}>{tr("调尺寸压缩:", "Resize:")}</Text>
-                {[1920, 1280, 800].map((mw) => (
-                  <Button
-                    onPress={() => handleResizeCompress(mw)}
-                    hoverStyle={{ backgroundColor: V.ghostHover }}
-                    style={{ height: 24, paddingLeft: 7, paddingRight: 7, borderRadius: 5, backgroundColor: V.bgCard, justifyContent: "center" }}
-                  >
-                    <Text style={{ color: V.textPrimary, fontSize: 10.5 }}>{`${mw}px`}</Text>
-                  </Button>
-                ))}
-                <View style={{ width: 1, height: 14, backgroundColor: V.borderDivider }} />
-                <Text style={{ color: V.textMuted, fontSize: 10.5 }}>{tr("快速裁剪:", "Quick crop:")}</Text>
-                <Button
-                  onPress={() => handleQuickCrop(0.0, 0.21875, 1.0, 0.5625)}
-                  hoverStyle={{ backgroundColor: V.ghostHover }}
-                  style={{ height: 24, paddingLeft: 7, paddingRight: 7, borderRadius: 5, backgroundColor: V.bgCard, justifyContent: "center" }}
-                >
-                  <Text style={{ color: V.textPrimary, fontSize: 10.5 }}>16:9</Text>
-                </Button>
-                <Button
-                  onPress={() => handleQuickCrop(0.15, 0.15, 0.7, 0.7)}
-                  hoverStyle={{ backgroundColor: V.ghostHover }}
-                  style={{ height: 24, paddingLeft: 7, paddingRight: 7, borderRadius: 5, backgroundColor: V.bgCard, justifyContent: "center" }}
-                >
-                  <Text style={{ color: V.textPrimary, fontSize: 10.5 }}>{tr("居中 70%", "Center 70%")}</Text>
-                </Button>
-                <Button
-                  onPress={() => handleQuickCrop(0.05, 0.05, 0.9, 0.9)}
-                  hoverStyle={{ backgroundColor: V.ghostHover }}
-                  style={{ height: 24, paddingLeft: 7, paddingRight: 7, borderRadius: 5, backgroundColor: V.bgCard, justifyContent: "center" }}
-                >
-                  <Text style={{ color: V.textPrimary, fontSize: 10.5 }}>{tr("去黑边", "Trim borders")}</Text>
                 </Button>
               </View>
             </View>
@@ -3852,50 +3937,42 @@ export function ViewerWindow() {
                 borderCurve: "continuous",
                 borderWidth: 1,
                 borderColor: V.borderHairline,
-                paddingLeft: 10,
-                paddingRight: 10,
+                paddingLeft: 8,
+                paddingRight: 8,
                 flexDirection: "row",
                 alignItems: "center",
-                gap: 6,
+                gap: 5,
                 boxShadow: [{ x: 0, y: 8, blur: 24, color: "rgba(0, 0, 0, 0.55)" }],
               }}
             >
               <Button
                 onPress={() => stepViewerImage(-1)}
+                tooltip={pixTooltip(tr("上一张 (←)", "Previous (←)"))}
                 hoverStyle={{ backgroundColor: V.ghostHover }}
-                style={{ height: 26, paddingLeft: 8, paddingRight: 8, borderRadius: 6, justifyContent: "center" }}
+                style={{ width: 26, height: 26, borderRadius: 6, alignItems: "center", justifyContent: "center" }}
               >
-                <Text style={{ color: V.textPrimary, fontSize: 12 }}>{tr("上一张", "Previous")}</Text>
+                <Text style={{ color: V.textPrimary, fontSize: 14, fontWeight: "600" }}>‹</Text>
               </Button>
               <Button
                 onPress={() => stepViewerImage(1)}
+                tooltip={pixTooltip(tr("下一张 (→)", "Next (→)"))}
                 hoverStyle={{ backgroundColor: V.ghostHover }}
-                style={{ height: 26, paddingLeft: 8, paddingRight: 8, borderRadius: 6, justifyContent: "center" }}
+                style={{ width: 26, height: 26, borderRadius: 6, alignItems: "center", justifyContent: "center" }}
               >
-                <Text style={{ color: V.textPrimary, fontSize: 12 }}>{tr("下一张", "Next")}</Text>
+                <Text style={{ color: V.textPrimary, fontSize: 14, fontWeight: "600" }}>›</Text>
               </Button>
 
               <View style={{ width: 1, height: 16, backgroundColor: V.borderDivider }} />
 
               <Button
                 onPress={() => {
-                  viewerZoom.set(1.0);
-                  viewerOffset.set({ x: 0, y: 0 });
+                  const next = Math.abs(viewerZoom() - 1.0) > 0.05 ? 1.0 : 2.0;
+                  viewerZoom.set(next);
+                  if (next === 1.0) viewerOffset.set({ x: 0, y: 0 });
                 }}
-                tooltip={pixTooltip("重置适应窗口 (0)")}
+                tooltip={pixTooltip(tr("切换适应 / 200%（按 0 重置）", "Toggle fit / 200% (0 to reset)"))}
                 hoverStyle={{ backgroundColor: V.ghostHover }}
-                style={{ height: 26, paddingLeft: 8, paddingRight: 8, borderRadius: 6, justifyContent: "center" }}
-              >
-                <Text style={{ color: V.textPrimary, fontSize: 11 }}>{tr("适应", "Fit")}</Text>
-              </Button>
-              <Button
-                onPress={() => {
-                  viewerZoom.set(viewerZoom() >= 1.9 ? 1.0 : 2.0);
-                  if (viewerZoom() === 1.0) viewerOffset.set({ x: 0, y: 0 });
-                }}
-                tooltip={pixTooltip("点击切换 100% / 200% 细节放大")}
-                hoverStyle={{ backgroundColor: V.ghostHover }}
-                style={{ height: 26, paddingLeft: 8, paddingRight: 8, borderRadius: 6, justifyContent: "center" }}
+                style={{ height: 26, paddingLeft: 7, paddingRight: 7, borderRadius: 6, justifyContent: "center" }}
               >
                 <Text style={{ color: V.textPrimary, fontSize: 11, fontVariant: ["tabular-nums"] }}>
                   {`${Math.round(viewerZoom() * 100)}%`}
@@ -3903,117 +3980,49 @@ export function ViewerWindow() {
               </Button>
               <Button
                 onPress={rotateViewerImage}
-                tooltip={pixTooltip("顺时针旋转 90° (R)")}
+                tooltip={pixTooltip(tr("顺时针旋转 90° (R)", "Rotate 90° (R)"))}
                 hoverStyle={{ backgroundColor: V.ghostHover }}
-                style={{ height: 26, paddingLeft: 8, paddingRight: 8, borderRadius: 6, alignItems: "center", justifyContent: "center", flexDirection: "row", gap: 4 }}
+                style={{ width: 26, height: 26, borderRadius: 6, alignItems: "center", justifyContent: "center" }}
               >
                 <Text style={{ color: V.violetTint, fontSize: 13, fontWeight: "700" }}>↻</Text>
-                <Text style={{ color: V.textPrimary, fontSize: 11 }}>{t("viewer.rotate")}</Text>
               </Button>
 
               <View style={{ width: 1, height: 16, backgroundColor: V.borderDivider }} />
 
               <Button
-                onPress={handleViewerPin}
-                tooltip={pixTooltip("贴图到桌面 (P)")}
-                hoverStyle={{ backgroundColor: V.ghostHover }}
-                style={{ height: 26, paddingLeft: 8, paddingRight: 8, borderRadius: 6, flexDirection: "row", alignItems: "center", gap: 4 }}
-              >
-                <Image src={pinIcon} style={{ width: 12, height: 12, tintColor: V.textPrimary }} />
-                <Text style={{ color: V.textPrimary, fontSize: 11 }}>{t("viewer.pin")}</Text>
-              </Button>
-              <Button
-                onPress={() => showInfoHud.set(!showInfoHud())}
-                tooltip={pixTooltip("切换信息面板 (I)")}
+                onPress={handleEnterImageEditor}
+                tooltip={pixTooltip(tr("编辑图片（画笔 / 马赛克 / 调色）", "Edit image (pen / mosaic / tone)"))}
                 hoverStyle={{ backgroundColor: V.ghostHover }}
                 style={{
                   height: 26,
-                  paddingLeft: 8,
-                  paddingRight: 8,
+                  paddingLeft: 9,
+                  paddingRight: 9,
                   borderRadius: 6,
-                  backgroundColor: showInfoHud() ? "rgba(139, 92, 246, 0.22)" : "transparent",
+                  backgroundColor: V.accentSoft,
+                  borderWidth: 1,
+                  borderColor: V.borderViolet,
                   justifyContent: "center",
                 }}
               >
-                <Text style={{ color: showInfoHud() ? V.violetTint : V.textPrimary, fontSize: 11 }}>信息</Text>
-              </Button>
-              <Button
-                onPress={handleToggleFavorite}
-                tooltip={pixTooltip("收藏 / 取消收藏")}
-                hoverStyle={{ backgroundColor: V.ghostHover }}
-                style={{ height: 26, paddingLeft: 7, paddingRight: 7, borderRadius: 6, justifyContent: "center" }}
-              >
-                <Text style={{ color: currentItem()?.favorite ? "#FBBF24" : V.textSecondary, fontSize: 12 }}>
-                  {currentItem()?.favorite ? "★" : "☆"}
-                </Text>
-              </Button>
-              <Button
-                onPress={() => handleExportFormat("jpg")}
-                disabled={viewerExportBusy()}
-                tooltip={pixTooltip("同目录导出 JPG（后台线程）")}
-                hoverStyle={{ backgroundColor: V.ghostHover }}
-                style={{ height: 26, paddingLeft: 6, paddingRight: 6, borderRadius: 6, justifyContent: "center", opacity: viewerExportBusy() ? 0.45 : 1 }}
-              >
-                <Text style={{ color: V.textSecondary, fontSize: 10.5 }}>JPG</Text>
-              </Button>
-              <Button
-                onPress={() => handleExportFormat("webp")}
-                disabled={viewerExportBusy()}
-                tooltip={pixTooltip("同目录导出 WebP（后台线程）")}
-                hoverStyle={{ backgroundColor: V.ghostHover }}
-                style={{ height: 26, paddingLeft: 6, paddingRight: 6, borderRadius: 6, justifyContent: "center", opacity: viewerExportBusy() ? 0.45 : 1 }}
-              >
-                <Text style={{ color: V.textSecondary, fontSize: 10.5 }}>WebP</Text>
-              </Button>
-              <Button
-                onPress={() => handleExportFormat("ico")}
-                disabled={viewerExportBusy()}
-                tooltip={pixTooltip("同目录导出 ICO 图标（后台线程）")}
-                hoverStyle={{ backgroundColor: V.ghostHover }}
-                style={{ height: 26, paddingLeft: 6, paddingRight: 6, borderRadius: 6, justifyContent: "center", opacity: viewerExportBusy() ? 0.45 : 1 }}
-              >
-                <Text style={{ color: V.textSecondary, fontSize: 10.5 }}>ICO</Text>
-              </Button>
-              <Button
-                onPress={() => handleExportFormat("pdf")}
-                disabled={viewerExportBusy()}
-                tooltip={pixTooltip("同目录导出单页 PDF（后台线程）")}
-                hoverStyle={{ backgroundColor: V.ghostHover }}
-                style={{ height: 26, paddingLeft: 6, paddingRight: 6, borderRadius: 6, justifyContent: "center", opacity: viewerExportBusy() ? 0.45 : 1 }}
-              >
-                <Text style={{ color: V.textSecondary, fontSize: 10.5 }}>PDF</Text>
-              </Button>
-              <Button
-                onPress={() => showEditMenu.set(!showEditMenu())}
-                tooltip={pixTooltip("压缩调尺寸与快速裁剪")}
-                hoverStyle={{ backgroundColor: V.ghostHover }}
-                style={{
-                  height: 26,
-                  paddingLeft: 7,
-                  paddingRight: 7,
-                  borderRadius: 6,
-                  backgroundColor: showEditMenu() ? V.accentSoft : "transparent",
-                  justifyContent: "center",
-                }}
-              >
-                <Text style={{ color: showEditMenu() ? V.violetTint : V.textPrimary, fontSize: 10.5 }}>{t("viewer.quickEdit")}</Text>
+                <Text style={{ color: V.violetTint, fontSize: 11, fontWeight: "600" }}>{tr("编辑", "Edit")}</Text>
               </Button>
               <Button
                 onPress={handleViewerOcr}
                 disabled={viewerOcrBusy()}
-                tooltip={pixTooltip("离线 OCR 识别（后台线程，支持 Markdown/LaTeX 与图区块导出）")}
+                tooltip={pixTooltip(tr("离线 OCR 识别", "Offline OCR"))}
                 hoverStyle={{ backgroundColor: V.ghostHover }}
                 style={{ height: 26, paddingLeft: 8, paddingRight: 8, borderRadius: 6, justifyContent: "center", opacity: viewerOcrBusy() ? 0.5 : 1 }}
               >
-                <Text style={{ color: V.violetTint, fontSize: 11, fontWeight: "600" }}>{viewerOcrBusy() ? tr("OCR 中…", "OCR...") : "OCR"}</Text>
+                <Text style={{ color: V.textPrimary, fontSize: 11, fontWeight: "600" }}>{viewerOcrBusy() ? tr("OCR…", "OCR...") : "OCR"}</Text>
               </Button>
               <Button
                 onPress={handleViewerCopy}
+                tooltip={pixTooltip(tr("复制图片 (Ctrl+C)", "Copy image (Ctrl+C)"))}
                 hoverStyle={{ backgroundColor: V.accentHover }}
                 style={{
                   height: 26,
                   paddingLeft: 8,
-                  paddingRight: 8,
+                  paddingRight: 9,
                   borderRadius: 6,
                   backgroundColor: V.accentSolid,
                   flexDirection: "row",
@@ -4022,22 +4031,57 @@ export function ViewerWindow() {
                 }}
               >
                 <Image src={copyIcon} style={{ width: 12, height: 12, tintColor: V.textOnAccent }} />
-                <Text style={{ color: V.textPrimary, fontSize: 11 }}>{t("viewer.copy")}</Text>
+                <Text style={{ color: V.textOnAccent, fontSize: 11, fontWeight: "600" }}>{t("viewer.copy")}</Text>
               </Button>
+
+              <View style={{ width: 1, height: 16, backgroundColor: V.borderDivider }} />
+
               <Button
-                onPress={handleViewerReveal}
+                onPress={() => {
+                  const next = !showExportMenu();
+                  showMoreMenu.set(false);
+                  showExportMenu.set(next);
+                }}
+                tooltip={pixTooltip(tr("导出为 JPG / WebP / ICO / PDF", "Export as JPG / WebP / ICO / PDF"))}
                 hoverStyle={{ backgroundColor: V.ghostHover }}
-                style={{ height: 26, paddingLeft: 8, paddingRight: 8, borderRadius: 6, justifyContent: "center" }}
-              >
-                <Text style={{ color: V.textPrimary, fontSize: 11 }}>定位</Text>
-              </Button>
-              <Button
-                onPress={handleViewerDelete}
-                hoverStyle={{ backgroundColor: V.dangerHover }}
                 style={{
                   height: 26,
                   paddingLeft: 8,
                   paddingRight: 8,
+                  borderRadius: 6,
+                  backgroundColor: showExportMenu() ? V.accentSoft : "transparent",
+                  justifyContent: "center",
+                }}
+              >
+                <Text style={{ color: showExportMenu() ? V.violetTint : V.textPrimary, fontSize: 11 }}>{tr("导出 ▾", "Export ▾")}</Text>
+              </Button>
+              <Button
+                onPress={() => {
+                  const next = !showMoreMenu();
+                  showExportMenu.set(false);
+                  showMoreMenu.set(next);
+                }}
+                tooltip={pixTooltip(tr("贴图 / 信息 / 收藏 / 定位 / 打印 / 解读", "Pin / Info / Star / Reveal / Print / Insight"))}
+                hoverStyle={{ backgroundColor: V.ghostHover }}
+                style={{
+                  height: 26,
+                  paddingLeft: 8,
+                  paddingRight: 8,
+                  borderRadius: 6,
+                  backgroundColor: showMoreMenu() ? V.accentSoft : "transparent",
+                  justifyContent: "center",
+                }}
+              >
+                <Text style={{ color: showMoreMenu() ? V.violetTint : V.textPrimary, fontSize: 11 }}>{tr("更多 ▾", "More ▾")}</Text>
+              </Button>
+              <Button
+                onPress={handleViewerDelete}
+                tooltip={pixTooltip(tr("删除图片 (Del)", "Delete (Del)"))}
+                hoverStyle={{ backgroundColor: V.dangerHover }}
+                style={{
+                  height: 26,
+                  paddingLeft: 7,
+                  paddingRight: 7,
                   borderRadius: 6,
                   backgroundColor:
                     currentItem() && pendingDeletePath() === currentItem()!.path ? "rgba(244, 63, 94, 0.30)" : "transparent",
@@ -4048,11 +4092,9 @@ export function ViewerWindow() {
                   {currentItem() && pendingDeletePath() === currentItem()!.path ? t("viewer.confirmDelete") : t("viewer.delete")}
                 </Text>
               </Button>
-
-              <View style={{ width: 1, height: 16, backgroundColor: V.borderDivider }} />
-
               <Button
                 onPress={handleLeaveViewerToList}
+                tooltip={pixTooltip(tr("返回网格 (Esc)", "Back to grid (Esc)"))}
                 hoverStyle={{ backgroundColor: V.ghostHover }}
                 style={{ width: 26, height: 26, borderRadius: 6, alignItems: "center", justifyContent: "center" }}
               >
@@ -4067,7 +4109,7 @@ export function ViewerWindow() {
       )}
 
       {/* 底部状态条（编辑模式隐藏，避免与编辑器顶栏重复文件名与过期提示） */}
-      {viewMode() === "editor" ? null : (() => {
+      {viewMode() === "editor" || viewMode() === "image_editor" ? null : (() => {
         const V = getTheme();
         return (
       <View

@@ -4464,6 +4464,17 @@ impl PixWitCore {
         serde_json::to_string(&token).unwrap_or_default()
     }
 
+    /// Queues a non-blocking composite image edit preview (tone adjustments, brushes, mosaic, transform).
+    pub fn request_image_composite_preview_async(path: String, spec_json: String) -> String {
+        let spec: gallery::CompositeImageEditSpec =
+            serde_json::from_str(&spec_json).unwrap_or_default();
+        let token = gallery::request_composite_preview_async(
+            std::path::Path::new(path.trim()),
+            spec,
+        );
+        serde_json::to_string(&token).unwrap_or_default()
+    }
+
     /// Polls the latest image edit preview; the preview remains in memory only.
     pub fn poll_image_edit_preview() -> String {
         serde_json::to_string(&gallery::poll_image_edit_preview()).unwrap_or_default()

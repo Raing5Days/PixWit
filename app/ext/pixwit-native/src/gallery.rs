@@ -3,9 +3,9 @@
 
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
-use image::{ColorType, ImageEncoder, ImageFormat};
+use image::{ColorType, DynamicImage, ImageEncoder, ImageFormat, Rgba, RgbaImage};
 use rusqlite::{Connection, params};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Cursor;
@@ -1230,10 +1230,473 @@ struct ImageEditWorker {
     started: bool,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompositeStrokeOp {
+    pub tool: String,
+    #[serde(default)]
+    pub color: String,
+    #[serde(default = "default_stroke_width_ratio")]
+    pub width_ratio: f32,
+    #[serde(default = "default_stroke_alpha")]
+    pub alpha: f32,
+    #[serde(default = "default_mosaic_block")]
+    pub block_size: u32,
+    #[serde(default)]
+    pub points: Vec<[f32; 2]>,
+}
+
+fn default_stroke_width_ratio() -> f32 {
+    0.008
+}
+
+fn default_stroke_alpha() -> f32 {
+    1.0
+}
+
+fn default_mosaic_block() -> u32 {
+    14
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompositeImageEditSpec {
+    #[serde(default)]
+    pub brightness: f32,
+    #[serde(default)]
+    pub contrast: f32,
+    #[serde(default)]
+    pub saturation: f32,
+    #[serde(default)]
+    pub warmth: f32,
+    #[serde(default)]
+    pub rotate_quarters: i32,
+    #[serde(default)]
+    pub flip_h: bool,
+    #[serde(default)]
+    pub flip_v: bool,
+    #[serde(default)]
+    pub max_width: u32,
+    #[serde(default)]
+    pub strokes: Vec<CompositeStrokeOp>,
+}
+
+#[derive(Clone)]
 enum ImageEditOperation {
     Resize { max_width: u32, quality: u8 },
     Crop { x_pct: f64, y_pct: f64, w_pct: f64, h_pct: f64 },
+    Composite(CompositeImageEditSpec),
+}
+
+fn parse_hex_rgba(hex: &str, alpha: f32) -> [u8; 4] {
+    let clean = hex.trim().trim_start_matches('#');
+    let a = (alpha.clamp(0.05, 1.0) * 255.0).round() as u8;
+    if clean.len() == 6 {
+        let r = u8::from_str_radix(&clean[0..2], 16).unwrap_or(239);
+        let g = u8::from_str_radix(&clean[2..4], 16).unwrap_or(68);
+        let b = u8::from_str_radix(&clean[4..6], 16).unwrap_or(68);
+        return [r, g, b, a];
+    }
+    [239, 68, 68, a]
+}
+
+fn rasterize_segments_aa_rgba(
+    img: &mut RgbaImage,
+    segments: &[((f32, f32), (f32, f32))],
+    radius: f32,
+    color: [u8; 4],
+) {
+    if segments.is_empty() || color[3] == 0 {
+        return;
+    }
+    let w = img.width() as i32;
+    let h = img.height() as i32;
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let r = radius.max(0.5);
+    let pad = (r + 1.5).ceil() as i32;
+    let mut min_x = w;
+    let mut max_x = -1i32;
+    let mut min_y = h;
+    let mut max_y = -1i32;
+    for &((x0, y0), (x1, y1)) in segments {
+        min_x = min_x.min(x0.min(x1).floor() as i32 - pad);
+        max_x = max_x.max(x0.max(x1).ceil() as i32 + pad);
+        min_y = min_y.min(y0.min(y1).floor() as i32 - pad);
+        max_y = max_y.max(y0.max(y1).ceil() as i32 + pad);
+    }
+    min_x = min_x.clamp(0, w - 1);
+    max_x = max_x.clamp(0, w - 1);
+    min_y = min_y.clamp(0, h - 1);
+    max_y = max_y.clamp(0, h - 1);
+    if max_x < min_x || max_y < min_y {
+        return;
+    }
+    let bw = (max_x - min_x + 1) as usize;
+    let bh = (max_y - min_y + 1) as usize;
+    let mut mask = vec![0.0f32; bw * bh];
+
+    for &((x0, y0), (x1, y1)) in segments {
+        let sx0 = (x0.min(x1).floor() as i32 - pad).max(min_x);
+        let sx1 = (x0.max(x1).ceil() as i32 + pad).min(max_x);
+        let sy0 = (y0.min(y1).floor() as i32 - pad).max(min_y);
+        let sy1 = (y0.max(y1).ceil() as i32 + pad).min(max_y);
+        let vx = x1 - x0;
+        let vy = y1 - y0;
+        let len_sq = vx * vx + vy * vy;
+        for py in sy0..=sy1 {
+            let cy = py as f32 + 0.5;
+            let row = (py - min_y) as usize * bw;
+            for px in sx0..=sx1 {
+                let cx = px as f32 + 0.5;
+                let t = if len_sq > 1e-6 {
+                    (((cx - x0) * vx + (cy - y0) * vy) / len_sq).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let dx = cx - (x0 + vx * t);
+                let dy = cy - (y0 + vy * t);
+                let d = (dx * dx + dy * dy).sqrt();
+                let cov = (r + 0.5 - d).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    let idx = row + (px - min_x) as usize;
+                    if cov > mask[idx] {
+                        mask[idx] = cov;
+                    }
+                }
+            }
+        }
+    }
+
+    let base_alpha = color[3] as f32 / 255.0;
+    let sr = color[0] as f32;
+    let sg = color[1] as f32;
+    let sb = color[2] as f32;
+    for py in min_y..=max_y {
+        let row = (py - min_y) as usize * bw;
+        for px in min_x..=max_x {
+            let cov = mask[row + (px - min_x) as usize];
+            if cov <= 0.001 {
+                continue;
+            }
+            let sa = (base_alpha * cov).clamp(0.0, 1.0);
+            let dst = img.get_pixel_mut(px as u32, py as u32);
+            if sa >= 0.995 {
+                *dst = Rgba([color[0], color[1], color[2], dst[3].max(255)]);
+            } else {
+                let inv = 1.0 - sa;
+                let nr = (sr * sa + dst[0] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+                let ng = (sg * sa + dst[1] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+                let nb = (sb * sa + dst[2] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+                let na = (dst[3] as f32 + (255.0 - dst[3] as f32) * sa).round().clamp(0.0, 255.0) as u8;
+                *dst = Rgba([nr, ng, nb, na]);
+            }
+        }
+    }
+}
+
+fn apply_mosaic_block_rect(img: &mut RgbaImage, x0: i32, y0: i32, x1: i32, y1: i32, block_size: u32) {
+    let w = img.width() as i32;
+    let h = img.height() as i32;
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let min_x = x0.min(x1).clamp(0, w - 1);
+    let max_x = x0.max(x1).clamp(0, w - 1);
+    let min_y = y0.min(y1).clamp(0, h - 1);
+    let max_y = y0.max(y1).clamp(0, h - 1);
+    if max_x <= min_x || max_y <= min_y {
+        return;
+    }
+    let bs = block_size.clamp(4, 64) as i32;
+    let mut by = min_y;
+    while by <= max_y {
+        let ye = (by + bs - 1).min(max_y);
+        let mut bx = min_x;
+        while bx <= max_x {
+            let xe = (bx + bs - 1).min(max_x);
+            let mut sr = 0u64;
+            let mut sg = 0u64;
+            let mut sb = 0u64;
+            let mut sa = 0u64;
+            let mut cnt = 0u64;
+            for py in by..=ye {
+                for px in bx..=xe {
+                    let p = img.get_pixel(px as u32, py as u32);
+                    sr += p[0] as u64;
+                    sg += p[1] as u64;
+                    sb += p[2] as u64;
+                    sa += p[3] as u64;
+                    cnt += 1;
+                }
+            }
+            if cnt > 0 {
+                let avg = Rgba([
+                    (sr / cnt) as u8,
+                    (sg / cnt) as u8,
+                    (sb / cnt) as u8,
+                    (sa / cnt) as u8,
+                ]);
+                for py in by..=ye {
+                    for px in bx..=xe {
+                        img.put_pixel(px as u32, py as u32, avg);
+                    }
+                }
+            }
+            bx += bs;
+        }
+        by += bs;
+    }
+}
+
+fn apply_mosaic_brush_rgba(img: &mut RgbaImage, pts: &[(f32, f32)], radius: f32, block_size: u32) {
+    if pts.is_empty() {
+        return;
+    }
+    let w = img.width() as i32;
+    let h = img.height() as i32;
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let bs = block_size.clamp(4, 64) as i32;
+    let r = radius.max(bs as f32 * 0.6);
+    let mut touched: HashSet<(i32, i32)> = HashSet::new();
+    let mark_point = |cx: f32, cy: f32, set: &mut HashSet<(i32, i32)>| {
+        let min_bx = (((cx - r).floor() as i32).max(0)) / bs;
+        let max_bx = (((cx + r).ceil() as i32).min(w - 1).max(0)) / bs;
+        let min_by = (((cy - r).floor() as i32).max(0)) / bs;
+        let max_by = (((cy + r).ceil() as i32).min(h - 1).max(0)) / bs;
+        for by in min_by..=max_by {
+            for bx in min_bx..=max_bx {
+                let tcx = (bx * bs + bs / 2) as f32;
+                let tcy = (by * bs + bs / 2) as f32;
+                let dx = tcx - cx;
+                let dy = tcy - cy;
+                if dx * dx + dy * dy <= (r + bs as f32 * 0.45).powi(2) {
+                    set.insert((bx, by));
+                }
+            }
+        }
+    };
+    if pts.len() == 1 {
+        mark_point(pts[0].0, pts[0].1, &mut touched);
+    } else {
+        for seg in pts.windows(2) {
+            let (x0, y0) = seg[0];
+            let (x1, y1) = seg[1];
+            let dist = ((x1 - x0).powi(2) + (y1 - y0).powi(2)).sqrt();
+            let steps = (dist / (r * 0.4).max(2.0)).ceil().max(1.0) as i32;
+            for i in 0..=steps {
+                let t = i as f32 / steps as f32;
+                mark_point(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t, &mut touched);
+            }
+        }
+    }
+    for (bx, by) in touched {
+        let x0 = (bx * bs).clamp(0, w - 1);
+        let y0 = (by * bs).clamp(0, h - 1);
+        let x1 = ((bx + 1) * bs - 1).clamp(0, w - 1);
+        let y1 = ((by + 1) * bs - 1).clamp(0, h - 1);
+        let mut sr = 0u64;
+        let mut sg = 0u64;
+        let mut sb = 0u64;
+        let mut sa = 0u64;
+        let mut cnt = 0u64;
+        for py in y0..=y1 {
+            for px in x0..=x1 {
+                let p = img.get_pixel(px as u32, py as u32);
+                sr += p[0] as u64;
+                sg += p[1] as u64;
+                sb += p[2] as u64;
+                sa += p[3] as u64;
+                cnt += 1;
+            }
+        }
+        if cnt > 0 {
+            let avg = Rgba([
+                (sr / cnt) as u8,
+                (sg / cnt) as u8,
+                (sb / cnt) as u8,
+                (sa / cnt) as u8,
+            ]);
+            for py in y0..=y1 {
+                for px in x0..=x1 {
+                    img.put_pixel(px as u32, py as u32, avg);
+                }
+            }
+        }
+    }
+}
+
+fn apply_composite_image_edit(mut img: DynamicImage, spec: &CompositeImageEditSpec) -> DynamicImage {
+    let quarters = spec.rotate_quarters.rem_euclid(4);
+    img = match quarters {
+        1 => img.rotate90(),
+        2 => img.rotate180(),
+        3 => img.rotate270(),
+        _ => img,
+    };
+    if spec.flip_h {
+        img = img.fliph();
+    }
+    if spec.flip_v {
+        img = img.flipv();
+    }
+
+    let b = spec.brightness.clamp(-100.0, 100.0);
+    let c = spec.contrast.clamp(-100.0, 100.0);
+    let s = spec.saturation.clamp(-100.0, 100.0);
+    let w = spec.warmth.clamp(-100.0, 100.0);
+    let needs_tone = b.abs() > 0.01 || c.abs() > 0.01 || s.abs() > 0.01 || w.abs() > 0.01;
+    let needs_strokes = !spec.strokes.is_empty();
+
+    if needs_tone || needs_strokes {
+        let mut rgba = img.to_rgba8();
+        if needs_tone {
+            let c_scaled = c * 2.55;
+            let c_factor = (259.0 * (c_scaled + 255.0)) / (255.0 * (259.0 - c_scaled).max(1.0));
+            let b_offset = b * 1.2;
+            let sat_factor = (1.0 + s / 100.0).max(0.0);
+            let warm_r = w * 0.45;
+            let warm_g = w * 0.08;
+            let warm_b = -w * 0.45;
+            for px in rgba.pixels_mut() {
+                let mut r = px[0] as f32 + b_offset + warm_r;
+                let mut g = px[1] as f32 + b_offset + warm_g;
+                let mut bl = px[2] as f32 + b_offset + warm_b;
+                if c.abs() > 0.01 {
+                    r = c_factor * (r - 128.0) + 128.0;
+                    g = c_factor * (g - 128.0) + 128.0;
+                    bl = c_factor * (bl - 128.0) + 128.0;
+                }
+                if s.abs() > 0.01 {
+                    let luma = 0.299 * r + 0.587 * g + 0.114 * bl;
+                    r = luma + (r - luma) * sat_factor;
+                    g = luma + (g - luma) * sat_factor;
+                    bl = luma + (bl - luma) * sat_factor;
+                }
+                px[0] = r.round().clamp(0.0, 255.0) as u8;
+                px[1] = g.round().clamp(0.0, 255.0) as u8;
+                px[2] = bl.round().clamp(0.0, 255.0) as u8;
+            }
+        }
+
+        let iw = rgba.width() as f32;
+        let ih = rgba.height() as f32;
+        let min_dim = iw.min(ih).max(1.0);
+
+        for stroke in &spec.strokes {
+            if stroke.points.is_empty() {
+                continue;
+            }
+            let pts: Vec<(f32, f32)> = stroke
+                .points
+                .iter()
+                .map(|p| (p[0].clamp(0.0, 1.0) * iw, p[1].clamp(0.0, 1.0) * ih))
+                .collect();
+            let stroke_px = (stroke.width_ratio.clamp(0.002, 0.08) * min_dim).max(1.5);
+            let radius = stroke_px * 0.5;
+            let color = parse_hex_rgba(&stroke.color, stroke.alpha);
+            match stroke.tool.as_str() {
+                "mosaic" => {
+                    if pts.len() >= 2 {
+                        let (x0, y0) = pts[0];
+                        let (x1, y1) = pts[pts.len() - 1];
+                        apply_mosaic_block_rect(&mut rgba, x0.round() as i32, y0.round() as i32, x1.round() as i32, y1.round() as i32, stroke.block_size);
+                    }
+                }
+                "mosaic_brush" => {
+                    apply_mosaic_brush_rgba(&mut rgba, &pts, (stroke_px * 1.4).max(10.0), stroke.block_size);
+                }
+                "pen" | "highlighter" | "marker" => {
+                    let segs: Vec<((f32, f32), (f32, f32))> = if pts.len() == 1 {
+                        vec![(pts[0], pts[0])]
+                    } else {
+                        pts.windows(2).map(|w| (w[0], w[1])).collect()
+                    };
+                    rasterize_segments_aa_rgba(&mut rgba, &segs, radius, color);
+                }
+                "line" => {
+                    if pts.len() >= 2 {
+                        let segs = [(pts[0], pts[pts.len() - 1])];
+                        rasterize_segments_aa_rgba(&mut rgba, &segs, radius, color);
+                    }
+                }
+                "arrow" => {
+                    if pts.len() >= 2 {
+                        let (x0, y0) = pts[0];
+                        let (x1, y1) = pts[pts.len() - 1];
+                        let mut segs = Vec::with_capacity(3);
+                        segs.push(((x0, y0), (x1, y1)));
+                        let dx = x1 - x0;
+                        let dy = y1 - y0;
+                        let len = (dx * dx + dy * dy).sqrt();
+                        if len > 2.0 {
+                            let angle = dy.atan2(dx);
+                            let head_len = (stroke_px * 3.6).max(min_dim * 0.028).min(len * 0.45);
+                            let wing = 0.48f32;
+                            let wx1 = x1 - head_len * (angle - wing).cos();
+                            let wy1 = y1 - head_len * (angle - wing).sin();
+                            let wx2 = x1 - head_len * (angle + wing).cos();
+                            let wy2 = y1 - head_len * (angle + wing).sin();
+                            segs.push(((x1, y1), (wx1, wy1)));
+                            segs.push(((x1, y1), (wx2, wy2)));
+                        }
+                        rasterize_segments_aa_rgba(&mut rgba, &segs, radius, color);
+                    }
+                }
+                "rect" => {
+                    if pts.len() >= 2 {
+                        let (x0, y0) = pts[0];
+                        let (x1, y1) = pts[pts.len() - 1];
+                        let lx = x0.min(x1);
+                        let rx = x0.max(x1);
+                        let ty = y0.min(y1);
+                        let by = y0.max(y1);
+                        let segs = [
+                            ((lx, ty), (rx, ty)),
+                            ((rx, ty), (rx, by)),
+                            ((rx, by), (lx, by)),
+                            ((lx, by), (lx, ty)),
+                        ];
+                        rasterize_segments_aa_rgba(&mut rgba, &segs, radius, color);
+                    }
+                }
+                "circle" => {
+                    if pts.len() >= 2 {
+                        let (x0, y0) = pts[0];
+                        let (x1, y1) = pts[pts.len() - 1];
+                        let cx = (x0 + x1) * 0.5;
+                        let cy = (y0 + y1) * 0.5;
+                        let rx = ((x1 - x0).abs() * 0.5).max(1.0);
+                        let ry = ((y1 - y0).abs() * 0.5).max(1.0);
+                        let steps = (((rx + ry) * 3.14).ceil() as i32).clamp(24, 360);
+                        let mut segs = Vec::with_capacity(steps as usize);
+                        for i in 0..steps {
+                            let a0 = (i as f32 / steps as f32) * std::f32::consts::TAU;
+                            let a1 = ((i + 1) as f32 / steps as f32) * std::f32::consts::TAU;
+                            segs.push((
+                                (cx + rx * a0.cos(), cy + ry * a0.sin()),
+                                (cx + rx * a1.cos(), cy + ry * a1.sin()),
+                            ));
+                        }
+                        rasterize_segments_aa_rgba(&mut rgba, &segs, radius, color);
+                    }
+                }
+                _ => {}
+            }
+        }
+        img = DynamicImage::ImageRgba8(rgba);
+    }
+
+    if spec.max_width >= 64 && img.width() > spec.max_width {
+        let target_w = spec.max_width.clamp(64, 8192);
+        let ratio = target_w as f64 / img.width() as f64;
+        let new_h = ((img.height() as f64) * ratio).round().max(1.0) as u32;
+        img = img.resize_exact(target_w, new_h, FilterType::Lanczos3);
+    }
+    img
 }
 
 static IMAGE_EDIT_WORKER: OnceLock<ImageEditWorker> = OnceLock::new();
@@ -1300,13 +1763,14 @@ fn build_image_edit_preview_inner(src_path: &Path, operation: ImageEditOperation
                 .max(16u32.min(max_ch)).min(max_ch).max(1);
             img.crop_imm(cx, cy, cw, ch)
         }
+        ImageEditOperation::Composite(ref spec) => apply_composite_image_edit(img, spec),
     };
     let width = edited.width();
     let height = edited.height();
     let src_ext = src_path.extension().and_then(|value| value.to_str()).unwrap_or("png");
     let quality = match operation {
         ImageEditOperation::Resize { quality, .. } => quality,
-        ImageEditOperation::Crop { .. } => 92,
+        ImageEditOperation::Crop { .. } | ImageEditOperation::Composite(_) => 92,
     };
     let (format, bytes) = match encode_preserving_ext(&edited, src_ext, quality) {
         Ok(value) => value,
@@ -1321,6 +1785,7 @@ fn build_image_edit_preview_inner(src_path: &Path, operation: ImageEditOperation
     let operation_label = match operation {
         ImageEditOperation::Resize { .. } => "调整尺寸",
         ImageEditOperation::Crop { .. } => "裁剪",
+        ImageEditOperation::Composite(_) => "图片编辑",
     };
     let preview = ImageEditPreview {
         ok: true,
@@ -1472,6 +1937,10 @@ pub fn request_resize_preview_async(input: &Path, max_width: u32, quality: u8) -
 
 pub fn request_crop_preview_async(input: &Path, x_pct: f64, y_pct: f64, w_pct: f64, h_pct: f64) -> ImageEditToken {
     request_image_edit_async(input, ImageEditOperation::Crop { x_pct, y_pct, w_pct, h_pct })
+}
+
+pub fn request_composite_preview_async(input: &Path, spec: CompositeImageEditSpec) -> ImageEditToken {
+    request_image_edit_async(input, ImageEditOperation::Composite(spec))
 }
 
 fn poll_image_edit_state(st: &ImageEditWorkerState) -> AsyncImageEditPreview {
