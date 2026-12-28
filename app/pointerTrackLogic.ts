@@ -24,6 +24,43 @@ export function captureTrackOriginPageX(sample: HorizontalTrackPointerSample): n
   return null;
 }
 
+export interface VerticalTrackPointerSample {
+  pageY?: number;
+  locationY?: number;
+}
+
+/**
+ * Captures the track's top edge in page coordinates at pointer-down for vertical tracks.
+ */
+export function captureTrackOriginPageY(sample: VerticalTrackPointerSample): number | null {
+  const pageY = sample.pageY;
+  const locationY = sample.locationY;
+  if (
+    typeof pageY === "number"
+    && Number.isFinite(pageY)
+    && typeof locationY === "number"
+    && Number.isFinite(locationY)
+  ) {
+    return pageY - locationY;
+  }
+  return null;
+}
+
+/**
+ * Maps a pointer sample to track-local y using the immutable pointer-down pageY origin.
+ */
+export function trackYFromPointer(
+  sample: VerticalTrackPointerSample,
+  originPageY: number | null,
+): number {
+  const pageY = sample.pageY;
+  if (originPageY !== null && typeof pageY === "number" && Number.isFinite(pageY)) {
+    return pageY - originPageY;
+  }
+  const locationY = sample.locationY;
+  return typeof locationY === "number" && Number.isFinite(locationY) ? locationY : 0;
+}
+
 /**
  * Maps a pointer sample to track-local x. Uses pageX with the immutable
  * pointer-down origin when available, falling back to locationX only for

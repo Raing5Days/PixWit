@@ -4066,8 +4066,8 @@ export function ViewerWindow() {
         </View>
       )}
 
-      {/* 底部状态条 */}
-      {(() => {
+      {/* 底部状态条（编辑模式隐藏，避免与编辑器顶栏重复文件名与过期提示） */}
+      {viewMode() === "editor" ? null : (() => {
         const V = getTheme();
         return (
       <View

@@ -57,7 +57,12 @@ import {
   viewerPanSurfacePoint,
   type GalleryItem,
 } from "./ViewerWindow";
-import { captureTrackOriginPageX, trackXFromPointer } from "./pointerTrackLogic";
+import {
+  captureTrackOriginPageX,
+  captureTrackOriginPageY,
+  trackXFromPointer,
+  trackYFromPointer,
+} from "./pointerTrackLogic";
 import {
   canApplyViewerOcrResult,
   canApplyViewerEditResult,
@@ -1067,6 +1072,16 @@ test("horizontal track dragging uses a fixed page-space origin even when locatio
   expect(resolveEditorSnapTime(rawSec, true, [0, 5.92, 8.2], 12, 0.35)).toBe(5.9);
   const staleLocalRawSec = (12 / 680) * 12;
   expect(resolveEditorSnapTime(staleLocalRawSec, true, [0, 5.92, 8.2], 12, 0.35)).toBe(0);
+});
+
+test("vertical track dragging uses a fixed pageY origin even when locationY shrinks to child pixels", () => {
+  const originY = captureTrackOriginPageY({ pageY: 320, locationY: 80 });
+  expect(originY).toBe(240);
+  expect(trackYFromPointer({ pageY: 320, locationY: 80 }, originY)).toBe(80);
+  expect(trackYFromPointer({ pageY: 420, locationY: 5 }, originY)).toBe(180);
+  expect(captureTrackOriginPageY({ locationY: 36 })).toBeNull();
+  expect(trackYFromPointer({ locationY: 36 }, null)).toBe(36);
+  expect(trackYFromPointer({}, originY)).toBe(0);
 });
 
 test("gallery refresh remaps selection to the displayed path and reloads when it disappears", () => {
