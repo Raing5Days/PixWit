@@ -11,6 +11,7 @@
 ## Progressive Disclosure Map
 - Recurring defect patterns, root causes & prevention -> `docs/KNOWLEDGE_BASE.md`
 - Non-negotiable engineering constraints & PR checklist -> `docs/CONSTRAINTS.md`
+- Release workflow steps, build timing baseline & mandatory periodic release checks -> `docs/WORKFLOW_REFERENCE.md` (§2.1)
 - Frontend NSH TSX windows, reactive themes, sticky notes & overlay UX -> `app/AGENTS.md`
 - Rust native engine, Win32 FFI, scroll stitching, async media & associations -> `app/ext/pixwit-native/AGENTS.md`
 - Visual output verification for screenshots, annotations & scroll stitching -> skill `pixwit-visual-verify`
