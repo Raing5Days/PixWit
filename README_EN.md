@@ -2,10 +2,10 @@
 
 PixWit is a Windows screenshot, screen recording, and high-performance media viewer application. This repository is the NSH mixed-architecture fork of the GPL-3.0 upstream project: the UI is written in TSX and the native engine lives in the Rust `pixwit-native` extension. The legacy Qt6/C++ implementation has been removed from this branch.
 
-- **Version**: `v2.2.0-nsh.5`
+- **Version**: `v2.3.0-nsh.6`
 - **Development branch**: `perf/optimization`
-- **Download (Windows x64 portable ZIP)**: [PixWit-2.2.0-windows-x64.zip](https://github.com/Raing5Days/PixWit/releases/download/v2.2.0-nsh.5/PixWit-2.2.0-windows-x64.zip)
-- **Release notes**: [GitHub Releases](https://github.com/Raing5Days/PixWit/releases/tag/v2.2.0-nsh.5)
+- **Download (Windows x64 portable ZIP)**: [PixWit-2.3.0-windows-x64.zip](https://github.com/Raing5Days/PixWit/releases/download/v2.3.0-nsh.6/PixWit-2.3.0-windows-x64.zip)
+- **Release notes**: [GitHub Releases](https://github.com/Raing5Days/PixWit/releases/tag/v2.3.0-nsh.6)
 - Track bugs, feature requests and optimization progress in [GitHub Issues](https://github.com/Raing5Days/PixWit/issues)
 - **Engineering knowledge base & constraints**: [docs/KNOWLEDGE_BASE.md](docs/KNOWLEDGE_BASE.md) (recurring defect patterns and regression guards), [docs/CONSTRAINTS.md](docs/CONSTRAINTS.md) (hard constraints and PR checklist; Chinese)
 - **User guide (Chinese)**: [docs/USER_GUIDE.md](docs/USER_GUIDE.md)
@@ -20,7 +20,8 @@ PixWit is a Windows screenshot, screen recording, and high-performance media vie
 - **Scrolling capture**: manually driven vertical/horizontal two-stage stitching with `Esc` to stop.
 - **Pinned notes**: 1:1 borderless always-on-top pins; wheel zoom, opacity toggle, background removal/restore, `Ctrl+X` local crop, `Esc` to close.
 - **Screen recording**: current monitor, virtual desktop or screenshot selection to MP4; WGC hardware capture with GDI fallback; encoder detection (AMF/QSV/NVENC/libx264); WASAPI system audio loopback plus microphone mix with a shared QPC A/V clock; pause/resume, non-blocking stop with background finalization, live annotation (`Esc`/right-click to exit), click/key effects, and metadata in the status bar.
-- **Gallery and unified viewer**: SQLite WAL index, zero-reencode original LRU cache, background thumbnails, search, favorites, folder opening and drag-and-drop; image viewer with rotation, copying, pinning, local OCR, info HUD, JPG/WebP/ICO/single-page PDF export, resize compression and quick crop.
+- **Gallery and unified viewer**: SQLite WAL index, zero-reencode original LRU cache, background thumbnails, search, favorites, folder opening and drag-and-drop; simplified image toolbar (zoom/rotate/Edit/OCR/Copy) plus rotation, pinning, info HUD and JPG/WebP/ICO/single-page PDF export.
+- **Built-in image editor**: opened on demand from the viewer's Edit button, with pen, highlighter, marker, arrow, rectangle, ellipse, mosaic brush/box, brightness/contrast/saturation/warmth adjustments, rotate/flip and resize; vector strokes stay live on Canvas and are composited in Rust on save/copy, with Save as New and Overwrite Original modes.
 - **Video viewing and on-demand inline editing**: MP4/M4V/MKV/MOV/AVI/WebM playback in the unified viewer. Press `E` or click Edit to open the embedded editor for keep-range / remove-middle-range editing, thumbnail timeline, async MP4/GIF export, progress and cancellation.
 - **Offline OCR**: local PaddleOCR ONNX models with `onnxruntime`; no network or cloud upload.
 - **Themes and preferences**: six themes with app/icon integration; launch at login, floating capsule toggle, default recording FPS, system/microphone audio toggles, storage directory and file associations.

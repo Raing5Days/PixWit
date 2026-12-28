@@ -2,10 +2,10 @@
 
 PixWit 是面向 Windows 的截图、录屏与高性能媒体查看器。当前仓库是上游 GPL-3.0 项目的 NSH 混合架构分支：界面使用 TSX，原生能力由 Rust `pixwit-native` 实现，旧 Qt6/C++ 实现已从当前分支代码中移除。
 
-- **当前版本**：`v2.2.0-nsh.5`
+- **当前版本**：`v2.3.0-nsh.6`
 - **开发分支**：`perf/optimization`
-- **下载（Windows x64 便携包）**：[PixWit-2.2.0-windows-x64.zip](https://github.com/Raing5Days/PixWit/releases/download/v2.2.0-nsh.5/PixWit-2.2.0-windows-x64.zip)
-- **发布与更新日志**：[GitHub Releases](https://github.com/Raing5Days/PixWit/releases/tag/v2.2.0-nsh.5)
+- **下载（Windows x64 便携包）**：[PixWit-2.3.0-windows-x64.zip](https://github.com/Raing5Days/PixWit/releases/download/v2.3.0-nsh.6/PixWit-2.3.0-windows-x64.zip)
+- **发布与更新日志**：[GitHub Releases](https://github.com/Raing5Days/PixWit/releases/tag/v2.3.0-nsh.6)
 - 缺陷、需求与优化进度统一在 [GitHub Issues](https://github.com/Raing5Days/PixWit/issues) 跟踪
 - **研发知识库 / 约束库**：[docs/KNOWLEDGE_BASE.md](docs/KNOWLEDGE_BASE.md)（缺陷模式与回归防护）、[docs/CONSTRAINTS.md](docs/CONSTRAINTS.md)（硬约束与 PR 检查单）
 - **术语表**：[GLOSSARY.md](GLOSSARY.md)（遮罩、选区、主工具条、贴图、查看器等本项目的领域词汇）；**工程速查**：[docs/WORKFLOW_REFERENCE.md](docs/WORKFLOW_REFERENCE.md)（`KB-xx`/`C-xx` 代号、`nsh` 命令、坐标与日志字段）
@@ -21,7 +21,8 @@ PixWit 是面向 Windows 的截图、录屏与高性能媒体查看器。当前�
 - **滚动长截图**：沿选区手动滚动驱动，支持纵向/横向两阶段拼接，`Esc` 退出。
 - **贴图**：1:1 无边框置顶、拖动移动、滚轮等比缩放、透明度切换、去底透明/恢复、`Ctrl+X` 局部裁剪、`Esc` 退出。
 - **录屏**：当前显示器、跨屏虚拟桌面或截图选区录制 MP4；WGC 硬件帧捕获（失败回退 GDI）、编码器探测（AMF/QSV/NVENC/libx264）、WASAPI 系统声 + 麦克风双轨混音与共享 QPC 音画同步时钟；暂停/恢复、非阻塞停止并后台封装；实时标注（`Esc`/右键退出）、点击/按键特效与状态条元数据。
-- **高性能历史画廊与统一查看器**：SQLite WAL 索引、原图 LRU 缓存与后台缩略图队列；搜索、收藏、文件夹与拖放打开；图片查看、旋转、复制、贴图、OCR、信息 HUD；同目录导出 JPG/WebP/ICO/单页 PDF，以及调尺寸压缩与快速裁剪。
+- **高性能历史画廊与统一查看器**：SQLite WAL 索引、原图 LRU 缓存与后台缩略图队列；搜索、收藏、文件夹与拖放打开；精简图片查看工具栏（缩放/旋转/编辑/OCR/复制），支持旋转、贴图、信息 HUD 与同目录导出 JPG/WebP/ICO/单页 PDF。
+- **内置图片编辑器**：查看器点击「编辑」按需进入（支持画笔、荧光笔、粗笔、箭头、矩形、椭圆、马赛克笔/框、亮度/对比/饱和/色温调色、旋转翻转与缩放），实时矢量绘制、保存/复制时由 Rust 抗锯齿合成，支持「另存为新图」与「覆盖原图」。
 - **视频查看与按需内嵌编辑**：统一支持 6 种常见视频后缀（`mp4`/`m4v`/`mkv`/`mov`/`avi`/`webm`），默认原生查看/播放；点击「编辑」或按 `E` 才进入内嵌剪辑面板，支持保留一段/删除中间一段、缩略图时间轴、异步导出 MP4/GIF、进度与取消。
 - **本地离线 OCR**：基于 PaddleOCR ONNX 模型 + `onnxruntime`，不联网、不上传云端。
 - **主题与偏好设置**：6 套主题（紫罗兰/钴蓝/翠绿/琥珀/绯红/极简灰）四层联动（托盘/标题栏/任务栏/关联图标）；开机自启动、悬浮胶囊开关、默认帧率、系统声/麦克风开关、存储目录与文件关联等设置持久化。
@@ -61,7 +62,7 @@ nsh package --target windows
 
 发布整理脚本位于 `app/scripts/finalize-release.ps1`，详见 [app/README.md](app/README.md)。
 
-签名发布也可在 GitHub Actions 中执行：先在仓库 Secrets 配置 `PIXWIT_UPDATE_SECRET_B64`（`update.secret` 原始字节的 Base64，私钥不进仓库），再在默认分支手动运行 `Release Build` 工作流并填写尚未创建的标签（如 `v2.2.0-nsh.5`）。工作流会校验版本、运行无头测试、生成签名产物并创建 Latest Release，最后核对远端 `latest.json` 与本地一致。标签必须由工作流创建，不要在运行前手动打 tag。
+签名发布也可在 GitHub Actions 中执行：先在仓库 Secrets 配置 `PIXWIT_UPDATE_SECRET_B64`（`update.secret` 原始字节的 Base64，私钥不进仓库），再在默认分支手动运行 `Release Build` 工作流并填写尚未创建的标签（如 `v2.3.0-nsh.6`）。工作流会校验版本、运行无头测试、生成签名产物并创建 Latest Release，最后核对远端 `latest.json` 与本地一致。标签必须由工作流创建，不要在运行前手动打 tag。
 
 ## 当前范围与已知限制
 
