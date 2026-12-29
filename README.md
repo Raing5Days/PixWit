@@ -2,10 +2,10 @@
 
 PixWit 是面向 Windows 的截图、录屏与高性能媒体查看器。当前仓库是上游 GPL-3.0 项目的 NSH 混合架构分支：界面使用 TSX，原生能力由 Rust `pixwit-native` 实现，旧 Qt6/C++ 实现已从当前分支代码中移除。
 
-- **当前版本**：`v2.3.0-nsh.6`
+- **当前版本**：`v2.3.1-nsh.7`
 - **开发分支**：`perf/optimization`
-- **下载（Windows x64 便携包）**：[PixWit-2.3.0-windows-x64.zip](https://github.com/Raing5Days/PixWit/releases/download/v2.3.0-nsh.6/PixWit-2.3.0-windows-x64.zip)
-- **发布与更新日志**：[GitHub Releases](https://github.com/Raing5Days/PixWit/releases/tag/v2.3.0-nsh.6)
+- **下载（Windows x64 便携包）**：[PixWit-2.3.1-windows-x64.zip](https://github.com/Raing5Days/PixWit/releases/download/v2.3.1-nsh.7/PixWit-2.3.1-windows-x64.zip)
+- **发布与更新日志**：[GitHub Releases](https://github.com/Raing5Days/PixWit/releases/tag/v2.3.1-nsh.7)
 - 缺陷、需求与优化进度统一在 [GitHub Issues](https://github.com/Raing5Days/PixWit/issues) 跟踪
 - **研发知识库 / 约束库**：[docs/KNOWLEDGE_BASE.md](docs/KNOWLEDGE_BASE.md)（缺陷模式与回归防护）、[docs/CONSTRAINTS.md](docs/CONSTRAINTS.md)（硬约束与 PR 检查单）
 - **术语表**：[GLOSSARY.md](GLOSSARY.md)（遮罩、选区、主工具条、贴图、查看器等本项目的领域词汇）；**工程速查**：[docs/WORKFLOW_REFERENCE.md](docs/WORKFLOW_REFERENCE.md)（`KB-xx`/`C-xx` 代号、`nsh` 命令、坐标与日志字段）
@@ -17,8 +17,8 @@ PixWit 是面向 Windows 的截图、录屏与高性能媒体查看器。当前�
 ## 功能概览
 
 - **极速截图**：唯一全局捕获快捷键（默认 `Alt+W`，可在偏好设置中录制替换，注册失败自动回退 `Alt+W`），全屏冻结 1:1 画面；DWM 窗口吸附与已异步化的 UIA/MSAA 子控件级吸附；8 手柄精调；空闲态 8× 放大镜拾色器（`C` 复制 HEX、`Shift+C` 复制 RGB）。
-- **就地标注**：矩形、椭圆、箭头、直线、画笔、折线、序号步标、马赛克、模糊、智能涂抹、自定义平铺水印、文字；支持撤销与颜色/粗细切换。
-- **滚动长截图**：沿选区手动滚动驱动，支持纵向/横向两阶段拼接，`Esc` 退出。
+- **就地标注**：矩形、椭圆、箭头、直线、画笔、马赛克、文字等常用工具直显，折线、序号步标、模糊、智能涂抹、自定义水印收进「更多」分组；主/副工具条按真实视口收敛并支持颜色/粗细切换与撤销。
+- **滚动长截图**：手动滚动或「自动滚」驱动，控制条可切换纵向/横向并直接「贴图」或「复制」完成；纵/横共用双阶段 2D 校验并拒接零位移/反向误匹配，横向自动滚兼容 `Shift+滚轮` 回退，`Esc` 退出。
 - **贴图**：1:1 无边框置顶、拖动移动、滚轮等比缩放、透明度切换、去底透明/恢复、`Ctrl+X` 局部裁剪、`Esc` 退出。
 - **录屏**：当前显示器、跨屏虚拟桌面或截图选区录制 MP4；WGC 硬件帧捕获（失败回退 GDI）、编码器探测（AMF/QSV/NVENC/libx264）、WASAPI 系统声 + 麦克风双轨混音与共享 QPC 音画同步时钟；暂停/恢复、非阻塞停止并后台封装；实时标注（`Esc`/右键退出）、点击/按键特效与状态条元数据。
 - **高性能历史画廊与统一查看器**：SQLite WAL 索引、原图 LRU 缓存与后台缩略图队列；搜索、收藏、文件夹与拖放打开；精简图片查看工具栏（缩放/旋转/编辑/OCR/复制），支持旋转、贴图、信息 HUD 与同目录导出 JPG/WebP/ICO/单页 PDF。
@@ -62,7 +62,7 @@ nsh package --target windows
 
 发布整理脚本位于 `app/scripts/finalize-release.ps1`，详见 [app/README.md](app/README.md)。
 
-签名发布也可在 GitHub Actions 中执行：先在仓库 Secrets 配置 `PIXWIT_UPDATE_SECRET_B64`（`update.secret` 原始字节的 Base64，私钥不进仓库），再在默认分支手动运行 `Release Build` 工作流并填写尚未创建的标签（如 `v2.3.0-nsh.6`）。工作流会校验版本、运行无头测试、生成签名产物并创建 Latest Release，最后核对远端 `latest.json` 与本地一致。标签必须由工作流创建，不要在运行前手动打 tag。
+签名发布也可在 GitHub Actions 中执行：先在仓库 Secrets 配置 `PIXWIT_UPDATE_SECRET_B64`（`update.secret` 原始字节的 Base64，私钥不进仓库），再在默认分支手动运行 `Release Build` 工作流并填写尚未创建的标签（如 `v2.3.1-nsh.7`）。工作流会校验版本、运行无头测试、生成签名产物并创建 Latest Release，最后核对远端 `latest.json` 与本地一致。标签必须由工作流创建，不要在运行前手动打 tag。
 
 ## 当前范围与已知限制
 
