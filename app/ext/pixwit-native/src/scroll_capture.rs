@@ -5,14 +5,21 @@
 //!   reaching page end, or 2 consecutive unmatched/stalled frames)
 //! - Two-stage texture-weighted signature + 2D pixel-exact overlap stitching
 
+use crc32fast::Hasher as Crc32;
+use flate2::{Compression, write::ZlibEncoder};
 use serde::Serialize;
+use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 const MAX_STITCH_DIM: u32 = 16_000;
-const MATCH_DIFF_THRESHOLD: f64 = 22.0;
+const MATCH_DIFF_THRESHOLD: f64 = 10.0;
+const SMALL_OVERLAP_DIFF_THRESHOLD: f64 = 6.5;
+const MIN_PIXEL_MATCH_RATIO: f64 = 0.80;
+const PIXEL_CLOSE_CHANNEL_DIFF: u8 = 20;
+const ZERO_SHIFT_IMPROVEMENT_RATIO: f64 = 0.72;
 const SAME_FRAME_THRESHOLD: f64 = 1.2;
 const SIG_BINS: usize = 64;
 const MAX_CONSECUTIVE_STALLS: usize = 2;
@@ -62,6 +69,7 @@ pub struct StitchOutcome {
     pub delta: u32,
     pub reached_end: bool,
     pub matched: bool,
+    pub reversed: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -130,6 +138,143 @@ pub fn apply_scroll_step_state(
     String::new()
 }
 
+/// Incremental zlib compressor for vertical long screenshots: as each new frame
+/// stitches onto the bottom, all finalized top rows above the overlap window are
+/// compressed immediately in the background worker so finish only encodes the last frame.
+struct StreamingPngState {
+    width: u32,
+    encoded_rows: u32,
+    encoder: ZlibEncoder<Vec<u8>>,
+    row_scratch: Vec<u8>,
+}
+
+impl StreamingPngState {
+    fn new(width: u32) -> Self {
+        let stride = (width as usize) * 4;
+        Self {
+            width,
+            encoded_rows: 0,
+            encoder: ZlibEncoder::new(Vec::new(), Compression::fast()),
+            row_scratch: Vec::with_capacity(stride + 1),
+        }
+    }
+
+    fn feed_rows(&mut self, canvas_w: u32, rgba: &[u8], start_row: u32, end_row: u32) -> Result<(), String> {
+        if canvas_w != self.width || end_row <= start_row {
+            return Ok(());
+        }
+        let stride = (canvas_w as usize) * 4;
+        for y in start_row..end_row {
+            let row_start = (y as usize) * stride;
+            let row_end = row_start + stride;
+            if row_end > rgba.len() {
+                return Err("Streaming PNG buffer too small".to_owned());
+            }
+            self.row_scratch.clear();
+            self.row_scratch.push(0); // PNG filter type 0 (None)
+            for px in rgba[row_start..row_end].chunks_exact(4) {
+                self.row_scratch.push(px[0]);
+                self.row_scratch.push(px[1]);
+                self.row_scratch.push(px[2]);
+                self.row_scratch.push(255);
+            }
+            self.encoder
+                .write_all(&self.row_scratch)
+                .map_err(|e| format!("streaming zlib write failed: {e}"))?;
+        }
+        self.encoded_rows = end_row;
+        Ok(())
+    }
+
+    fn finish_with_tail(mut self, total_h: u32, tail_rgba: &[u8]) -> Result<Vec<u8>, String> {
+        let remaining_rows = total_h.saturating_sub(self.encoded_rows);
+        let stride = (self.width as usize) * 4;
+        if remaining_rows > 0 {
+            let expected = (remaining_rows as usize) * stride;
+            if tail_rgba.len() < expected {
+                return Err("Streaming PNG tail buffer too small".to_owned());
+            }
+            for y in 0..remaining_rows {
+                let row_start = (y as usize) * stride;
+                let row_end = row_start + stride;
+                self.row_scratch.clear();
+                self.row_scratch.push(0);
+                for px in tail_rgba[row_start..row_end].chunks_exact(4) {
+                    self.row_scratch.push(px[0]);
+                    self.row_scratch.push(px[1]);
+                    self.row_scratch.push(px[2]);
+                    self.row_scratch.push(255);
+                }
+                self.encoder
+                    .write_all(&self.row_scratch)
+                    .map_err(|e| format!("streaming zlib tail write failed: {e}"))?;
+            }
+        }
+        let idat = self
+            .encoder
+            .finish()
+            .map_err(|e| format!("streaming zlib finish failed: {e}"))?;
+        Ok(wrap_png_idat(self.width, total_h, &idat))
+    }
+}
+
+fn write_png_chunk_local(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(chunk_type);
+    out.extend_from_slice(data);
+    let mut crc = Crc32::new();
+    crc.update(chunk_type);
+    crc.update(data);
+    out.extend_from_slice(&crc.finalize().to_be_bytes());
+}
+
+fn wrap_png_idat(width: u32, height: u32, idat: &[u8]) -> Vec<u8> {
+    let mut png = Vec::with_capacity(idat.len() + 64);
+    png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.push(8); // bit depth
+    ihdr.push(6); // RGBA
+    ihdr.push(0); // compression
+    ihdr.push(0); // filter
+    ihdr.push(0); // interlace
+    write_png_chunk_local(&mut png, b"IHDR", &ihdr);
+    write_png_chunk_local(&mut png, b"IDAT", idat);
+    write_png_chunk_local(&mut png, b"IEND", &[]);
+    png
+}
+
+fn encode_rgba_top_down_to_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
+    let mut sp = StreamingPngState::new(width);
+    sp.feed_rows(width, rgba, 0, height)?;
+    sp.finish_with_tail(height, &[])
+}
+
+fn flush_streaming_png_rows(d: &mut ScrollSessionData) {
+    if d.direction != ScrollDirection::Vertical {
+        d.streaming_png = None;
+        return;
+    }
+    let safe_rows = d.canvas_h.saturating_sub(d.view_h);
+    if safe_rows == 0 {
+        return;
+    }
+    let sp = d
+        .streaming_png
+        .get_or_insert_with(|| StreamingPngState::new(d.canvas_w));
+    if sp.width != d.canvas_w {
+        d.streaming_png = None;
+        return;
+    }
+    if safe_rows > sp.encoded_rows {
+        let start = sp.encoded_rows;
+        if sp.feed_rows(d.canvas_w, &d.canvas_rgba, start, safe_rows).is_err() {
+            d.streaming_png = None;
+        }
+    }
+}
+
 struct ScrollSessionData {
     origin_x: i32,
     origin_y: i32,
@@ -140,9 +285,11 @@ struct ScrollSessionData {
     canvas_h: u32,
     canvas_rgba: Vec<u8>,
     prev_frame_rgba: Vec<u8>,
+    streaming_png: Option<StreamingPngState>,
     machine: ScrollStepMachine,
     auto_started_at: Option<Instant>,
     auto_ticks: usize,
+    use_shift_wheel: bool,
     message: String,
 }
 
@@ -338,6 +485,131 @@ fn sig_l1_diff(a: &[u8; SIG_BINS], b: &[u8; SIG_BINS]) -> f64 {
     sum as f64 / SIG_BINS as f64
 }
 
+fn eval_vertical_2d_rgb(
+    prev_slice: &[u8],
+    next: &[u8],
+    prev_w: &[u32],
+    next_w: &[u32],
+    row_bytes: usize,
+    x0: usize,
+    x1: usize,
+    x_step: usize,
+    py_base: usize,
+    ny_base: usize,
+    ov: usize,
+) -> Option<(f64, f64)> {
+    let margin = if ov > 96 { (ov / 10).min(40) } else { 0 };
+    let r_start = margin;
+    let r_end = ov.saturating_sub(margin);
+    if r_end <= r_start {
+        return None;
+    }
+    let r_step = if r_end - r_start > 140 { 2 } else { 1 };
+
+    let mut sad = 0u64;
+    let mut cnt = 0u64;
+    let mut close_pixels = 0u64;
+    let mut total_pixels = 0u64;
+    let mut r = r_start;
+    while r < r_end {
+        let py = py_base + r;
+        let ny = ny_base + r;
+        if prev_w[py].max(next_w[ny]) > 0 {
+            let p_off = py * row_bytes;
+            let n_off = ny * row_bytes;
+            let mut x = x0;
+            while x < x1 {
+                let pi = p_off + x * 4;
+                let ni = n_off + x * 4;
+                let dr = prev_slice[pi].abs_diff(next[ni]);
+                let dg = prev_slice[pi + 1].abs_diff(next[ni + 1]);
+                let db = prev_slice[pi + 2].abs_diff(next[ni + 2]);
+                sad += dr as u64 + dg as u64 + db as u64;
+                cnt += 3;
+                if dr <= PIXEL_CLOSE_CHANNEL_DIFF
+                    && dg <= PIXEL_CLOSE_CHANNEL_DIFF
+                    && db <= PIXEL_CLOSE_CHANNEL_DIFF
+                {
+                    close_pixels += 1;
+                }
+                total_pixels += 1;
+                x += x_step;
+            }
+        }
+        r += r_step;
+    }
+    if cnt == 0 || total_pixels == 0 {
+        return None;
+    }
+    Some((sad as f64 / cnt as f64, close_pixels as f64 / total_pixels as f64))
+}
+
+fn eval_horizontal_2d_rgb(
+    prev_slice: &[u8],
+    prev_w_cols: usize,
+    next: &[u8],
+    next_w_cols: usize,
+    prev_wt: &[u32],
+    next_wt: &[u32],
+    y0: usize,
+    y1: usize,
+    y_step: usize,
+    px_base: usize,
+    nx_base: usize,
+    ov: usize,
+) -> Option<(f64, f64)> {
+    let margin = if ov > 96 { (ov / 10).min(40) } else { 0 };
+    let c_start = margin;
+    let c_end = ov.saturating_sub(margin);
+    if c_end <= c_start {
+        return None;
+    }
+    let c_step = if c_end - c_start > 140 { 2 } else { 1 };
+
+    let mut sad = 0u64;
+    let mut cnt = 0u64;
+    let mut close_pixels = 0u64;
+    let mut total_pixels = 0u64;
+    let mut c = c_start;
+    while c < c_end {
+        let px = px_base + c;
+        let nx = nx_base + c;
+        if prev_wt[px].max(next_wt[nx]) > 0 {
+            let mut y = y0;
+            while y < y1 {
+                let pi = (y * prev_w_cols + px) * 4;
+                let ni = (y * next_w_cols + nx) * 4;
+                let dr = prev_slice[pi].abs_diff(next[ni]);
+                let dg = prev_slice[pi + 1].abs_diff(next[ni + 1]);
+                let db = prev_slice[pi + 2].abs_diff(next[ni + 2]);
+                sad += dr as u64 + dg as u64 + db as u64;
+                cnt += 3;
+                if dr <= PIXEL_CLOSE_CHANNEL_DIFF
+                    && dg <= PIXEL_CLOSE_CHANNEL_DIFF
+                    && db <= PIXEL_CLOSE_CHANNEL_DIFF
+                {
+                    close_pixels += 1;
+                }
+                total_pixels += 1;
+                y += y_step;
+            }
+        }
+        c += c_step;
+    }
+    if cnt == 0 || total_pixels == 0 {
+        return None;
+    }
+    Some((sad as f64 / cnt as f64, close_pixels as f64 / total_pixels as f64))
+}
+
+fn effective_diff_threshold(ov: usize, frame_dim: usize) -> f64 {
+    if ov * 100 < frame_dim * 18 {
+        SMALL_OVERLAP_DIFF_THRESHOLD
+    } else {
+        MATCH_DIFF_THRESHOLD
+    }
+}
+
 pub fn stitch_vertical_rgba(
     base_w: u32,
     base_h: u32,
@@ -346,15 +618,18 @@ pub fn stitch_vertical_rgba(
     next_h: u32,
     next: &[u8],
 ) -> StitchOutcome {
+    let unchanged = |reached_end: bool, matched: bool, reversed: bool| StitchOutcome {
+        width: base_w,
+        height: base_h,
+        rgba: base.to_vec(),
+        delta: 0,
+        reached_end,
+        matched,
+        reversed,
+    };
+
     if base_w != next_w || base_w < 8 || base_h < 8 || next_h < 8 {
-        return StitchOutcome {
-            width: base_w,
-            height: base_h,
-            rgba: base.to_vec(),
-            delta: 0,
-            reached_end: false,
-            matched: false,
-        };
+        return unchanged(false, false, false);
     }
 
     let wu = base_w as usize;
@@ -367,36 +642,24 @@ pub fn stitch_vertical_rgba(
     let prev_slice = &base[prev_start_row * row_bytes..bhu * row_bytes];
 
     if prev_h == nhu && frames_interior_nearly_identical(base_w, next_h, prev_slice, next) {
-        return StitchOutcome {
-            width: base_w,
-            height: base_h,
-            rgba: base.to_vec(),
-            delta: 0,
-            reached_end: true,
-            matched: true,
-        };
+        return unchanged(true, true, false);
     }
 
     let (prev_sigs, prev_w) = build_row_signatures(wu, prev_h, prev_slice);
     let (next_sigs, next_w_arr) = build_row_signatures(wu, nhu, next);
 
-    let min_ov = (prev_h.min(nhu) / 8).clamp(16, 48);
-    let max_delta = prev_h.min(nhu).saturating_sub(min_ov);
+    let frame_dim = prev_h.min(nhu);
+    let min_ov = (frame_dim / 8).clamp(16, 48);
+    let max_delta = frame_dim.saturating_sub(min_ov);
     if max_delta < 4 {
-        return StitchOutcome {
-            width: base_w,
-            height: base_h,
-            rgba: base.to_vec(),
-            delta: 0,
-            reached_end: false,
-            matched: false,
-        };
+        return unchanged(false, false, false);
     }
 
-    let mut candidates: Vec<(usize, f64)> = Vec::with_capacity(max_delta);
+    let mut fwd_candidates: Vec<(usize, f64)> = Vec::with_capacity(max_delta);
+    let mut rev_candidates: Vec<(usize, f64)> = Vec::with_capacity(max_delta);
 
     for delta in 4..=max_delta {
-        let ov = prev_h.min(nhu).saturating_sub(delta);
+        let ov = frame_dim.saturating_sub(delta);
         if ov < min_ov {
             break;
         }
@@ -405,101 +668,148 @@ pub fn stitch_vertical_rgba(
         let r_end = ov.saturating_sub(margin);
         let r_step = if r_end - r_start > 160 { 2 } else { 1 };
 
-        let mut weighted_err = 0.0f64;
-        let mut total_weight = 0.0f64;
-        let mut textured = 0usize;
+        let mut fwd_err = 0.0f64;
+        let mut fwd_weight = 0.0f64;
+        let mut fwd_tex = 0usize;
+
+        let mut rev_err = 0.0f64;
+        let mut rev_weight = 0.0f64;
+        let mut rev_tex = 0usize;
 
         let mut r = r_start;
         while r < r_end {
-            let py = delta + r;
-            let ny = r;
-            let rw = prev_w[py].max(next_w_arr[ny]);
-            if rw > 0 {
-                let d = sig_l1_diff(&prev_sigs[py], &next_sigs[ny]);
-                weighted_err += d * (rw as f64);
-                total_weight += rw as f64;
-                textured += 1;
+            let py_f = delta + r;
+            let ny_f = r;
+            let rw_f = prev_w[py_f].max(next_w_arr[ny_f]);
+            if rw_f > 0 {
+                let d = sig_l1_diff(&prev_sigs[py_f], &next_sigs[ny_f]);
+                fwd_err += d * (rw_f as f64);
+                fwd_weight += rw_f as f64;
+                fwd_tex += 1;
+            }
+
+            let py_r = r;
+            let ny_r = delta + r;
+            let rw_r = prev_w[py_r].max(next_w_arr[ny_r]);
+            if rw_r > 0 {
+                let d = sig_l1_diff(&prev_sigs[py_r], &next_sigs[ny_r]);
+                rev_err += d * (rw_r as f64);
+                rev_weight += rw_r as f64;
+                rev_tex += 1;
             }
             r += r_step;
         }
 
-        if textured >= 4 && total_weight > 0.0 {
-            candidates.push((delta, weighted_err / total_weight));
+        if fwd_tex >= 4 && fwd_weight > 0.0 {
+            fwd_candidates.push((delta, fwd_err / fwd_weight));
+        }
+        if rev_tex >= 4 && rev_weight > 0.0 {
+            rev_candidates.push((delta, rev_err / rev_weight));
         }
     }
 
-    candidates.sort_by(|a, b| a.1.total_cmp(&b.1));
-    candidates.truncate(12);
+    fwd_candidates.sort_by(|a, b| a.1.total_cmp(&b.1));
+    fwd_candidates.truncate(12);
+    rev_candidates.sort_by(|a, b| a.1.total_cmp(&b.1));
+    rev_candidates.truncate(4);
 
     let x0 = (wu * 8 / 100).min(wu.saturating_sub(2));
     let x1 = (wu * 92 / 100).max(x0 + 1).min(wu);
     let x_step = if x1 - x0 > 400 { 2 } else { 1 };
 
+    let zero_score = eval_vertical_2d_rgb(
+        prev_slice,
+        next,
+        &prev_w,
+        &next_w_arr,
+        row_bytes,
+        x0,
+        x1,
+        x_step,
+        0,
+        0,
+        frame_dim,
+    )
+    .map(|(s, _)| s)
+    .unwrap_or(f64::MAX);
+
     let mut best_delta = 0usize;
     let mut best_score = f64::MAX;
+    let mut best_ratio = 0.0f64;
 
-    for (delta, _coarse) in candidates {
-        let ov = prev_h.min(nhu).saturating_sub(delta);
-        let margin = if ov > 96 { (ov / 10).min(40) } else { 0 };
-        let r_start = margin;
-        let r_end = ov.saturating_sub(margin);
-        let r_step = if r_end - r_start > 140 { 2 } else { 1 };
-
-        let mut sad = 0u64;
-        let mut cnt = 0u64;
-        let mut r = r_start;
-        while r < r_end {
-            let py = delta + r;
-            let ny = r;
-            if prev_w[py].max(next_w_arr[ny]) > 0 {
-                let p_off = py * row_bytes;
-                let n_off = ny * row_bytes;
-                let mut x = x0;
-                while x < x1 {
-                    let pi = p_off + x * 4;
-                    let ni = n_off + x * 4;
-                    sad += prev_slice[pi].abs_diff(next[ni]) as u64
-                        + prev_slice[pi + 1].abs_diff(next[ni + 1]) as u64
-                        + prev_slice[pi + 2].abs_diff(next[ni + 2]) as u64;
-                    cnt += 3;
-                    x += x_step;
-                }
-            }
-            r += r_step;
-        }
-        if cnt > 0 {
-            let fine = sad as f64 / cnt as f64;
-            if fine < best_score {
-                best_score = fine;
-                best_delta = delta;
-            }
+    for (delta, _coarse) in fwd_candidates {
+        let ov = frame_dim.saturating_sub(delta);
+        if let Some((fine, ratio)) = eval_vertical_2d_rgb(
+            prev_slice,
+            next,
+            &prev_w,
+            &next_w_arr,
+            row_bytes,
+            x0,
+            x1,
+            x_step,
+            delta,
+            0,
+            ov,
+        ) && fine < best_score
+        {
+            best_score = fine;
+            best_ratio = ratio;
+            best_delta = delta;
         }
     }
 
-    if best_delta == 0 || best_score > MATCH_DIFF_THRESHOLD {
-        return StitchOutcome {
-            width: base_w,
-            height: base_h,
-            rgba: base.to_vec(),
-            delta: 0,
-            reached_end: false,
-            matched: false,
-        };
+    let mut best_rev_score = f64::MAX;
+    let mut best_rev_ratio = 0.0f64;
+    for (rev_delta, _coarse) in rev_candidates {
+        let ov = frame_dim.saturating_sub(rev_delta);
+        if let Some((fine, ratio)) = eval_vertical_2d_rgb(
+            prev_slice,
+            next,
+            &prev_w,
+            &next_w_arr,
+            row_bytes,
+            x0,
+            x1,
+            x_step,
+            0,
+            rev_delta,
+            ov,
+        ) && fine < best_rev_score
+        {
+            best_rev_score = fine;
+            best_rev_ratio = ratio;
+        }
+    }
+
+    // Reject reverse (upward) scroll before accepting any forward candidate
+    if best_rev_score <= MATCH_DIFF_THRESHOLD
+        && best_rev_ratio >= MIN_PIXEL_MATCH_RATIO
+        && best_rev_score <= best_score * 1.15
+        && best_rev_score < zero_score * ZERO_SHIFT_IMPROVEMENT_RATIO
+    {
+        return unchanged(false, false, true);
+    }
+
+    if best_delta == 0 {
+        return unchanged(false, false, false);
+    }
+
+    let ov = frame_dim.saturating_sub(best_delta);
+    let threshold = effective_diff_threshold(ov, frame_dim);
+    if best_score > threshold || best_ratio < MIN_PIXEL_MATCH_RATIO {
+        return unchanged(false, false, false);
+    }
+    // Reject phantom shift when frame actually stayed in place (e.g., cursor/hover/caret change)
+    if zero_score <= MATCH_DIFF_THRESHOLD && best_score >= zero_score * ZERO_SHIFT_IMPROVEMENT_RATIO {
+        return unchanged(false, false, false);
     }
 
     let allowed_delta = (best_delta as u32).min(MAX_STITCH_DIM.saturating_sub(base_h));
     if allowed_delta == 0 {
-        return StitchOutcome {
-            width: base_w,
-            height: base_h,
-            rgba: base.to_vec(),
-            delta: 0,
-            reached_end: true,
-            matched: true,
-        };
+        return unchanged(true, true, false);
     }
 
-    let ov = prev_h.min(nhu).saturating_sub(best_delta);
     let split_in_next = ov / 2;
     let max_h = MAX_STITCH_DIM as usize;
     let keep_base_rows = (prev_start_row + best_delta + split_in_next).min(bhu).min(max_h);
@@ -518,6 +828,7 @@ pub fn stitch_vertical_rgba(
         delta: (new_h as u32).saturating_sub(base_h),
         reached_end: new_h as u32 >= MAX_STITCH_DIM,
         matched: true,
+        reversed: false,
     }
 }
 
@@ -529,15 +840,18 @@ pub fn stitch_horizontal_rgba(
     next_h: u32,
     next: &[u8],
 ) -> StitchOutcome {
+    let unchanged = |reached_end: bool, matched: bool, reversed: bool| StitchOutcome {
+        width: base_w,
+        height: base_h,
+        rgba: base.to_vec(),
+        delta: 0,
+        reached_end,
+        matched,
+        reversed,
+    };
+
     if base_h != next_h || base_h < 8 || base_w < 8 || next_w < 8 {
-        return StitchOutcome {
-            width: base_w,
-            height: base_h,
-            rgba: base.to_vec(),
-            delta: 0,
-            reached_end: false,
-            matched: false,
-        };
+        return unchanged(false, false, false);
     }
 
     let bwu = base_w as usize;
@@ -553,37 +867,24 @@ pub fn stitch_horizontal_rgba(
     }
 
     if prev_w == nwu && frames_interior_nearly_identical(next_w, base_h, &prev_slice, next) {
-        return StitchOutcome {
-            width: base_w,
-            height: base_h,
-            rgba: base.to_vec(),
-            delta: 0,
-            reached_end: true,
-            matched: true,
-        };
+        return unchanged(true, true, false);
     }
 
     let (prev_sigs, prev_wt) = build_col_signatures(prev_w, hu, &prev_slice);
     let (next_sigs, next_wt) = build_col_signatures(nwu, hu, next);
 
-    let min_ov = (prev_w.min(nwu) / 8).clamp(16, 48);
-    let max_delta = prev_w.min(nwu).saturating_sub(min_ov);
+    let frame_dim = prev_w.min(nwu);
+    let min_ov = (frame_dim / 8).clamp(16, 48);
+    let max_delta = frame_dim.saturating_sub(min_ov);
     if max_delta < 4 {
-        return StitchOutcome {
-            width: base_w,
-            height: base_h,
-            rgba: base.to_vec(),
-            delta: 0,
-            reached_end: false,
-            matched: false,
-        };
+        return unchanged(false, false, false);
     }
 
-    let mut best_delta = 0usize;
-    let mut best_score = f64::MAX;
+    let mut fwd_candidates: Vec<(usize, f64)> = Vec::with_capacity(max_delta);
+    let mut rev_candidates: Vec<(usize, f64)> = Vec::with_capacity(max_delta);
 
     for delta in 4..=max_delta {
-        let ov = prev_w.min(nwu).saturating_sub(delta);
+        let ov = frame_dim.saturating_sub(delta);
         if ov < min_ov {
             break;
         }
@@ -592,45 +893,150 @@ pub fn stitch_horizontal_rgba(
         let c_end = ov.saturating_sub(margin);
         let c_step = if c_end - c_start > 160 { 2 } else { 1 };
 
-        let mut weighted_err = 0.0f64;
-        let mut total_weight = 0.0f64;
-        let mut textured = 0usize;
+        let mut fwd_err = 0.0f64;
+        let mut fwd_weight = 0.0f64;
+        let mut fwd_tex = 0usize;
+
+        let mut rev_err = 0.0f64;
+        let mut rev_weight = 0.0f64;
+        let mut rev_tex = 0usize;
 
         let mut c = c_start;
         while c < c_end {
-            let px = delta + c;
-            let nx = c;
-            let cw = prev_wt[px].max(next_wt[nx]);
-            if cw > 0 {
-                let d = sig_l1_diff(&prev_sigs[px], &next_sigs[nx]);
-                weighted_err += d * (cw as f64);
-                total_weight += cw as f64;
-                textured += 1;
+            let px_f = delta + c;
+            let nx_f = c;
+            let cw_f = prev_wt[px_f].max(next_wt[nx_f]);
+            if cw_f > 0 {
+                let d = sig_l1_diff(&prev_sigs[px_f], &next_sigs[nx_f]);
+                fwd_err += d * (cw_f as f64);
+                fwd_weight += cw_f as f64;
+                fwd_tex += 1;
+            }
+
+            let px_r = c;
+            let nx_r = delta + c;
+            let cw_r = prev_wt[px_r].max(next_wt[nx_r]);
+            if cw_r > 0 {
+                let d = sig_l1_diff(&prev_sigs[px_r], &next_sigs[nx_r]);
+                rev_err += d * (cw_r as f64);
+                rev_weight += cw_r as f64;
+                rev_tex += 1;
             }
             c += c_step;
         }
 
-        if textured >= 4 && total_weight > 0.0 {
-            let score = weighted_err / total_weight;
-            if score < best_score {
-                best_score = score;
-                best_delta = delta;
-            }
+        if fwd_tex >= 4 && fwd_weight > 0.0 {
+            fwd_candidates.push((delta, fwd_err / fwd_weight));
+        }
+        if rev_tex >= 4 && rev_weight > 0.0 {
+            rev_candidates.push((delta, rev_err / rev_weight));
         }
     }
 
-    if best_delta == 0 || best_score > MATCH_DIFF_THRESHOLD {
-        return StitchOutcome {
-            width: base_w,
-            height: base_h,
-            rgba: base.to_vec(),
-            delta: 0,
-            reached_end: false,
-            matched: false,
-        };
+    fwd_candidates.sort_by(|a, b| a.1.total_cmp(&b.1));
+    fwd_candidates.truncate(12);
+    rev_candidates.sort_by(|a, b| a.1.total_cmp(&b.1));
+    rev_candidates.truncate(4);
+
+    let y0 = (hu * 8 / 100).min(hu.saturating_sub(2));
+    let y1 = (hu * 92 / 100).max(y0 + 1).min(hu);
+    let y_step = if y1 - y0 > 400 { 2 } else { 1 };
+
+    let zero_score = eval_horizontal_2d_rgb(
+        &prev_slice,
+        prev_w,
+        next,
+        nwu,
+        &prev_wt,
+        &next_wt,
+        y0,
+        y1,
+        y_step,
+        0,
+        0,
+        frame_dim,
+    )
+    .map(|(s, _)| s)
+    .unwrap_or(f64::MAX);
+
+    let mut best_delta = 0usize;
+    let mut best_score = f64::MAX;
+    let mut best_ratio = 0.0f64;
+
+    for (delta, _coarse) in fwd_candidates {
+        let ov = frame_dim.saturating_sub(delta);
+        if let Some((fine, ratio)) = eval_horizontal_2d_rgb(
+            &prev_slice,
+            prev_w,
+            next,
+            nwu,
+            &prev_wt,
+            &next_wt,
+            y0,
+            y1,
+            y_step,
+            delta,
+            0,
+            ov,
+        ) && fine < best_score
+        {
+            best_score = fine;
+            best_ratio = ratio;
+            best_delta = delta;
+        }
     }
 
-    let ov = prev_w.min(nwu).saturating_sub(best_delta);
+    let mut best_rev_score = f64::MAX;
+    let mut best_rev_ratio = 0.0f64;
+    for (rev_delta, _coarse) in rev_candidates {
+        let ov = frame_dim.saturating_sub(rev_delta);
+        if let Some((fine, ratio)) = eval_horizontal_2d_rgb(
+            &prev_slice,
+            prev_w,
+            next,
+            nwu,
+            &prev_wt,
+            &next_wt,
+            y0,
+            y1,
+            y_step,
+            0,
+            rev_delta,
+            ov,
+        ) && fine < best_rev_score
+        {
+            best_rev_score = fine;
+            best_rev_ratio = ratio;
+        }
+    }
+
+    // Reject reverse (leftward) scroll before accepting any forward candidate
+    if best_rev_score <= MATCH_DIFF_THRESHOLD
+        && best_rev_ratio >= MIN_PIXEL_MATCH_RATIO
+        && best_rev_score <= best_score * 1.15
+        && best_rev_score < zero_score * ZERO_SHIFT_IMPROVEMENT_RATIO
+    {
+        return unchanged(false, false, true);
+    }
+
+    if best_delta == 0 {
+        return unchanged(false, false, false);
+    }
+
+    let ov = frame_dim.saturating_sub(best_delta);
+    let threshold = effective_diff_threshold(ov, frame_dim);
+    if best_score > threshold || best_ratio < MIN_PIXEL_MATCH_RATIO {
+        return unchanged(false, false, false);
+    }
+    if zero_score <= MATCH_DIFF_THRESHOLD && best_score >= zero_score * ZERO_SHIFT_IMPROVEMENT_RATIO {
+        return unchanged(false, false, false);
+    }
+
+    let allowed_delta = (best_delta as u32).min(MAX_STITCH_DIM.saturating_sub(base_w));
+    if allowed_delta == 0 {
+        return unchanged(true, true, false);
+    }
+
     let split_in_next = ov / 2;
     let max_w = MAX_STITCH_DIM as usize;
     let keep_base_cols = (prev_start_col + best_delta + split_in_next).min(bwu).min(max_w);
@@ -653,6 +1059,7 @@ pub fn stitch_horizontal_rgba(
         delta: (new_w as u32).saturating_sub(base_w),
         reached_end: new_w as u32 >= MAX_STITCH_DIM,
         matched: true,
+        reversed: false,
     }
 }
 
@@ -682,14 +1089,63 @@ fn is_user_interrupt_key_down(_check_mouse_buttons: bool) -> bool {
 }
 
 #[cfg(windows)]
-fn dispatch_scroll_wheel(cx: i32, cy: i32, dir: ScrollDirection) {
+fn dispatch_scroll_wheel(cx: i32, cy: i32, dir: ScrollDirection, use_shift_wheel: bool) {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput,
+        INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
+        MOUSEEVENTF_HWHEEL, MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput, VK_SHIFT,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::SetCursorPos;
 
     unsafe {
         let _ = SetCursorPos(cx, cy);
+        if dir == ScrollDirection::Horizontal && use_shift_wheel {
+            // Fallback for Chrome/Edge/VS Code/Electron horizontal containers that ignore WM_MOUSEHWHEEL.
+            let inputs = [
+                INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: VK_SHIFT,
+                            wScan: 0,
+                            dwFlags: 0,
+                            time: 0,
+                            dwExtraInfo: 0,
+                        },
+                    },
+                },
+                INPUT {
+                    r#type: INPUT_MOUSE,
+                    Anonymous: INPUT_0 {
+                        mi: MOUSEINPUT {
+                            dx: 0,
+                            dy: 0,
+                            mouseData: (-120i32) as u32,
+                            dwFlags: MOUSEEVENTF_WHEEL,
+                            time: 0,
+                            dwExtraInfo: 0,
+                        },
+                    },
+                },
+                INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: VK_SHIFT,
+                            wScan: 0,
+                            dwFlags: KEYEVENTF_KEYUP,
+                            time: 0,
+                            dwExtraInfo: 0,
+                        },
+                    },
+                },
+            ];
+            let _ = SendInput(
+                inputs.len() as u32,
+                inputs.as_ptr(),
+                std::mem::size_of::<INPUT>() as i32,
+            );
+            return;
+        }
         let (flags, delta) = match dir {
             ScrollDirection::Vertical => (MOUSEEVENTF_WHEEL, (-120i32) as u32),
             ScrollDirection::Horizontal => (MOUSEEVENTF_HWHEEL, 120u32),
@@ -712,7 +1168,7 @@ fn dispatch_scroll_wheel(cx: i32, cy: i32, dir: ScrollDirection) {
 }
 
 #[cfg(not(windows))]
-fn dispatch_scroll_wheel(_cx: i32, _cy: i32, _dir: ScrollDirection) {}
+fn dispatch_scroll_wheel(_cx: i32, _cy: i32, _dir: ScrollDirection, _use_shift_wheel: bool) {}
 
 fn sleep_interruptible(total_ms: u64, stop_flag: &AtomicBool, check_esc: bool) -> bool {
     let mut slept = 0u64;
@@ -745,14 +1201,21 @@ fn snapshot_status(d: &ScrollSessionData) -> ScrollCaptureStatus {
     }
 }
 
-fn process_captured_frame(d: &mut ScrollSessionData, next_rgba: Vec<u8>, is_auto_step: bool) {
+fn process_captured_frame(d: &mut ScrollSessionData, next_rgba: Vec<u8>, is_auto_step: bool) -> bool {
     let same = frames_interior_nearly_identical(d.view_w, d.view_h, &d.prev_frame_rgba, &next_rgba);
     if same {
+        if is_auto_step && d.direction == ScrollDirection::Horizontal && !d.use_shift_wheel {
+            // Native WM_MOUSEHWHEEL did not scroll the target; retry with Shift+Wheel before counting a stall.
+            d.use_shift_wheel = true;
+            d.machine.consecutive_stalls = 0;
+            d.message = "切换 Shift+滚轮 继续横向自动滚屏...".to_owned();
+            return false;
+        }
         let msg = apply_scroll_step_state(&mut d.machine, is_auto_step, true, true, 0, false);
         if !msg.is_empty() {
             d.message = msg;
         }
-        return;
+        return false;
     }
 
     let outcome = match d.direction {
@@ -774,6 +1237,17 @@ fn process_captured_frame(d: &mut ScrollSessionData, next_rgba: Vec<u8>, is_auto
         ),
     };
 
+    if outcome.reversed {
+        if !is_auto_step {
+            d.message = if d.direction == ScrollDirection::Vertical {
+                "检测到向上回滚，已忽略（请继续向下滚动）".to_owned()
+            } else {
+                "检测到向左回滚，已忽略（请继续向右滚动）".to_owned()
+            };
+        }
+        return false;
+    }
+
     let msg = apply_scroll_step_state(
         &mut d.machine,
         is_auto_step,
@@ -787,10 +1261,13 @@ fn process_captured_frame(d: &mut ScrollSessionData, next_rgba: Vec<u8>, is_auto
         d.canvas_h = outcome.height;
         d.canvas_rgba = outcome.rgba;
         d.prev_frame_rgba = next_rgba;
+        flush_streaming_png_rows(d);
         d.message = format!("{}（{}×{}）", msg, d.canvas_w, d.canvas_h);
+        return true;
     } else if !msg.is_empty() {
         d.message = msg;
     }
+    false
 }
 
 fn stop_and_take_session() -> Option<ActiveScrollSession> {
@@ -838,6 +1315,11 @@ pub fn start_scroll_capture(
     };
 
     let rgba = bgra_bottom_up_to_rgba_top_down(cw as u32, ch as u32, &bgra);
+    let streaming_png = if dir == ScrollDirection::Vertical {
+        Some(StreamingPngState::new(cw as u32))
+    } else {
+        None
+    };
     let data = Arc::new(Mutex::new(ScrollSessionData {
         origin_x: x,
         origin_y: y,
@@ -848,6 +1330,7 @@ pub fn start_scroll_capture(
         canvas_h: ch as u32,
         prev_frame_rgba: rgba.clone(),
         canvas_rgba: rgba,
+        streaming_png,
         machine: ScrollStepMachine {
             auto_scroll: false,
             reached_end: false,
@@ -856,6 +1339,7 @@ pub fn start_scroll_capture(
         },
         auto_started_at: None,
         auto_ticks: 0,
+        use_shift_wheel: false,
         message: "自动监听滚屏中：直接在框内滚动即可自动拼接，或点「自动滚」".to_owned(),
     }));
 
@@ -865,7 +1349,7 @@ pub fn start_scroll_capture(
 
     let worker = thread::spawn(move || {
         while !w_stop.load(Ordering::Relaxed) {
-            let (ox, oy, vw, vh, dir, is_auto, check_mouse_interrupt, auto_ticks) = {
+            let (ox, oy, vw, vh, dir, is_auto, check_mouse_interrupt, auto_ticks, use_shift_wheel) = {
                 let Ok(d) = w_data.lock() else {
                     break;
                 };
@@ -881,6 +1365,7 @@ pub fn start_scroll_capture(
                     d.machine.auto_scroll,
                     past_grace,
                     d.auto_ticks,
+                    d.use_shift_wheel,
                 )
             };
 
@@ -903,7 +1388,7 @@ pub fn start_scroll_capture(
                     continue;
                 }
 
-                dispatch_scroll_wheel(cx, cy, dir);
+                dispatch_scroll_wheel(cx, cy, dir, use_shift_wheel);
                 if let Ok(mut d) = w_data.lock() {
                     d.auto_ticks += 1;
                 }
@@ -924,13 +1409,14 @@ pub fn start_scroll_capture(
                     let next_rgba = bgra_bottom_up_to_rgba_top_down(vw, vh, &next_bgra);
                     if let Ok(mut d) = w_data.lock() {
                         if d.machine.auto_scroll {
-                            process_captured_frame(&mut d, next_rgba, true);
+                            let _ = process_captured_frame(&mut d, next_rgba, true);
                         }
                     }
                 }
             } else {
-                // Live manual-scroll auto-watch mode: detect viewport changes automatically
-                if sleep_interruptible(150, &w_stop, false) {
+                // Live manual-scroll auto-watch mode: wait for scroll motion to settle,
+                // while preserving an intermediate bridge frame during continuous scrolling.
+                if sleep_interruptible(100, &w_stop, false) {
                     break;
                 }
                 if let Ok((_x, _y, nw, nh, probe_bgra)) =
@@ -947,19 +1433,47 @@ pub fn start_scroll_capture(
                             && !frames_interior_nearly_identical(vw, vh, &d.prev_frame_rgba, &probe_rgba)
                     };
                     if changed {
-                        // Wait briefly for smooth-scroll animation to settle before stitching
-                        if sleep_interruptible(140, &w_stop, false) {
+                        let first_moved = probe_rgba;
+                        let mut last_frame = first_moved.clone();
+                        let mut settled = false;
+                        for _ in 0..2 {
+                            if sleep_interruptible(90, &w_stop, false) {
+                                break;
+                            }
+                            if let Ok((_x2, _y2, sw, sh, next_bgra)) =
+                                crate::win32::capture_rect_bgra(ox, oy, vw as i32, vh as i32)
+                                && sw as u32 == vw
+                                && sh as u32 == vh
+                            {
+                                let cur_rgba = bgra_bottom_up_to_rgba_top_down(vw, vh, &next_bgra);
+                                if frames_interior_nearly_identical(vw, vh, &last_frame, &cur_rgba) {
+                                    last_frame = cur_rgba;
+                                    settled = true;
+                                    break;
+                                }
+                                last_frame = cur_rgba;
+                            } else {
+                                break;
+                            }
+                        }
+                        if w_stop.load(Ordering::Relaxed) {
                             break;
                         }
-                        if let Ok((_x2, _y2, sw, sh, settled_bgra)) =
-                            crate::win32::capture_rect_bgra(ox, oy, vw as i32, vh as i32)
-                            && sw as u32 == vw
-                            && sh as u32 == vh
-                        {
-                            let settled_rgba = bgra_bottom_up_to_rgba_top_down(vw, vh, &settled_bgra);
-                            if let Ok(mut d) = w_data.lock() {
-                                if !d.machine.auto_scroll {
-                                    process_captured_frame(&mut d, settled_rgba, false);
+                        if let Ok(mut d) = w_data.lock() {
+                            if !d.machine.auto_scroll {
+                                if settled {
+                                    // Try the settled frame directly; if the user scrolled far while settling,
+                                    // bridge through first_moved first so we keep continuous overlap.
+                                    if !process_captured_frame(&mut d, last_frame.clone(), false)
+                                        && !frames_interior_nearly_identical(vw, vh, &first_moved, &last_frame)
+                                        && process_captured_frame(&mut d, first_moved, false)
+                                    {
+                                        let _ = process_captured_frame(&mut d, last_frame, false);
+                                    }
+                                } else {
+                                    // Still scrolling continuously: bridge via first_moved, then latest.
+                                    let _ = process_captured_frame(&mut d, first_moved, false);
+                                    let _ = process_captured_frame(&mut d, last_frame, false);
                                 }
                             }
                         }
@@ -1043,6 +1557,7 @@ pub fn set_scroll_auto_mode(enabled: bool) -> ScrollCaptureStatus {
             d.machine.reached_end = false;
             d.auto_started_at = Some(Instant::now());
             d.auto_ticks = 0;
+            d.use_shift_wheel = false;
             d.message = "自动滚屏中（按 ESC / 点击 / 移开鼠标即停）".to_owned();
         } else {
             d.auto_started_at = None;
@@ -1060,9 +1575,18 @@ pub fn set_scroll_direction(direction: &str) -> ScrollCaptureStatus {
     if let Some(ref active) = *guard
         && let Ok(mut d) = active.data.lock()
     {
-        d.direction = ScrollDirection::parse(direction);
+        let next_dir = ScrollDirection::parse(direction);
+        if d.direction != next_dir {
+            d.direction = next_dir;
+            d.streaming_png = if next_dir == ScrollDirection::Vertical && d.canvas_h == d.view_h {
+                Some(StreamingPngState::new(d.canvas_w))
+            } else {
+                None
+            };
+        }
         d.machine.auto_scroll = false;
         d.machine.consecutive_stalls = 0;
+        d.use_shift_wheel = false;
         d.message = if d.direction == ScrollDirection::Vertical {
             "已切换为纵向长截图".to_owned()
         } else {
@@ -1098,7 +1622,16 @@ pub fn step_scroll_capture(auto_wheel: bool, direction_override: &str) -> Scroll
 }
 
 pub fn finish_scroll_capture() -> ScrollCaptureStatus {
-    let Some(active) = stop_and_take_session() else {
+    finish_scroll_capture_mode(true)
+}
+
+pub fn finish_scroll_capture_mode(as_sticky: bool) -> ScrollCaptureStatus {
+    // Signal worker to exit immediately without blocking the UI thread on handle.join().
+    let active = match session_lock().lock() {
+        Ok(mut g) => g.take(),
+        Err(_) => None,
+    };
+    let Some(mut active) = active else {
         return ScrollCaptureStatus {
             ok: false,
             active: false,
@@ -1112,36 +1645,106 @@ pub fn finish_scroll_capture() -> ScrollCaptureStatus {
             message: "没有可完成的长截图".to_owned(),
         };
     };
+    active.stop_flag.store(true, Ordering::SeqCst);
+    // Detach the worker thread: it checks stop_flag every <=20ms and exits cleanly.
+    let _ = active.worker.take();
 
-    let Ok(d) = active.data.lock() else {
+    let (canvas_w, canvas_h, direction, frames_count, canvas_rgba, streaming_png) = {
+        let Ok(mut d) = active.data.lock() else {
+            return ScrollCaptureStatus {
+                ok: false,
+                active: false,
+                auto_running: false,
+                direction: "vertical".to_owned(),
+                width: 0,
+                height: 0,
+                frames_count: 0,
+                reached_end: false,
+                preview_url: String::new(),
+                message: "读取长截图数据失败".to_owned(),
+            };
+        };
+        d.machine.auto_scroll = false;
+        (
+            d.canvas_w,
+            d.canvas_h,
+            d.direction,
+            d.machine.frames_count,
+            std::mem::take(&mut d.canvas_rgba),
+            d.streaming_png.take(),
+        )
+    };
+
+    if canvas_w == 0 || canvas_h == 0 || canvas_rgba.is_empty() {
         return ScrollCaptureStatus {
             ok: false,
             active: false,
             auto_running: false,
-            direction: "vertical".to_owned(),
+            direction: direction.as_str().to_owned(),
             width: 0,
             height: 0,
-            frames_count: 0,
-            reached_end: false,
+            frames_count,
+            reached_end: true,
             preview_url: String::new(),
-            message: "读取长截图数据失败".to_owned(),
+            message: "长截图画布为空".to_owned(),
         };
-    };
+    }
 
-    let bgra = rgba_top_down_to_bgra_bottom_up(d.canvas_w, d.canvas_h, &d.canvas_rgba);
-    let preview_url = crate::commit_external_capture_bgra(d.canvas_w as i32, d.canvas_h as i32, bgra);
+    // Dispatch PNG disk persistence to a background thread. For vertical captures with
+    // incremental compression active, only the unencoded bottom tail (~1 frame) is copied.
+    let file_path = crate::next_history_png_path();
+    if let Some(sp) = streaming_png.filter(|s| s.width == canvas_w && s.encoded_rows <= canvas_h) {
+        let stride = (canvas_w as usize) * 4;
+        let tail_start = (sp.encoded_rows as usize) * stride;
+        let tail_rgba = if tail_start < canvas_rgba.len() {
+            canvas_rgba[tail_start..].to_vec()
+        } else {
+            Vec::new()
+        };
+        thread::spawn(move || {
+            if let Ok(png_bytes) = sp.finish_with_tail(canvas_h, &tail_rgba) {
+                let _ = crate::persist_png_bytes_and_index(
+                    canvas_w as i32,
+                    canvas_h as i32,
+                    png_bytes,
+                    file_path,
+                );
+            }
+        });
+    } else {
+        let rgba_for_disk = canvas_rgba.clone();
+        thread::spawn(move || {
+            if let Ok(png_bytes) = encode_rgba_top_down_to_png(canvas_w, canvas_h, &rgba_for_disk) {
+                let _ = crate::persist_png_bytes_and_index(
+                    canvas_w as i32,
+                    canvas_h as i32,
+                    png_bytes,
+                    file_path,
+                );
+            }
+        });
+    }
+
+    let bgra = rgba_top_down_to_bgra_bottom_up(canvas_w, canvas_h, &canvas_rgba);
+    drop(canvas_rgba);
+    let (ok, preview_url) = crate::commit_scroll_capture_state(
+        canvas_w as i32,
+        canvas_h as i32,
+        bgra,
+        as_sticky,
+    );
 
     ScrollCaptureStatus {
-        ok: !preview_url.is_empty(),
+        ok,
         active: false,
         auto_running: false,
-        direction: d.direction.as_str().to_owned(),
-        width: d.canvas_w as i32,
-        height: d.canvas_h as i32,
-        frames_count: d.machine.frames_count,
+        direction: direction.as_str().to_owned(),
+        width: canvas_w as i32,
+        height: canvas_h as i32,
+        frames_count,
         reached_end: true,
         preview_url,
-        message: format!("长截图完成：{}×{}（{}帧）", d.canvas_w, d.canvas_h, d.machine.frames_count),
+        message: format!("长截图完成：{}×{}（{}帧）", canvas_w, canvas_h, frames_count),
     }
 }
 
@@ -1315,9 +1918,129 @@ mod tests {
         let res = stitch_horizontal_rgba(140, 100, &frame1, 140, 100, &frame2);
         assert!(res.matched);
         assert!(!res.reached_end);
+        assert!(!res.reversed);
         assert_eq!(res.width, 175);
         assert_eq!(res.height, 100);
         assert_eq!(res.delta, 35);
         assert_eq!(res.rgba, crop_cols(0, 175));
+    }
+
+    #[test]
+    fn test_vertical_and_horizontal_reject_reverse_scroll_without_overlap() {
+        // Vertical reverse scroll (scrolling back up) must be ignored instead of overlapping
+        let full_v = make_textured_rgba(120, 260);
+        let row_bytes = 120 * 4;
+        let f_down = &full_v[60 * row_bytes..200 * row_bytes];
+        let f_back_up = &full_v[20 * row_bytes..160 * row_bytes];
+        let rv = stitch_vertical_rgba(120, 140, f_down, 120, 140, f_back_up);
+        assert!(!rv.matched, "reverse vertical scroll must not stitch");
+        assert!(rv.reversed, "reverse vertical scroll must be flagged as reversed");
+        assert_eq!(rv.height, 140);
+        assert_eq!(rv.delta, 0);
+
+        // Horizontal reverse scroll (scrolling back left) must be ignored instead of overlapping
+        let full_h = make_textured_rgba(260, 100);
+        let crop_cols = |x0: usize, w: usize| -> Vec<u8> {
+            let mut out = Vec::with_capacity(w * 100 * 4);
+            for y in 0..100 {
+                let s = (y * 260 + x0) * 4;
+                out.extend_from_slice(&full_h[s..s + w * 4]);
+            }
+            out
+        };
+        let f_right = crop_cols(60, 140);
+        let f_back_left = crop_cols(20, 140);
+        let rh = stitch_horizontal_rgba(140, 100, &f_right, 140, 100, &f_back_left);
+        assert!(!rh.matched, "reverse horizontal scroll must not stitch");
+        assert!(rh.reversed, "reverse horizontal scroll must be flagged as reversed");
+        assert_eq!(rh.width, 140);
+        assert_eq!(rh.delta, 0);
+    }
+
+    #[test]
+    fn test_static_frame_with_local_ui_change_does_not_phantom_stitch() {
+        // Simulates hovering a button or blinking cursor without scrolling:
+        // interior diff exceeds SAME_FRAME_THRESHOLD (1.2), but true scroll delta is 0.
+        let mut frame1 = make_textured_rgba(160, 180);
+        // Make repeating horizontal bands so a loose matcher would be tempted to shift by a band
+        for y in 0..180usize {
+            let band = y % 24;
+            for x in 0..160usize {
+                let idx = (y * 160 + x) * 4;
+                if band < 4 {
+                    frame1[idx] = 240;
+                    frame1[idx + 1] = 240;
+                    frame1[idx + 2] = 245;
+                }
+            }
+        }
+        let mut frame2 = frame1.clone();
+        // Paint a 36x28 hover highlight box inside the frame (zero scroll)
+        for y in 70..98usize {
+            for x in 50..86usize {
+                let idx = (y * 160 + x) * 4;
+                frame2[idx] = 40;
+                frame2[idx + 1] = 120;
+                frame2[idx + 2] = 240;
+            }
+        }
+        let res = stitch_vertical_rgba(160, 180, &frame1, 160, 180, &frame2);
+        assert!(
+            !res.matched || res.delta == 0,
+            "local hover change without scrolling must never stitch a shifted duplicate (delta={})",
+            res.delta
+        );
+        assert_eq!(res.height, 180);
+    }
+
+    #[test]
+    fn test_horizontal_multi_step_stitch_with_disjoint_rejection() {
+        let full = make_textured_rgba(480, 120);
+        let crop_cols = |x0: usize, w: usize| -> Vec<u8> {
+            let mut out = Vec::with_capacity(w * 120 * 4);
+            for y in 0..120 {
+                let s = (y * 480 + x0) * 4;
+                out.extend_from_slice(&full[s..s + w * 4]);
+            }
+            out
+        };
+
+        let f0 = crop_cols(0, 160);
+        let f1 = crop_cols(80, 160);
+        let f2 = crop_cols(180, 160);
+        let f_disjoint = crop_cols(320, 160); // no overlap with f0 (0..160)
+
+        let r_bad = stitch_horizontal_rgba(160, 120, &f0, 160, 120, &f_disjoint);
+        assert!(!r_bad.matched, "disjoint horizontal frames must not false-match");
+
+        let r1 = stitch_horizontal_rgba(160, 120, &f0, 160, 120, &f1);
+        assert!(r1.matched && r1.delta == 80 && r1.width == 240);
+
+        let r2 = stitch_horizontal_rgba(r1.width, 120, &r1.rgba, 160, 120, &f2);
+        assert!(r2.matched && r2.delta == 100 && r2.width == 340);
+        assert_eq!(r2.rgba, crop_cols(0, 340));
+    }
+
+    #[test]
+    fn test_streaming_png_matches_full_encode_pixel_for_pixel() {
+        let w = 96u32;
+        let h = 220u32;
+        let rgba = make_textured_rgba(w, h);
+        let stride = (w as usize) * 4;
+
+        // Incrementally feed rows 0..70, then 70..140, then finish with only tail rows 140..220.
+        let mut sp = StreamingPngState::new(w);
+        sp.feed_rows(w, &rgba, 0, 70).expect("feed chunk 1");
+        sp.feed_rows(w, &rgba, 70, 140).expect("feed chunk 2");
+        let tail = rgba[140 * stride..].to_vec();
+        let streamed_png = sp.finish_with_tail(h, &tail).expect("finish streaming png");
+
+        let bgra = rgba_top_down_to_bgra_bottom_up(w, h, &rgba);
+        let full_png = crate::encode_bgra_bottom_up_to_png(w, h, &bgra).expect("full png");
+
+        let dec_streamed = image::load_from_memory(&streamed_png).expect("decode streamed").to_rgba8();
+        let dec_full = image::load_from_memory(&full_png).expect("decode full").to_rgba8();
+        assert_eq!(dec_streamed.dimensions(), (w, h));
+        assert_eq!(dec_streamed.as_raw(), dec_full.as_raw());
     }
 }

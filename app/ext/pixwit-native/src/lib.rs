@@ -1982,8 +1982,118 @@ fn commit_capture_to_state(
     commit_capture_to_state_ex(width, height, bgra, capture_ms, true)
 }
 
-pub(crate) fn commit_external_capture_bgra(width: i32, height: i32, bgra: Vec<u8>) -> String {
-    commit_capture_to_state_ex(width, height, bgra, 0.0, true).preview_url
+pub(crate) fn next_history_png_path() -> PathBuf {
+    let settings = load_cached_app_settings();
+    let file_name = format!("{}.png", Local::now().format("%Y%m%d_%H%M%S_%3f"));
+    let hist_dir = if !settings.history_dir.is_empty() {
+        PathBuf::from(&settings.history_dir)
+    } else {
+        default_history_dir()
+    };
+    hist_dir.join(file_name)
+}
+
+pub(crate) fn persist_png_bytes_and_index(
+    width: i32,
+    height: i32,
+    png_bytes: Vec<u8>,
+    file_path: PathBuf,
+) -> Result<(), String> {
+    if let Some(parent) = file_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("create dir failed: {e}"))?;
+    }
+    fs::write(&file_path, png_bytes).map_err(|e| format!("write png failed: {e}"))?;
+    let _ = gallery::upsert_single_image(
+        &gallery::default_history_db_path(),
+        &file_path,
+        width,
+        height,
+    );
+    Ok(())
+}
+
+fn downsample_bgra_bottom_up_for_preview(
+    width: i32,
+    height: i32,
+    bgra: &[u8],
+    max_edge: i32,
+) -> (i32, i32, Vec<u8>) {
+    let long_edge = width.max(height);
+    if long_edge <= max_edge || width <= 0 || height <= 0 {
+        return (width, height, bgra.to_vec());
+    }
+    let scale = (max_edge as f64) / (long_edge as f64);
+    let dst_w = ((width as f64 * scale).round() as i32).max(1);
+    let dst_h = ((height as f64 * scale).round() as i32).max(1);
+    let sw = width as usize;
+    let sh = height as usize;
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
+    let mut out = vec![0u8; dw * dh * 4];
+    for dy in 0..dh {
+        let sy = ((dy * sh) / dh).min(sh - 1);
+        let src_row = sy * sw * 4;
+        let dst_row = dy * dw * 4;
+        for dx in 0..dw {
+            let sx = ((dx * sw) / dw).min(sw - 1);
+            let s = src_row + sx * 4;
+            let d = dst_row + dx * 4;
+            out[d..d + 4].copy_from_slice(&bgra[s..s + 4]);
+        }
+    }
+    (dst_w, dst_h, out)
+}
+
+/// Fast commit path for rolling/long screenshots: PNG disk persistence is already
+/// dispatched asynchronously (using incrementally compressed rows when available),
+/// so this path avoids full-buffer cloning and skips preview encoding on direct copy.
+pub(crate) fn commit_scroll_capture_state(
+    width: i32,
+    height: i32,
+    bgra: Vec<u8>,
+    as_sticky: bool,
+) -> (bool, String) {
+    if !as_sticky {
+        let copy_ok = win32::write_dib_to_clipboard(width, height, &bgra).is_ok();
+        if let Ok(mut stack) = undo_stack().lock() {
+            stack.clear();
+        }
+        if let Ok(mut guard) = capture_state().lock() {
+            *guard = None;
+        }
+        return (copy_ok, String::new());
+    }
+
+    let preview_url = if width.max(height) > 2400 {
+        let (pw, ph, scaled) = downsample_bgra_bottom_up_for_preview(width, height, &bgra, 2400);
+        encode_fast_opaque_preview_data_url(pw, ph, &scaled).unwrap_or_default()
+    } else {
+        encode_fast_opaque_preview_data_url(width, height, &bgra).unwrap_or_default()
+    };
+
+    let settings = load_cached_app_settings();
+    let (clip_seq, modified_flag) = if settings.auto_copy_on_capture {
+        match win32::write_dib_to_clipboard(width, height, &bgra) {
+            Ok(seq) => (seq, false),
+            Err(_) => (0, true),
+        }
+    } else {
+        (0, true)
+    };
+
+    if let Ok(mut stack) = undo_stack().lock() {
+        stack.clear();
+    }
+    if let Ok(mut guard) = capture_state().lock() {
+        *guard = Some(LastCaptureState {
+            width,
+            height,
+            bgra_bottom_up: bgra,
+            clipboard_seq: clip_seq,
+            modified: modified_flag,
+        });
+    }
+    (!preview_url.is_empty(), preview_url)
 }
 
 #[cfg(windows)]
@@ -4544,6 +4654,13 @@ impl PixWitCore {
     /// Commits the stitched long screenshot into `LAST_CAPTURE` and clears the scroll session.
     pub fn finish_scroll_capture() -> String {
         serde_json::to_string(&scroll_capture::finish_scroll_capture()).unwrap_or_default()
+    }
+
+    /// Fast finish path for rolling screenshots (`as_sticky=false` skips preview encoding
+    /// and copies directly to clipboard while background thread flushes the incremental PNG).
+    pub fn finish_scroll_capture_mode(as_sticky: bool) -> String {
+        serde_json::to_string(&scroll_capture::finish_scroll_capture_mode(as_sticky))
+            .unwrap_or_default()
     }
 
     /// Discards the active rolling screenshot session.

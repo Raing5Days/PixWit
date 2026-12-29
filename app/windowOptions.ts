@@ -245,7 +245,7 @@ export function createScrollCaptureBarWindowOptions(pos?: { x: number; y: number
     focusable: true,
     activate: false,
     closeOnEscape: false,
-    defaultSize: { width: 568, height: 58 },
+    defaultSize: { width: 604, height: 58 },
     defaultPosition: pos ?? { x: 380, y: 20 },
   };
 }

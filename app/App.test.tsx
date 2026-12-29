@@ -5,6 +5,7 @@ import {
   computeArrowWings,
   computeCroppedStickySize,
   computeFloatingBarLayout,
+  computeScrollBarPosition,
   computeStickyDragOrigin,
   extractImagePathFromArgs,
   findDetectedWindowAtPoint,
@@ -1645,4 +1646,49 @@ test("videoOpenTiming records open-to-play breakdown and ignores stale traces", 
   expect(errLine).toContain("source=direct poster=0");
   expect(errLine).toContain("to_loaded=140ms");
   expect(errLine).toContain("error=\"decoder missing\"");
+});
+
+test("floating bars clamp oversized widths and flip sub-bar cleanly at top/bottom edges", () => {
+  // Full-screen selection on a narrow 800x600 viewport with an oversized 950px toolbar.
+  const full = computeFloatingBarLayout({ x: 0, y: 0, w: 800, h: 600 }, 800, 600, 950, 44, 520, 40, true);
+  expect(full.mainLeft).toBeGreaterThanOrEqual(8);
+  expect(full.mainTop).toBeGreaterThanOrEqual(8);
+  expect(full.mainTop + 44).toBeLessThanOrEqual(600 - 8);
+  expect(full.subLeft).toBeGreaterThanOrEqual(8);
+  expect(full.subLeft + 520).toBeLessThanOrEqual(800 - 8);
+  expect(full.subTop).toBeGreaterThanOrEqual(8);
+  expect(full.subTop + 40).toBeLessThanOrEqual(600 - 8);
+
+  // Selection near top edge where main bar is placed above/inside near top: sub-bar must flip below main bar instead of colliding or going negative.
+  const nearTop = computeFloatingBarLayout({ x: 40, y: 20, w: 300, h: 560 }, 800, 600, 620, 40, 320, 34, true);
+  expect(nearTop.mainTop).toBeGreaterThanOrEqual(8);
+  expect(nearTop.subTop).toBeGreaterThanOrEqual(8);
+  expect(nearTop.subTop + 34).toBeLessThanOrEqual(600 - 8);
+
+  // Selection near bottom-right corner on 1280x800: main bar above selection, sub-bar above main bar, both strictly inside [8, max-8].
+  const bottomRight = computeFloatingBarLayout({ x: 960, y: 660, w: 300, h: 130 }, 1280, 800, 660, 40, 380, 34, true);
+  expect(bottomRight.mainLeft).toBeGreaterThanOrEqual(8);
+  expect(bottomRight.mainLeft + 660).toBeLessThanOrEqual(1280 - 8);
+  expect(bottomRight.subLeft).toBeGreaterThanOrEqual(8);
+  expect(bottomRight.subLeft + 380).toBeLessThanOrEqual(1280 - 8);
+  expect(bottomRight.subTop + 34).toBeLessThanOrEqual(bottomRight.mainTop);
+  expect(bottomRight.subTop).toBeGreaterThanOrEqual(8);
+});
+
+test("computeScrollBarPosition keeps scroll capture bar inside target display bounds", () => {
+  // Primary monitor: selection near bottom-right edge should flip bar above selection and clamp X.
+  const primary = { origin: { x: 0, y: 0 }, size: { width: 1280, height: 760 } };
+  const p1 = computeScrollBarPosition({ x: 900, y: 500, w: 360, h: 240 }, primary, 604, 58);
+  expect(p1.x).toBeGreaterThanOrEqual(12);
+  expect(p1.x + 604).toBeLessThanOrEqual(1280 - 12);
+  expect(p1.y).toBeGreaterThanOrEqual(12);
+  expect(p1.y + 58).toBeLessThanOrEqual(760 - 12);
+
+  // Secondary monitor on the left (negative origin X): bar must stay inside [-1920 + 12, -604 - 12].
+  const leftDisplay = { origin: { x: -1920, y: 0 }, size: { width: 1920, height: 1040 } };
+  const p2 = computeScrollBarPosition({ x: -1900, y: 10, w: 400, h: 980 }, leftDisplay, 604, 58);
+  expect(p2.x).toBeGreaterThanOrEqual(-1920 + 12);
+  expect(p2.x + 604).toBeLessThanOrEqual(0 - 12);
+  expect(p2.y).toBeGreaterThanOrEqual(12);
+  expect(p2.y + 58).toBeLessThanOrEqual(1040 - 12);
 });

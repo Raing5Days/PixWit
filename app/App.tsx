@@ -26,7 +26,6 @@ import pinIcon from "./assets/icons/pin.svg";
 import rectIcon from "./assets/icons/rect.svg";
 import saveIcon from "./assets/icons/save.svg";
 import scanIcon from "./assets/icons/scan.svg";
-import { SelectionTranslateButton } from "./SelectionTranslateButton";
 import {
   pickDefaultOcrView,
   resolveOcrCopyPayload,
@@ -46,6 +45,7 @@ import {
   computeArrowWings,
   computeCroppedStickySize,
   computeFloatingBarLayout,
+  computeScrollBarPosition,
   computeStickyDragOrigin,
   extractImagePathFromArgs,
   findDetectedWindowAtPoint,
@@ -276,21 +276,29 @@ function clampNum(v: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, v));
 }
 
-// Snipaste-style standard tool ordering + Pen / Polyline / Step / Mosaic / Blur / Inpaint / Watermark / Text
-const TOOL_ITEMS: ReadonlyArray<{ id: ToolId; label: string; icon?: typeof rectIcon; badge?: string }> = [
+// Core high-frequency screenshot annotation tools kept directly on the main bar
+const CORE_TOOL_ITEMS: ReadonlyArray<{ id: ToolId; label: string; icon: typeof rectIcon }> = [
   { id: "rect", label: "矩形", icon: rectIcon },
   { id: "circle", label: "椭圆", icon: circleIcon },
   { id: "arrow", label: "箭头", icon: arrowIcon },
   { id: "line", label: "直线", icon: lineIcon },
   { id: "pen", label: "画笔", icon: penIcon },
-  { id: "polyline", label: "折线（右键/回车完成）", badge: "折" },
-  { id: "step", label: "序号步标", badge: "①" },
   { id: "mosaic", label: "马赛克", icon: mosaicIcon },
-  { id: "blur", label: "模糊", badge: "雾" },
-  { id: "inpaint", label: "智能涂抹", badge: "抹" },
-  { id: "watermark", label: "自定义水印", badge: "印" },
   { id: "text", label: "文字", icon: textIcon },
 ];
+
+// Secondary annotation tools folded under the compact "更多" button to keep the main bar slim
+const MORE_TOOL_ITEMS: ReadonlyArray<{ id: ToolId; label: string; badge: string }> = [
+  { id: "step", label: "序号步标", badge: "①序号" },
+  { id: "blur", label: "模糊", badge: "模糊" },
+  { id: "polyline", label: "折线（右键/回车完成）", badge: "折线" },
+  { id: "inpaint", label: "智能涂抹", badge: "涂抹" },
+  { id: "watermark", label: "自定义水印", badge: "水印" },
+];
+
+function isMoreTool(tool: ToolId): boolean {
+  return MORE_TOOL_ITEMS.some((item) => item.id === tool);
+}
 
 const COLOR_SWATCHES: ReadonlyArray<string> = [
   "#EF4444",
@@ -318,6 +326,7 @@ const imgHeight = signal<number>(0);
 const undoDepth = signal<number>(0);
 
 const activeTool = signal<ToolId>("none");
+const moreToolsOpen = signal<boolean>(false);
 const activeColor = signal<string>("#EF4444");
 const activeThickness = signal<number>(5);
 const annotationText = signal<string>("PixWit 标注");
@@ -784,7 +793,8 @@ function resetSubBarMeasure() {
  * 二级样式条在 `onLayout` 实测完成之前的宽度估算（宁可略宽，不可偏窄）。
  * 渲染与诊断日志共用同一份估算，保证日志反映的是真正用于定位的尺寸。
  */
-function estimateSubBarWidth(tool: ToolId) {
+function estimateSubBarWidth(tool: ToolId, showMore: boolean) {
+  if (showMore && tool === "none") return 296;
   if (tool === "text" || tool === "watermark") return 420;
   if (tool === "polyline") return 340;
   return 252;
@@ -793,7 +803,7 @@ function estimateSubBarWidth(tool: ToolId) {
 /** 定位用的二级条宽度：优先实测，未实测时退回估算。 */
 function effectiveSubBarWidth() {
   const measured = subBarSize().width;
-  return measured > 0 ? measured : estimateSubBarWidth(activeTool());
+  return measured > 0 ? measured : estimateSubBarWidth(activeTool(), moreToolsOpen());
 }
 
 /** 定位用的二级条高度：优先实测，未实测时退回 34。 */
@@ -910,6 +920,7 @@ function clearOverlayFrontendState() {
   isAnnotDragging.set(false);
   regionCommitted.set(false);
   activeTool.set("none");
+  moreToolsOpen.set(false);
   undoDepth.set(0);
   freehandPoints.set([]);
   polylinePoints.set([]);
@@ -1016,6 +1027,8 @@ function executeFreezeAndOpenOverlay(preselectFullScreen = false) {
   frozenHeight.set(res.height);
 
   activeTool.set("none");
+  moreToolsOpen.set(false);
+  resetSubBarMeasure();
   regionCommitted.set(false);
   annotatedUrl.set("");
   clearOverlayOcrState();
@@ -1178,7 +1191,15 @@ function handleToggleTool(tool: ToolId) {
   if (!ensureRegionCommitted()) {
     return;
   }
+  if (!isMoreTool(tool)) {
+    moreToolsOpen.set(false);
+  }
   activeTool.set(tool);
+}
+
+function handleToggleMoreTools() {
+  resetSubBarMeasure();
+  moreToolsOpen.update((open) => !open);
 }
 
 function commitPolyline() {
@@ -1747,7 +1768,19 @@ function startScrollStatusPoller() {
       active: false,
       autoRunning: false,
     });
-    scrollState.set(res);
+    const changed =
+      prev.ok !== res.ok ||
+      prev.active !== res.active ||
+      prev.autoRunning !== res.autoRunning ||
+      prev.direction !== res.direction ||
+      prev.width !== res.width ||
+      prev.height !== res.height ||
+      prev.framesCount !== res.framesCount ||
+      prev.reachedEnd !== res.reachedEnd ||
+      prev.message !== res.message;
+    if (changed) {
+      scrollState.set(res);
+    }
     if (!res.active) {
       stopScrollStatusPoller();
     }
@@ -1816,18 +1849,22 @@ function startScrollCaptureFlow(
       createScrollFrameOverlayWindowOptions(logicalBox.x, logicalBox.y, logicalBox.w, logicalBox.h),
       "长截图范围框打开失败",
     );
-    const primary = displays().find((d) => d.primary) ?? displays()[0];
-    const vb = primary?.visibleBounds ?? { origin: { x: 0, y: 0 }, size: { width: 1280, height: 720 } };
-    const barW = 568;
-    const barH = 58;
-    const barX = Math.max(vb.origin.x + 12, Math.min(vb.origin.x + vb.size.width - barW - 12, Math.round(logicalBox.x + (logicalBox.w - barW) / 2)));
-    const belowY = Math.round(logicalBox.y + logicalBox.h + 14);
-    const aboveY = Math.round(logicalBox.y - barH - 14);
-    const barY =
-      belowY + barH <= vb.origin.y + vb.size.height - 8
-        ? belowY
-        : Math.max(vb.origin.y + 12, aboveY);
-    const bar = openWindowSafely(ScrollCaptureBarView, createScrollCaptureBarWindowOptions({ x: barX, y: barY }), "长截图控制条打开失败");
+    const list = displays();
+    const cx = logicalBox.x + logicalBox.w * 0.5;
+    const cy = logicalBox.y + logicalBox.h * 0.5;
+    const targetDisplay =
+      list.find(
+        (d) =>
+          cx >= d.bounds.origin.x &&
+          cx <= d.bounds.origin.x + d.bounds.size.width &&
+          cy >= d.bounds.origin.y &&
+          cy <= d.bounds.origin.y + d.bounds.size.height,
+      ) ??
+      list.find((d) => d.primary) ??
+      list[0];
+    const vb = targetDisplay?.visibleBounds ?? { origin: { x: 0, y: 0 }, size: { width: 1280, height: 720 } };
+    const barPos = computeScrollBarPosition(logicalBox, vb, 604, 58);
+    const bar = openWindowSafely(ScrollCaptureBarView, createScrollCaptureBarWindowOptions(barPos), "长截图控制条打开失败");
     if (bar) scrollBar.bind(bar, () => closeScrollCaptureWindows(true));
     else closeScrollCaptureWindows(true);
   }
@@ -2509,7 +2546,7 @@ function RegionSelectorOverlay() {
         return;
       }
 
-      const ob = overlayBounds();
+      const view = vp();
       const next = applySelectionDrag(
         mode,
         dragStartRect(),
@@ -2517,8 +2554,8 @@ function RegionSelectorOverlay() {
         dragOrigin().y,
         e.locationX,
         e.locationY,
-        ob.width,
-        ob.height,
+        view.width,
+        view.height,
         16,
       );
       scheduleDragRect(next);
@@ -2595,7 +2632,7 @@ function RegionSelectorOverlay() {
       const latestRect = pendingDragRect ?? selRect();
       cancelPendingDragRect();
 
-      const ob = overlayBounds();
+      const view = vp();
       const dist = Math.hypot(e.locationX - dragOrigin().x, e.locationY - dragOrigin().y);
       if (mode === "new" && dist < 6) {
         const ctrlSnap = pendingControlSnap;
@@ -2619,26 +2656,26 @@ function RegionSelectorOverlay() {
             e.locationY,
             frozenOriginX(),
             frozenOriginY(),
-            ob.width,
-            ob.height,
+            view.width,
+            view.height,
             frozenWidth(),
             frozenHeight(),
           );
         }
-        selRect.set(snapped ?? { x: 0, y: 0, w: ob.width, h: ob.height });
+        selRect.set(snapped ?? { x: 0, y: 0, w: view.width, h: view.height });
         hoverControlHover.set(null);
         overlayStage.set("selected");
         return;
       }
       pendingControlSnap = null;
 
-      const finalRect = clampRectToBounds(latestRect, ob.width, ob.height, 16);
+      const finalRect = clampRectToBounds(latestRect, view.width, view.height, 16);
       selRect.set(finalRect);
       overlayStage.set("selected");
     },
   });
 
-  const toolbarSize = signal({ width: 890, height: 40 });
+  const toolbarSize = signal({ width: 660, height: 40 });
   const stage = () => overlayStage();
   const activeSelection = () => {
     if (stage() === "idle") {
@@ -2653,10 +2690,10 @@ function RegionSelectorOverlay() {
     return r.w > 0 && r.h > 0;
   };
   const r = () => selRect();
-  const ob = () => overlayBounds();
   /** 浮动工具条/二级条/OCR 卡片的可用视口：实测根视图尺寸与显示器逻辑 bounds 取交集。 */
   const vp = () => overlayViewport();
   const showToolbar = () => stage() === "selected" && r().w >= 12 && r().h >= 12;
+  const showSubBar = () => activeTool() !== "none" || moreToolsOpen();
   const subBarW = () => effectiveSubBarWidth();
   const subBarH = () => effectiveSubBarHeight();
   const barLayout = () => {
@@ -2669,7 +2706,7 @@ function RegionSelectorOverlay() {
       toolbarSize().height,
       subBarW(),
       subBarH(),
-      activeTool() !== "none",
+      showSubBar(),
     );
   };
 
@@ -2693,12 +2730,19 @@ function RegionSelectorOverlay() {
           } else if (activeTool() !== "none") {
             polylinePoints.set([]);
             activeTool.set("none");
+            moreToolsOpen.set(false);
+            resetSubBarMeasure();
+          } else if (moreToolsOpen()) {
+            moreToolsOpen.set(false);
+            resetSubBarMeasure();
           } else if (stage() === "selected") {
             selRect.set({ x: 0, y: 0, w: 0, h: 0 });
             regionCommitted.set(false);
             annotatedUrl.set("");
             undoDepth.set(0);
             polylinePoints.set([]);
+            moreToolsOpen.set(false);
+            resetSubBarMeasure();
             overlayStage.set("idle");
           } else {
             handleCancelRegion();
@@ -2772,7 +2816,7 @@ function RegionSelectorOverlay() {
         onMouseMove={(e) => {
           const st = stage();
           if (st === "idle") {
-            const curOb = ob();
+            const curOb = vp();
             const hit = findWindowRectAtPoint(
               detectedWindows(),
               e.position.x,
@@ -2902,12 +2946,19 @@ function RegionSelectorOverlay() {
           } else if (activeTool() !== "none") {
             polylinePoints.set([]);
             activeTool.set("none");
+            moreToolsOpen.set(false);
+            resetSubBarMeasure();
+          } else if (moreToolsOpen()) {
+            moreToolsOpen.set(false);
+            resetSubBarMeasure();
           } else if (stage() === "selected") {
             selRect.set({ x: 0, y: 0, w: 0, h: 0 });
             regionCommitted.set(false);
             annotatedUrl.set("");
             undoDepth.set(0);
             polylinePoints.set([]);
+            moreToolsOpen.set(false);
+            resetSubBarMeasure();
             clearOverlayOcrState();
             overlayStage.set("idle");
           } else {
@@ -3007,7 +3058,7 @@ function RegionSelectorOverlay() {
               const ctrlHover = hoverControlHover()!;
               const ctrlBox = ctrlHover.rect;
               const ctrlLabel = formatControlLabel(ctrlHover.controlType, ctrlHover.name, 26);
-              const curOverlay = ob();
+              const curOverlay = vp();
               const ctrlPillLeft = Math.max(0, Math.min(ctrlBox.x, Math.max(0, curOverlay.width - 236)));
               let ctrlPillTop = ctrlBox.y >= 28 ? ctrlBox.y - 24 : ctrlBox.y + ctrlBox.h + 4;
               if (ctrlPillTop + 20 > curOverlay.height) {
@@ -3082,12 +3133,20 @@ function RegionSelectorOverlay() {
                 ))
               : null}
 
-            {/* 左上角分辨率小标签（持久化节点原地更新位置与文字） */}
+            {/* 左上角分辨率小标签（持久化节点原地更新位置与文字，严格钳制在视口内） */}
             <View
               style={{
                 position: "absolute",
-                left: (activeSelection()?.y ?? 0) < 28 ? (activeSelection()?.x ?? 0) + 8 : (activeSelection()?.x ?? 0),
-                top: (activeSelection()?.y ?? 0) >= 28 ? (activeSelection()?.y ?? 0) - 26 : (activeSelection()?.y ?? 0) + 8,
+                left: clampNum(
+                  (activeSelection()?.y ?? 0) < 28 ? (activeSelection()?.x ?? 0) + 8 : (activeSelection()?.x ?? 0),
+                  4,
+                  Math.max(4, vp().width - 120),
+                ),
+                top: clampNum(
+                  (activeSelection()?.y ?? 0) >= 28 ? (activeSelection()?.y ?? 0) - 26 : (activeSelection()?.y ?? 0) + 8,
+                  4,
+                  Math.max(4, vp().height - 26),
+                ),
                 height: 22,
                 borderRadius: 6,
                 backgroundColor: getTheme().glassToolbar,
@@ -3333,7 +3392,7 @@ function RegionSelectorOverlay() {
           const T = getTheme();
           const cs = colorSample()!;
           const ptr = colorPointerPos();
-          const curOb = ob();
+          const curOb = vp();
           const hudW = 148;
           const hudH = 146;
           const left = ptr.x + 22 + hudW <= curOb.width ? ptr.x + 22 : Math.max(8, ptr.x - hudW - 18);
@@ -3398,10 +3457,8 @@ function RegionSelectorOverlay() {
         })() : null}
       </View>
 
-      {/* Snipaste 一体化就地浮动工具栏（兄弟节点，不被遮罩拖拽手势抢夺） */}
-      {showToolbar() ? (() => {
-        const T = getTheme();
-        return (
+      {/* Snipaste 一体化就地浮动工具栏（兄弟节点，不包外层 IIFE，避免 barLayout/selRect 变化撕毁重建并破坏 onLayout 实测） */}
+      {showToolbar() ? (
         <>
           <View
             onLayout={(e) => {
@@ -3418,11 +3475,11 @@ function RegionSelectorOverlay() {
               top: barLayout().mainTop,
               minHeight: 40,
               maxWidth: Math.max(0, vp().width - 16),
-              backgroundColor: T.glassToolbar,
+              backgroundColor: getTheme().glassToolbar,
               borderRadius: 10,
               borderCurve: "continuous",
               borderWidth: 1,
-              borderColor: T.borderHairline,
+              borderColor: getTheme().borderHairline,
               paddingLeft: 6,
               paddingRight: 6,
               paddingTop: 5,
@@ -3434,52 +3491,74 @@ function RegionSelectorOverlay() {
               boxShadow: [{ x: 0, y: 10, blur: 28, color: "rgba(0, 0, 0, 0.55)" }],
             }}
           >
-            {/* 6 个标注工具 */}
+            {/* 核心标注工具（7 个常用图标）+ 折叠入口（更多标注） */}
             <View style={{ flexDirection: "row", alignItems: "center", gap: 2 }}>
-              {TOOL_ITEMS.map((item) => {
-                const selected = activeTool() === item.id;
+              {CORE_TOOL_ITEMS.map((item) => {
+                const isSelected = () => activeTool() === item.id;
                 return (
                   <Button
                     onPress={() => handleToggleTool(item.id)}
                     tooltip={pixTooltip(item.label)}
                     accessibilityLabel={item.label}
-                    hoverStyle={{ backgroundColor: selected ? T.accentSoftBg : T.ghostHover }}
+                    hoverStyle={{ backgroundColor: isSelected() ? getTheme().accentSoftBg : getTheme().ghostHover }}
                     activeStyle={{ transform: [{ scale: 0.94 }] }}
                     style={{
                       width: 30,
                       height: 30,
                       borderRadius: 7,
-                      backgroundColor: selected ? T.accentSoftBg : "transparent",
-                      borderWidth: selected ? 1 : 0,
-                      borderColor: selected ? T.borderActiveViolet : "transparent",
+                      backgroundColor: isSelected() ? getTheme().accentSoftBg : "transparent",
+                      borderWidth: isSelected() ? 1 : 0,
+                      borderColor: isSelected() ? getTheme().borderActiveViolet : "transparent",
                       alignItems: "center",
                       justifyContent: "center",
                       ...BTN_TRANSITION,
                     }}
                   >
-                    {item.icon ? (
-                      <Image
-                        src={item.icon}
-                        style={{ width: 15, height: 15, tintColor: selected ? T.violetTint : T.textIcon }}
-                      />
-                    ) : (
-                      <Text style={{ color: selected ? T.violetTint : T.textIcon, fontSize: 11.5, fontWeight: "700" }}>
-                        {item.badge}
-                      </Text>
-                    )}
+                    <Image
+                      src={item.icon}
+                      style={{ width: 15, height: 15, tintColor: isSelected() ? getTheme().violetTint : getTheme().textIcon }}
+                    />
                   </Button>
                 );
               })}
+              <Button
+                onPress={handleToggleMoreTools}
+                tooltip={pixTooltip("更多标注（序号 / 模糊 / 折线 / 消除 / 水印）")}
+                accessibilityLabel="更多标注"
+                hoverStyle={{ backgroundColor: moreToolsOpen() || isMoreTool(activeTool()) ? getTheme().accentSoftBg : getTheme().ghostHover }}
+                activeStyle={{ transform: [{ scale: 0.94 }] }}
+                style={{
+                  width: 30,
+                  height: 30,
+                  borderRadius: 7,
+                  backgroundColor: moreToolsOpen() || isMoreTool(activeTool()) ? getTheme().accentSoftBg : "transparent",
+                  borderWidth: moreToolsOpen() || isMoreTool(activeTool()) ? 1 : 0,
+                  borderColor: moreToolsOpen() || isMoreTool(activeTool()) ? getTheme().borderActiveViolet : "transparent",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  ...BTN_TRANSITION,
+                }}
+              >
+                <Text
+                  style={{
+                    color: moreToolsOpen() || isMoreTool(activeTool()) ? getTheme().violetTint : getTheme().textIcon,
+                    fontSize: 14,
+                    fontWeight: "700",
+                  }}
+                >
+                  ⋯
+                </Text>
+              </Button>
             </View>
 
-            <View style={{ width: 1, height: 18, backgroundColor: T.borderDivider, marginLeft: 2, marginRight: 2 }} />
+            <View style={{ width: 1, height: 18, backgroundColor: getTheme().borderDivider, marginLeft: 2, marginRight: 2 }} />
 
             <Button
               onPress={handleUndo}
               disabled={undoDepth() === 0}
               tooltip={pixTooltip(undoDepth() > 0 ? `撤销 (${undoDepth()})` : "撤销")}
               accessibilityLabel="撤销"
-              hoverStyle={{ backgroundColor: T.ghostHover }}
+              hoverStyle={{ backgroundColor: getTheme().ghostHover }}
               activeStyle={{ transform: [{ scale: 0.94 }] }}
               disabledStyle={{ opacity: 0.32 }}
               style={{
@@ -3492,53 +3571,51 @@ function RegionSelectorOverlay() {
                 ...BTN_TRANSITION,
               }}
             >
-              <Image src={undoIcon} style={{ width: 15, height: 15, tintColor: T.textIcon }} />
+              <Image src={undoIcon} style={{ width: 15, height: 15, tintColor: getTheme().textIcon }} />
             </Button>
 
-            <View style={{ width: 1, height: 18, backgroundColor: T.borderDivider, marginLeft: 2, marginRight: 2 }} />
+            <View style={{ width: 1, height: 18, backgroundColor: getTheme().borderDivider, marginLeft: 2, marginRight: 2 }} />
 
-            {/* OCR / 翻译 / 录屏 / 长截图 */}
+            {/* 扩展采集：OCR / 录屏 / 长截图 */}
             <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
               <Button
                 onPress={handleOverlayOcr}
                 tooltip={pixTooltip("离线 OCR 识别文字")}
                 accessibilityLabel="OCR识字"
-                hoverStyle={{ backgroundColor: T.accentSoftBg }}
+                hoverStyle={{ backgroundColor: getTheme().accentSoftBg }}
                 activeStyle={{ transform: [{ scale: 0.94 }] }}
                 style={{
                   height: 28,
                   paddingLeft: 8,
                   paddingRight: 9,
                   borderRadius: 7,
-                  backgroundColor: T.accentSoft,
+                  backgroundColor: getTheme().accentSoft,
                   borderWidth: 1,
-                  borderColor: T.borderViolet,
+                  borderColor: getTheme().borderViolet,
                   flexDirection: "row",
                   alignItems: "center",
                   gap: 5,
                   ...BTN_TRANSITION,
                 }}
               >
-                <Image src={scanIcon} style={{ width: 13, height: 13, tintColor: T.violetTint }} />
-                <Text style={{ color: T.violetTint, fontSize: 11.5, fontWeight: "600" }}>OCR</Text>
+                <Image src={scanIcon} style={{ width: 13, height: 13, tintColor: getTheme().violetTint }} />
+                <Text style={{ color: getTheme().violetTint, fontSize: 11.5, fontWeight: "600" }}>OCR</Text>
               </Button>
-
-              <SelectionTranslateButton onPress={showToast} />
 
               <Button
                 onPress={handleOverlayRecord}
                 tooltip={pixTooltip("录制当前选区为 MP4")}
                 accessibilityLabel="录制选区"
-                hoverStyle={{ backgroundColor: T.dangerHover }}
+                hoverStyle={{ backgroundColor: getTheme().dangerHover }}
                 activeStyle={{ transform: [{ scale: 0.94 }] }}
                 style={{
                   height: 28,
                   paddingLeft: 8,
                   paddingRight: 9,
                   borderRadius: 7,
-                  backgroundColor: T.dangerHoverBg,
+                  backgroundColor: getTheme().dangerHoverBg,
                   borderWidth: 1,
-                  borderColor: T.dangerHover,
+                  borderColor: getTheme().dangerHover,
                   flexDirection: "row",
                   alignItems: "center",
                   gap: 6,
@@ -3550,14 +3627,14 @@ function RegionSelectorOverlay() {
                     width: 10,
                     height: 10,
                     borderRadius: 999,
-                    backgroundColor: T.dangerHover,
+                    backgroundColor: getTheme().dangerHover,
                     alignItems: "center",
                     justifyContent: "center",
                   }}
                 >
-                  <View style={{ width: 6, height: 6, borderRadius: 999, backgroundColor: T.dangerText }} />
+                  <View style={{ width: 6, height: 6, borderRadius: 999, backgroundColor: getTheme().dangerText }} />
                 </View>
-                <Text style={{ color: T.dangerText, fontSize: 11.5, fontWeight: "600" }}>录屏</Text>
+                <Text style={{ color: getTheme().dangerText, fontSize: 11.5, fontWeight: "600" }}>录屏</Text>
               </Button>
 
               <Button
@@ -3579,7 +3656,7 @@ function RegionSelectorOverlay() {
                   ...BTN_TRANSITION,
                 }}
               >
-                <Text style={{ color: T.successText, fontSize: 11.5, fontWeight: "600" }}>长截图</Text>
+                <Text style={{ color: getTheme().successText, fontSize: 11.5, fontWeight: "600" }}>长截图</Text>
               </Button>
             </View>
 
@@ -3589,7 +3666,7 @@ function RegionSelectorOverlay() {
                 onPress={handleOverlayPin}
                 tooltip={pixTooltip("贴图到桌面")}
                 accessibilityLabel="贴图"
-                hoverStyle={{ backgroundColor: T.ghostHover }}
+                hoverStyle={{ backgroundColor: getTheme().ghostHover }}
                 activeStyle={{ transform: [{ scale: 0.94 }] }}
                 style={{
                   width: 30,
@@ -3601,14 +3678,14 @@ function RegionSelectorOverlay() {
                   ...BTN_TRANSITION,
                 }}
               >
-                <Image src={pinIcon} style={{ width: 15, height: 15, tintColor: T.textIcon }} />
+                <Image src={pinIcon} style={{ width: 15, height: 15, tintColor: getTheme().textIcon }} />
               </Button>
 
               <Button
                 onPress={handleOverlaySave}
                 tooltip={pixTooltip("保存 PNG")}
                 accessibilityLabel="保存"
-                hoverStyle={{ backgroundColor: T.ghostHover }}
+                hoverStyle={{ backgroundColor: getTheme().ghostHover }}
                 activeStyle={{ transform: [{ scale: 0.94 }] }}
                 style={{
                   width: 30,
@@ -3620,7 +3697,7 @@ function RegionSelectorOverlay() {
                   ...BTN_TRANSITION,
                 }}
               >
-                <Image src={saveIcon} style={{ width: 15, height: 15, tintColor: T.textIcon }} />
+                <Image src={saveIcon} style={{ width: 15, height: 15, tintColor: getTheme().textIcon }} />
               </Button>
 
               <Button
@@ -3639,25 +3716,25 @@ function RegionSelectorOverlay() {
                   ...BTN_TRANSITION,
                 }}
               >
-                <Image src={closeIcon} style={{ width: 12, height: 12, tintColor: T.textSecondary }} />
+                <Image src={closeIcon} style={{ width: 12, height: 12, tintColor: getTheme().textSecondary }} />
               </Button>
             </View>
 
-            <View style={{ width: 1, height: 18, backgroundColor: T.borderDivider, marginLeft: 2, marginRight: 2 }} />
+            <View style={{ width: 1, height: 18, backgroundColor: getTheme().borderDivider, marginLeft: 2, marginRight: 2 }} />
 
             {/* 隔离主动作：复制 */}
             <Button
               onPress={handleOverlayCopy}
               tooltip={pixTooltip("复制到剪贴板并完成")}
               accessibilityLabel="复制并完成"
-              hoverStyle={{ backgroundColor: T.accentHover }}
-              activeStyle={{ backgroundColor: T.accentActive, transform: [{ scale: 0.95 }] }}
+              hoverStyle={{ backgroundColor: getTheme().accentHover }}
+              activeStyle={{ backgroundColor: getTheme().accentActive, transform: [{ scale: 0.95 }] }}
               style={{
                 height: 28,
                 borderRadius: 7,
-                backgroundColor: T.accentSolid,
+                backgroundColor: getTheme().accentSolid,
                 borderWidth: 1,
-                borderColor: T.borderViolet,
+                borderColor: getTheme().borderViolet,
                 paddingLeft: 10,
                 paddingRight: 11,
                 flexDirection: "row",
@@ -3666,8 +3743,8 @@ function RegionSelectorOverlay() {
                 ...BTN_TRANSITION,
               }}
             >
-              <Image src={copyIcon} style={{ width: 13, height: 13, tintColor: T.textOnAccent }} />
-              <Text style={{ color: T.textOnAccent, fontSize: 11.5, fontWeight: "600" }}>复制</Text>
+              <Image src={copyIcon} style={{ width: 13, height: 13, tintColor: getTheme().textOnAccent }} />
+              <Text style={{ color: getTheme().textOnAccent, fontSize: 11.5, fontWeight: "600" }}>复制</Text>
             </Button>
           </View>
 
@@ -3717,17 +3794,17 @@ function RegionSelectorOverlay() {
               onClose={() => clearOverlayOcrState()}
               style={{
                 position: "absolute",
-                left: Math.max(16, Math.min(vp().width - 384, r().x)),
-                top: Math.max(16, Math.min(vp().height - 340, r().y + 8)),
-                backgroundColor: T.glassToolbar,
-                borderColor: T.borderActiveViolet,
+                left: Math.max(8, Math.min(Math.max(8, vp().width - 384), r().x)),
+                top: Math.max(8, Math.min(Math.max(8, vp().height - 340), r().y + 8)),
+                backgroundColor: getTheme().glassToolbar,
+                borderColor: getTheme().borderActiveViolet,
               }}
               scrollMaxHeight={200}
             />
           ) : null}
 
-          {/* 渐进式样式二级浮条（选中标注工具后出现） */}
-          {activeTool() !== "none" ? (
+          {/* 渐进式二级浮条（展开“更多标注”或选中任意标注工具后出现） */}
+          {showSubBar() ? (
             <View
               onLayout={(e) => {
                 const next = e.bounds.size;
@@ -3742,185 +3819,234 @@ function RegionSelectorOverlay() {
                 position: "absolute",
                 left: barLayout().subLeft,
                 top: barLayout().subTop,
-                height: 34,
-                backgroundColor: T.glassSubBar,
+                minHeight: 34,
+                maxWidth: Math.max(0, vp().width - 16),
+                backgroundColor: getTheme().glassSubBar,
                 borderRadius: 8,
                 borderCurve: "continuous",
                 borderWidth: 1,
-                borderColor: T.borderHairline,
+                borderColor: getTheme().borderHairline,
                 paddingLeft: 8,
                 paddingRight: 8,
+                paddingTop: 4,
+                paddingBottom: 4,
                 flexDirection: "row",
+                flexWrap: "wrap",
                 alignItems: "center",
-                gap: 7,
+                gap: 6,
                 boxShadow: [{ x: 0, y: 6, blur: 16, color: "rgba(0, 0, 0, 0.42)" }],
               }}
             >
-              {activeTool() !== "text" && activeTool() !== "step" && activeTool() !== "inpaint" && activeTool() !== "watermark" ? (
+              {moreToolsOpen() ? (
                 <>
-                  {THICKNESS_DOTS.map((opt) => {
-                    const selected = activeThickness() === opt.value;
+                  {MORE_TOOL_ITEMS.map((item) => {
+                    const isSelected = () => activeTool() === item.id;
                     return (
                       <Button
-                        onPress={() => activeThickness.set(opt.value)}
-                        tooltip={pixTooltip(`粗细: ${opt.label}`)}
-                        hoverStyle={{ backgroundColor: T.ghostHover }}
+                        onPress={() => handleToggleTool(item.id)}
+                        tooltip={pixTooltip(item.label)}
+                        accessibilityLabel={item.label}
+                        hoverStyle={{ backgroundColor: isSelected() ? getTheme().accentSoftBg : getTheme().ghostHover }}
+                        activeStyle={{ transform: [{ scale: 0.94 }] }}
                         style={{
-                          width: 22,
-                          height: 22,
+                          height: 24,
+                          paddingLeft: 7,
+                          paddingRight: 7,
                           borderRadius: 5,
-                          backgroundColor: selected ? T.accentSoftBg : "transparent",
-                          borderWidth: selected ? 1 : 0,
-                          borderColor: selected ? T.borderActiveViolet : "transparent",
+                          backgroundColor: isSelected() ? getTheme().accentSoftBg : "transparent",
+                          borderWidth: isSelected() ? 1 : 0,
+                          borderColor: isSelected() ? getTheme().borderActiveViolet : "transparent",
                           alignItems: "center",
                           justifyContent: "center",
                           ...BTN_TRANSITION,
                         }}
                       >
-                        <View
+                        <Text
                           style={{
-                            width: opt.dotSize,
-                            height: opt.dotSize,
-                            borderRadius: 999,
-                            backgroundColor: selected ? T.violetTint : T.textSecondary,
+                            color: isSelected() ? getTheme().violetTint : getTheme().textPrimary,
+                            fontSize: 11,
+                            fontWeight: isSelected() ? "600" : "500",
                           }}
-                        />
+                        >
+                          {item.label}
+                        </Text>
                       </Button>
                     );
                   })}
-
-                  <View style={{ width: 1, height: 15, backgroundColor: T.borderDivider }} />
+                  {activeTool() !== "none" ? (
+                    <View style={{ width: 1, height: 15, backgroundColor: getTheme().borderDivider }} />
+                  ) : null}
                 </>
               ) : null}
 
-              {COLOR_SWATCHES.map((hex) => {
-                const selected = activeColor() === hex;
-                return (
-                  <Button
-                    onPress={() => activeColor.set(hex)}
-                    hoverStyle={{ transform: [{ scale: 1.12 }] }}
-                    style={{
-                      width: 15,
-                      height: 15,
-                      borderRadius: 999,
-                      backgroundColor: hex,
-                      borderWidth: selected ? 2 : 1,
-                      borderColor: selected ? T.accentSolid : T.borderHairline,
-                      ...BTN_TRANSITION,
-                    }}
-                  />
-                );
-              })}
-
-              {activeTool() === "polyline" ? (
+              {activeTool() !== "none" ? (
                 <>
-                  <View style={{ width: 1, height: 15, backgroundColor: T.borderDivider }} />
-                  <Text style={{ color: T.textSecondary, fontSize: 10.5 }}>
-                    {`顶点 ${polylinePoints().length}`}
-                  </Text>
-                  <Button
-                    onPress={commitPolyline}
-                    disabled={polylinePoints().length < 2}
-                    hoverStyle={{ backgroundColor: T.accentHover }}
-                    style={{
-                      height: 22,
-                      paddingLeft: 8,
-                      paddingRight: 8,
-                      borderRadius: 5,
-                      backgroundColor: polylinePoints().length >= 2 ? T.accentSolid : T.bgSubtle,
-                      justifyContent: "center",
-                    }}
-                  >
-                    <Text style={{ color: T.textOnAccent, fontSize: 10.5, fontWeight: "600" }}>完成折线</Text>
-                  </Button>
-                </>
-              ) : null}
+                  {activeTool() !== "text" && activeTool() !== "step" && activeTool() !== "inpaint" && activeTool() !== "watermark" ? (
+                    <>
+                      {THICKNESS_DOTS.map((opt) => {
+                        const isSelected = () => activeThickness() === opt.value;
+                        return (
+                          <Button
+                            onPress={() => activeThickness.set(opt.value)}
+                            tooltip={pixTooltip(`粗细: ${opt.label}`)}
+                            hoverStyle={{ backgroundColor: getTheme().ghostHover }}
+                            style={{
+                              width: 22,
+                              height: 22,
+                              borderRadius: 5,
+                              backgroundColor: isSelected() ? getTheme().accentSoftBg : "transparent",
+                              borderWidth: isSelected() ? 1 : 0,
+                              borderColor: isSelected() ? getTheme().borderActiveViolet : "transparent",
+                              alignItems: "center",
+                              justifyContent: "center",
+                              ...BTN_TRANSITION,
+                            }}
+                          >
+                            <View
+                              style={{
+                                width: opt.dotSize,
+                                height: opt.dotSize,
+                                borderRadius: 999,
+                                backgroundColor: isSelected() ? getTheme().violetTint : getTheme().textSecondary,
+                              }}
+                            />
+                          </Button>
+                        );
+                      })}
 
-              {activeTool() === "watermark" ? (
-                <>
-                  <View style={{ width: 1, height: 15, backgroundColor: T.borderDivider }} />
-                  <Input
-                    autoCorrect={false}
-                    value={watermarkText()}
-                    placeholder="输入平铺水印文字"
-                    onChange={(e) => watermarkText.set(e.value)}
-                    style={{
-                      width: 136,
-                      height: 24,
-                      backgroundColor: T.bgWell,
-                      borderRadius: 5,
-                      borderWidth: 1,
-                      borderColor: T.borderHairline,
-                      paddingLeft: 7,
-                      paddingRight: 7,
-                      fontSize: 11,
-                      color: T.textPrimary,
-                    }}
-                  />
-                  <Button
-                    onPress={applyWatermarkNow}
-                    hoverStyle={{ backgroundColor: T.accentHover }}
-                    style={{
-                      height: 24,
-                      paddingLeft: 8,
-                      paddingRight: 8,
-                      borderRadius: 5,
-                      backgroundColor: T.accentSolid,
-                      justifyContent: "center",
-                    }}
-                  >
-                    <Text style={{ color: T.textOnAccent, fontSize: 10.5, fontWeight: "600" }}>铺设水印</Text>
-                  </Button>
-                </>
-              ) : null}
+                      <View style={{ width: 1, height: 15, backgroundColor: getTheme().borderDivider }} />
+                    </>
+                  ) : null}
 
-              {activeTool() === "text" ? (
-                <>
-                  <View style={{ width: 1, height: 15, backgroundColor: T.borderDivider }} />
-                  <Input
-                    autoCorrect={false}
-                    value={annotationText()}
-                    placeholder="文字后点击选区放置"
-                    onChange={(e) => annotationText.set(e.value)}
-                    style={{
-                      width: 145,
-                      height: 24,
-                      backgroundColor: T.bgWell,
-                      borderRadius: 5,
-                      borderWidth: 1,
-                      borderColor: T.borderHairline,
-                      paddingLeft: 7,
-                      paddingRight: 7,
-                      fontSize: 11,
-                      color: T.textPrimary,
-                    }}
-                  />
-                  {[18, 26, 38].map((sz) => (
-                    <Button
-                      onPress={() => textFontSize.set(sz)}
-                      hoverStyle={{ backgroundColor: T.ghostHover }}
-                      style={{
-                        height: 22,
-                        paddingLeft: 5,
-                        paddingRight: 5,
-                        borderRadius: 4,
-                        backgroundColor: textFontSize() === sz ? T.accentSoftBg : "transparent",
-                        alignItems: "center",
-                        justifyContent: "center",
-                      }}
-                    >
-                      <Text style={{ color: T.textPrimary, fontSize: 10, fontVariant: ["tabular-nums"] }}>
-                        {`${sz}`}
+                  {COLOR_SWATCHES.map((hex) => {
+                    const isSelected = () => activeColor() === hex;
+                    return (
+                      <Button
+                        onPress={() => activeColor.set(hex)}
+                        hoverStyle={{ transform: [{ scale: 1.12 }] }}
+                        style={{
+                          width: 15,
+                          height: 15,
+                          borderRadius: 999,
+                          backgroundColor: hex,
+                          borderWidth: isSelected() ? 2 : 1,
+                          borderColor: isSelected() ? getTheme().accentSolid : getTheme().borderHairline,
+                          ...BTN_TRANSITION,
+                        }}
+                      />
+                    );
+                  })}
+
+                  {activeTool() === "polyline" ? (
+                    <>
+                      <View style={{ width: 1, height: 15, backgroundColor: getTheme().borderDivider }} />
+                      <Text style={{ color: getTheme().textSecondary, fontSize: 10.5 }}>
+                        {`顶点 ${polylinePoints().length}`}
                       </Text>
-                    </Button>
-                  ))}
+                      <Button
+                        onPress={commitPolyline}
+                        disabled={polylinePoints().length < 2}
+                        hoverStyle={{ backgroundColor: getTheme().accentHover }}
+                        style={{
+                          height: 22,
+                          paddingLeft: 8,
+                          paddingRight: 8,
+                          borderRadius: 5,
+                          backgroundColor: polylinePoints().length >= 2 ? getTheme().accentSolid : getTheme().bgSubtle,
+                          justifyContent: "center",
+                        }}
+                      >
+                        <Text style={{ color: getTheme().textOnAccent, fontSize: 10.5, fontWeight: "600" }}>完成折线</Text>
+                      </Button>
+                    </>
+                  ) : null}
+
+                  {activeTool() === "watermark" ? (
+                    <>
+                      <View style={{ width: 1, height: 15, backgroundColor: getTheme().borderDivider }} />
+                      <Input
+                        autoCorrect={false}
+                        value={watermarkText()}
+                        placeholder="输入平铺水印文字"
+                        onChange={(e) => watermarkText.set(e.value)}
+                        style={{
+                          width: 136,
+                          height: 24,
+                          backgroundColor: getTheme().bgWell,
+                          borderRadius: 5,
+                          borderWidth: 1,
+                          borderColor: getTheme().borderHairline,
+                          paddingLeft: 7,
+                          paddingRight: 7,
+                          fontSize: 11,
+                          color: getTheme().textPrimary,
+                        }}
+                      />
+                      <Button
+                        onPress={applyWatermarkNow}
+                        hoverStyle={{ backgroundColor: getTheme().accentHover }}
+                        style={{
+                          height: 24,
+                          paddingLeft: 8,
+                          paddingRight: 8,
+                          borderRadius: 5,
+                          backgroundColor: getTheme().accentSolid,
+                          justifyContent: "center",
+                        }}
+                      >
+                        <Text style={{ color: getTheme().textOnAccent, fontSize: 10.5, fontWeight: "600" }}>铺设水印</Text>
+                      </Button>
+                    </>
+                  ) : null}
+
+                  {activeTool() === "text" ? (
+                    <>
+                      <View style={{ width: 1, height: 15, backgroundColor: getTheme().borderDivider }} />
+                      <Input
+                        autoCorrect={false}
+                        value={annotationText()}
+                        placeholder="文字后点击选区放置"
+                        onChange={(e) => annotationText.set(e.value)}
+                        style={{
+                          width: 145,
+                          height: 24,
+                          backgroundColor: getTheme().bgWell,
+                          borderRadius: 5,
+                          borderWidth: 1,
+                          borderColor: getTheme().borderHairline,
+                          paddingLeft: 7,
+                          paddingRight: 7,
+                          fontSize: 11,
+                          color: getTheme().textPrimary,
+                        }}
+                      />
+                      {[18, 26, 38].map((sz) => (
+                        <Button
+                          onPress={() => textFontSize.set(sz)}
+                          hoverStyle={{ backgroundColor: getTheme().ghostHover }}
+                          style={{
+                            height: 22,
+                            paddingLeft: 5,
+                            paddingRight: 5,
+                            borderRadius: 4,
+                            backgroundColor: textFontSize() === sz ? getTheme().accentSoftBg : "transparent",
+                            alignItems: "center",
+                            justifyContent: "center",
+                          }}
+                        >
+                          <Text style={{ color: getTheme().textPrimary, fontSize: 10, fontVariant: ["tabular-nums"] }}>
+                            {`${sz}`}
+                          </Text>
+                        </Button>
+                      ))}
+                    </>
+                  ) : null}
                 </>
               ) : null}
             </View>
           ) : null}
         </>
-        );
-      })() : null}
+      ) : null}
 
       {toastMessage() ? (() => {
         const T = getTheme();
@@ -4533,234 +4659,223 @@ function RecordingBarView() {
       }}
       style={{ flex: 1 }}
     >
-      {(() => {
-        const T = getTheme();
-        const meta = recMeta();
-        const metaText = formatRecordingMeta(meta.captureMode, meta.encoder, meta.audio);
-        const annotOn = recAnnotActive();
-        if (recFinalizeActive() && !recState().recording) {
-          const failed = recFinalizeStage().includes("失败") || recFinalizeStage().includes("未知");
-          return (
+      {recFinalizeActive() && !recState().recording ? (
+        <View
+          desktop={{ windowDrag: true }}
+          style={{
+            flex: 1,
+            backgroundColor: getTheme().glassToolbar,
+            borderRadius: 999,
+            borderWidth: 1,
+            borderColor:
+              recFinalizeStage().includes("失败") || recFinalizeStage().includes("未知")
+                ? getTheme().borderHairline
+                : getTheme().borderActiveViolet,
+            paddingLeft: 14,
+            paddingRight: 14,
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 8,
+          }}
+        >
+          <View
+            style={{
+              width: 8,
+              height: 8,
+              borderRadius: 999,
+              backgroundColor:
+                recFinalizeStage().includes("失败") || recFinalizeStage().includes("未知")
+                  ? "#F59E0B"
+                  : getTheme().accentSolid,
+            }}
+          />
+          <View style={{ flex: 1, minWidth: 0 }}>
+            <Text style={{ color: getTheme().textPrimary, fontSize: 12, fontWeight: "600", numberOfLines: 1 }}>
+              {recFinalizeStage() || tr("正在处理录屏…", "Finalizing recording...")}
+            </Text>
+            {recFinalizeMessage() ? (
+              <Text style={{ color: getTheme().textMuted, fontSize: 10, numberOfLines: 1, textOverflow: "ellipsis" }}>
+                {recFinalizeMessage()}
+              </Text>
+            ) : null}
+          </View>
+        </View>
+      ) : (
+        <View
+          desktop={{ windowDrag: true }}
+          style={{
+            flex: 1,
+            backgroundColor: getTheme().glassToolbar,
+            borderRadius: 999,
+            borderWidth: 1,
+            borderColor: recAnnotActive() ? getTheme().violetTint : getTheme().borderActiveViolet,
+            paddingLeft: 12,
+            paddingRight: 8,
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 6,
+          }}
+        >
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6, minWidth: 0, flex: 1 }}>
             <View
-              desktop={{ windowDrag: true }}
               style={{
-                flex: 1,
-                backgroundColor: T.glassToolbar,
+                width: 8,
+                height: 8,
                 borderRadius: 999,
-                borderWidth: 1,
-                borderColor: failed ? T.borderHairline : T.borderActiveViolet,
-                paddingLeft: 14,
-                paddingRight: 14,
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 8,
+                backgroundColor: recState().paused ? "#F59E0B" : "#F43F5E",
+              }}
+            />
+            <Text style={{ color: getTheme().textPrimary, fontSize: 12, fontWeight: "600", fontVariant: ["tabular-nums"] }}>
+              {formatClock(recElapsedSec())}
+            </Text>
+            {formatRecordingMeta(recMeta().captureMode, recMeta().encoder, recMeta().audio) ? (
+              <Text
+                style={{
+                  color: getTheme().textMuted,
+                  fontSize: 10,
+                  fontWeight: "500",
+                  numberOfLines: 1,
+                  textOverflow: "ellipsis",
+                  flex: 1,
+                  minWidth: 0,
+                }}
+              >
+                {formatRecordingMeta(recMeta().captureMode, recMeta().encoder, recMeta().audio)}
+              </Text>
+            ) : null}
+          </View>
+
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
+            {recAnnotActive() ? (
+              <>
+                <Button
+                  onPress={() => {
+                    recAnnotStrokes.update((list) => list.slice(0, Math.max(0, list.length - 1)));
+                    recAnnotRevision.update((n) => n + 1);
+                  }}
+                  hoverStyle={{ backgroundColor: getTheme().ghostHover }}
+                  style={{
+                    height: 26,
+                    paddingLeft: 7,
+                    paddingRight: 7,
+                    borderRadius: 6,
+                    backgroundColor: getTheme().ghostHover,
+                    justifyContent: "center",
+                  }}
+                >
+                  <Text style={{ color: getTheme().textPrimary, fontSize: 11 }}>{tr("撤销", "Undo")}</Text>
+                </Button>
+                <Button
+                  onPress={() => {
+                    recAnnotStrokes.set([]);
+                    recCurrentStroke.set([]);
+                    recAnnotRevision.update((n) => n + 1);
+                  }}
+                  hoverStyle={{ backgroundColor: getTheme().ghostHover }}
+                  style={{
+                    height: 26,
+                    paddingLeft: 7,
+                    paddingRight: 7,
+                    borderRadius: 6,
+                    backgroundColor: getTheme().ghostHover,
+                    justifyContent: "center",
+                  }}
+                >
+                  <Text style={{ color: getTheme().textPrimary, fontSize: 11 }}>{tr("清空", "Clear")}</Text>
+                </Button>
+              </>
+            ) : null}
+
+            <Button
+              onPress={() => setRecordingAnnotationActive(!recAnnotActive())}
+              tooltip={pixTooltip(tr("切换录制实时标注（本轮笔迹会进入视频）", "Toggle live annotation during recording (strokes are burned into the video)"))}
+              hoverStyle={{ backgroundColor: recAnnotActive() ? getTheme().accentSoftBg : getTheme().ghostHover }}
+              style={{
+                height: 26,
+                paddingLeft: 8,
+                paddingRight: 8,
+                borderRadius: 6,
+                backgroundColor: recAnnotActive() ? getTheme().accentSoftBg : getTheme().ghostHover,
+                borderWidth: recAnnotActive() ? 1 : 0,
+                borderColor: recAnnotActive() ? getTheme().borderActiveViolet : "transparent",
+                justifyContent: "center",
               }}
             >
-              <View
+              <Text
                 style={{
-                  width: 8,
-                  height: 8,
-                  borderRadius: 999,
-                  backgroundColor: failed ? "#F59E0B" : T.accentSolid,
+                  color: recAnnotActive() ? getTheme().violetTint : getTheme().textPrimary,
+                  fontSize: 11,
+                  fontWeight: recAnnotActive() ? "600" : "400",
                 }}
-              />
-              <View style={{ flex: 1, minWidth: 0 }}>
-                <Text style={{ color: T.textPrimary, fontSize: 12, fontWeight: "600", numberOfLines: 1 }}>
-                  {recFinalizeStage() || tr("正在处理录屏…", "Finalizing recording...")}
-                </Text>
-                {recFinalizeMessage() ? (
-                  <Text style={{ color: T.textMuted, fontSize: 10, numberOfLines: 1, textOverflow: "ellipsis" }}>
-                    {recFinalizeMessage()}
-                  </Text>
-                ) : null}
-              </View>
-            </View>
-          );
-        }
-        return (
-          <View
-            desktop={{ windowDrag: true }}
-            style={{
-              flex: 1,
-              backgroundColor: T.glassToolbar,
-              borderRadius: 999,
-              borderWidth: 1,
-              borderColor: annotOn ? T.violetTint : T.borderActiveViolet,
-              paddingLeft: 12,
-              paddingRight: 8,
-              flexDirection: "row",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: 6,
-            }}
-          >
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 6, minWidth: 0, flex: 1 }}>
-              <View
-                style={{
-                  width: 8,
-                  height: 8,
-                  borderRadius: 999,
-                  backgroundColor: recState().paused ? "#F59E0B" : "#F43F5E",
-                }}
-              />
-              <Text style={{ color: T.textPrimary, fontSize: 12, fontWeight: "600", fontVariant: ["tabular-nums"] }}>
-                {formatClock(recElapsedSec())}
+              >
+                {recAnnotActive() ? tr("标注中", "Annotating") : tr("标注", "Annotate")}
               </Text>
-              {metaText ? (
-                <Text
-                  style={{
-                    color: T.textMuted,
-                    fontSize: 10,
-                    fontWeight: "500",
-                    numberOfLines: 1,
-                    textOverflow: "ellipsis",
-                    flex: 1,
-                    minWidth: 0,
-                  }}
-                >
-                  {metaText}
-                </Text>
-              ) : null}
-            </View>
+            </Button>
 
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
-              {annotOn ? (
-                <>
-                  <Button
-                    onPress={() => {
-                      recAnnotStrokes.update((list) => list.slice(0, Math.max(0, list.length - 1)));
-                      recAnnotRevision.update((n) => n + 1);
-                    }}
-                    hoverStyle={{ backgroundColor: T.ghostHover }}
-                    style={{
-                      height: 26,
-                      paddingLeft: 7,
-                      paddingRight: 7,
-                      borderRadius: 6,
-                      backgroundColor: T.ghostHover,
-                      justifyContent: "center",
-                    }}
-                  >
-                    <Text style={{ color: T.textPrimary, fontSize: 11 }}>{tr("撤销", "Undo")}</Text>
-                  </Button>
-                  <Button
-                    onPress={() => {
-                      recAnnotStrokes.set([]);
-                      recCurrentStroke.set([]);
-                      recAnnotRevision.update((n) => n + 1);
-                    }}
-                    hoverStyle={{ backgroundColor: T.ghostHover }}
-                    style={{
-                      height: 26,
-                      paddingLeft: 7,
-                      paddingRight: 7,
-                      borderRadius: 6,
-                      backgroundColor: T.ghostHover,
-                      justifyContent: "center",
-                    }}
-                  >
-                    <Text style={{ color: T.textPrimary, fontSize: 11 }}>{tr("清空", "Clear")}</Text>
-                  </Button>
-                </>
-              ) : null}
+            <Button
+              onPress={() => {
+                const res = parseJson<RecordStatusResult>(PixWitCore.togglePauseRecording(), {
+                  ok: false,
+                  recording: false,
+                  paused: false,
+                  elapsedSec: 0,
+                  filePath: "",
+                  message: "",
+                });
+                if (res.ok) {
+                  applyRecPollState(res.recording, res.paused, res.elapsedSec);
+                  applyRecStatusMeta(res);
+                }
+              }}
+              hoverStyle={{ backgroundColor: getTheme().ghostHover }}
+              style={{
+                height: 26,
+                paddingLeft: 8,
+                paddingRight: 8,
+                borderRadius: 6,
+                backgroundColor: getTheme().ghostHover,
+                justifyContent: "center",
+              }}
+            >
+              <Text style={{ color: getTheme().textPrimary, fontSize: 11 }}>{recState().paused ? tr("继续", "Resume") : tr("暂停", "Pause")}</Text>
+            </Button>
 
-              <Button
-                onPress={() => setRecordingAnnotationActive(!recAnnotActive())}
-                tooltip={pixTooltip(tr("切换录制实时标注（本轮笔迹会进入视频）", "Toggle live annotation during recording (strokes are burned into the video)"))}
-                hoverStyle={{ backgroundColor: annotOn ? T.accentSoftBg : T.ghostHover }}
-                style={{
-                  height: 26,
-                  paddingLeft: 8,
-                  paddingRight: 8,
-                  borderRadius: 6,
-                  backgroundColor: annotOn ? T.accentSoftBg : T.ghostHover,
-                  borderWidth: annotOn ? 1 : 0,
-                  borderColor: annotOn ? T.borderActiveViolet : "transparent",
-                  justifyContent: "center",
-                }}
-              >
-                <Text
-                  style={{
-                    color: annotOn ? T.violetTint : T.textPrimary,
-                    fontSize: 11,
-                    fontWeight: annotOn ? "600" : "400",
-                  }}
-                >
-                  {annotOn ? tr("标注中", "Annotating") : tr("标注", "Annotate")}
-                </Text>
-              </Button>
-
-              <Button
-                onPress={() => {
-                  const res = parseJson<RecordStatusResult>(PixWitCore.togglePauseRecording(), {
-                    ok: false,
-                    recording: false,
-                    paused: false,
-                    elapsedSec: 0,
-                    filePath: "",
-                    message: "",
-                  });
-                  if (res.ok) {
-                    applyRecPollState(res.recording, res.paused, res.elapsedSec);
-                    applyRecStatusMeta(res);
-                  }
-                }}
-                hoverStyle={{ backgroundColor: T.ghostHover }}
-                style={{
-                  height: 26,
-                  paddingLeft: 8,
-                  paddingRight: 8,
-                  borderRadius: 6,
-                  backgroundColor: T.ghostHover,
-                  justifyContent: "center",
-                }}
-              >
-                <Text style={{ color: T.textPrimary, fontSize: 11 }}>{recState().paused ? tr("继续", "Resume") : tr("暂停", "Pause")}</Text>
-              </Button>
-
-              <Button
-                onPress={stopActiveRecording}
-                hoverStyle={{ backgroundColor: "#E11D48" }}
-                style={{
-                  height: 26,
-                  paddingLeft: 10,
-                  paddingRight: 10,
-                  borderRadius: 6,
-                  backgroundColor: "#F43F5E",
-                  justifyContent: "center",
-                }}
-              >
-                <Text style={{ color: "#FFFFFF", fontSize: 11, fontWeight: "600" }}>{tr("停止", "Stop")}</Text>
-              </Button>
-            </View>
+            <Button
+              onPress={stopActiveRecording}
+              hoverStyle={{ backgroundColor: "#E11D48" }}
+              style={{
+                height: 26,
+                paddingLeft: 10,
+                paddingRight: 10,
+                borderRadius: 6,
+                backgroundColor: "#F43F5E",
+                justifyContent: "center",
+              }}
+            >
+              <Text style={{ color: "#FFFFFF", fontSize: 11, fontWeight: "600" }}>{tr("停止", "Stop")}</Text>
+            </Button>
           </View>
-        );
-      })()}
+        </View>
+      )}
     </View>
   );
 }
 
-// 4a. 录制红框闪烁层（位于录制选区外侧 5px，点击完全穿透，不污染视频画面）
+// 4a. 录制红框闪烁层（位于录制选区外侧 5px，点击完全穿透，不污染视频画面；持久化节点原地改色）
 function RecordingFrameOverlay() {
   return (
     <View style={{ flex: 1, pointerEvents: "none" }}>
-      {(() => {
-        const on = recFrameBlinkOn();
-        const paused = recState().paused;
-        const rgb = paused ? "245, 158, 11" : "244, 63, 94";
-        return (
-          <View
-            style={{
-              flex: 1,
-              borderWidth: 3,
-              borderRadius: 7,
-              borderColor: `rgba(${rgb}, ${on ? "0.98" : "0.26"})`,
-              backgroundColor: "transparent",
-              pointerEvents: "none",
-            }}
-          />
-        );
-      })()}
+      <View
+        style={{
+          flex: 1,
+          borderWidth: 3,
+          borderRadius: 7,
+          borderColor: `rgba(${recState().paused ? "245, 158, 11" : "244, 63, 94"}, ${recFrameBlinkOn() ? "0.98" : "0.26"})`,
+          backgroundColor: "transparent",
+          pointerEvents: "none",
+        }}
+      />
     </View>
   );
 }
@@ -4804,9 +4919,6 @@ function RecordingAnnotationOverlay() {
     },
   });
 
-  const active = recAnnotActive();
-  const revision = recAnnotRevision();
-  const strokeColor = activeColor();
   return (
     <View
       {...annotPan.panHandlers}
@@ -4827,21 +4939,21 @@ function RecordingAnnotationOverlay() {
       style={{
         flex: 1,
         backgroundColor: "transparent",
-        pointerEvents: active ? "box-only" : "none",
+        pointerEvents: recAnnotActive() ? "box-only" : "none",
       }}
     >
       <View style={{ position: "absolute", left: 0, top: 0, right: 0, bottom: 0, pointerEvents: "none" }}>
         <Canvas
           style={{ flex: 1 }}
           draw={(cx) => {
-            void revision;
+            void recAnnotRevision();
             const strokes = recAnnotStrokes();
             const current = recCurrentStroke();
             cx.clearRect(0, 0, 99999, 99999);
             cx.lineCap = "round";
             cx.lineJoin = "round";
             cx.lineWidth = 5;
-            cx.strokeStyle = strokeColor;
+            cx.strokeStyle = activeColor();
             const all = current.length > 0 ? [...strokes, current] : strokes;
             for (const pts of all) {
               if (pts.length === 0) continue;
@@ -4858,7 +4970,7 @@ function RecordingAnnotationOverlay() {
           }}
         />
       </View>
-      {active ? (
+      {recAnnotActive() ? (
         <View
           style={{
             position: "absolute",
@@ -4933,9 +5045,14 @@ function ScrollFrameOverlay() {
 
 // 5b. 滚动长截图控制条（后台自动监听手动滚屏 + 三重安全自动滚 + 实时拼接尺寸 + 完成贴图/复制）
 function ScrollCaptureBarView() {
+  let finishing = false;
   const completeAndOutput = (asSticky: boolean) => {
+    if (finishing) return;
+    finishing = true;
     stopScrollStatusPoller();
-    const res = parseJson<ScrollCaptureStatus>(PixWitCore.finishScrollCapture(), {
+    // 立即关闭长截图框与悬浮条，消除点击“完成复制/贴图”时的界面卡顿体感
+    closeScrollCaptureWindows(false);
+    const res = parseJson<ScrollCaptureStatus>(PixWitCore.finishScrollCaptureMode(asSticky), {
       ok: false,
       active: false,
       autoRunning: false,
@@ -4947,7 +5064,6 @@ function ScrollCaptureBarView() {
       previewUrl: "",
       message: "完成长截图失败",
     });
-    closeScrollCaptureWindows(false);
     if (!res.ok) {
       statusHint.set(res.message);
       showCapsule();
@@ -4979,18 +5095,36 @@ function ScrollCaptureBarView() {
       }
       statusHint.set(res.message);
     } else {
-      try {
-        const copy = parseJson<CopyResult>(PixWitCore.copyLastCapture(), {
-          ok: false, deduplicated: false, elapsedMs: 0, message: "复制长截图失败",
-        });
-        statusHint.set(copy.ok ? `已复制长截图 ${res.width}×${res.height}` : copy.message);
-      } finally {
-        PixWitCore.clearCaptureBuffers();
-        showCapsule();
-      }
+      statusHint.set(`已复制长截图 ${res.width}×${res.height}`);
+      showCapsule();
     }
   };
 
+  const isHoriz = () => scrollState().direction === "horizontal";
+  const modeTag = () => {
+    const st = scrollState();
+    const h = st.direction === "horizontal";
+    return st.autoRunning
+      ? "自动滚中 · ESC停"
+      : st.reachedEnd
+        ? h
+          ? "已到右边界"
+          : "已到底部"
+        : h
+          ? "横向手动滚自动拼"
+          : "纵向手动滚自动拼";
+  };
+  const selectDirection = (nextDir: "vertical" | "horizontal") => {
+    const st = scrollState();
+    if (st.direction === nextDir) return;
+    const updated = parseJson<ScrollCaptureStatus>(
+      PixWitCore.setScrollDirection(nextDir),
+      { ...st, direction: nextDir },
+    );
+    scrollState.set(updated);
+  };
+
+  // 持久化节点原地更新（不包外层 IIFE），防止 150ms 状态轮询在点击瞬间销毁重建按钮导致吞掉第一次点击
   return (
     <View
       style={{ flex: 1 }}
@@ -5004,116 +5138,136 @@ function ScrollCaptureBarView() {
         }
       }}
     >
-      {(() => {
-        const T = getTheme();
-        const st = scrollState();
-        const modeTag = st.autoRunning ? "自动滚中 · ESC停" : st.reachedEnd ? "已到底部" : "手动滚自动拼";
-        return (
+      <View
+        desktop={{ windowDrag: true }}
+        style={{
+          flex: 1,
+          backgroundColor: getTheme().glassToolbar,
+          borderRadius: 12,
+          borderWidth: 1,
+          borderColor: scrollState().autoRunning ? "#F59E0B" : getTheme().borderActiveViolet,
+          paddingLeft: 10,
+          paddingRight: 10,
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 8,
+        }}
+      >
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 7, flex: 1, minWidth: 0 }}>
           <View
-            desktop={{ windowDrag: true }}
             style={{
-              flex: 1,
-              backgroundColor: T.glassToolbar,
-              borderRadius: 12,
-              borderWidth: 1,
-              borderColor: st.autoRunning ? "#F59E0B" : T.borderActiveViolet,
-              paddingLeft: 10,
-              paddingRight: 10,
               flexDirection: "row",
               alignItems: "center",
-              justifyContent: "space-between",
-              gap: 8,
+              height: 28,
+              padding: 2,
+              borderRadius: 7,
+              backgroundColor: getTheme().bgWell,
+              borderWidth: 1,
+              borderColor: getTheme().borderHairline,
+              gap: 2,
             }}
           >
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 7, flex: 1, minWidth: 0 }}>
-              <Button
-                onPress={() => {
-                  const nextDir = st.direction === "vertical" ? "horizontal" : "vertical";
-                  const updated = parseJson<ScrollCaptureStatus>(
-                    PixWitCore.setScrollDirection(nextDir),
-                    { ...st, direction: nextDir },
-                  );
-                  scrollState.set(updated);
-                }}
-                hoverStyle={{ backgroundColor: T.ghostHover }}
-                style={{
-                  height: 28,
-                  paddingLeft: 8,
-                  paddingRight: 8,
-                  borderRadius: 6,
-                  backgroundColor: T.bgSubtle,
-                  justifyContent: "center",
-                }}
-              >
-                <Text style={{ color: T.violetTint, fontSize: 11, fontWeight: "600" }}>
-                  {st.direction === "vertical" ? "纵向" : "横向"}
-                </Text>
-              </Button>
-              <View style={{ flexDirection: "column", flex: 1, minWidth: 0, gap: 1 }}>
-                <Text
-                  style={{ color: T.textPrimary, fontSize: 11.5, fontWeight: "600", fontVariant: ["tabular-nums"] }}
-                >
-                  {`${st.width}×${st.height} · ${st.framesCount}帧`}
-                </Text>
-                <Text
-                  style={{ color: st.autoRunning ? "#FCD34D" : T.textMuted, fontSize: 10 }}
-                >
-                  {modeTag}
-                </Text>
-              </View>
-            </View>
-
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
-              <Button
-                onPress={toggleAutoScroll}
-                hoverStyle={{ backgroundColor: T.ghostHover }}
-                style={{
-                  height: 28,
-                  paddingLeft: 8,
-                  paddingRight: 8,
-                  borderRadius: 6,
-                  backgroundColor: st.autoRunning ? "rgba(245, 158, 11, 0.28)" : T.bgSubtle,
-                  justifyContent: "center",
-                }}
-              >
-                <Text style={{ color: st.autoRunning ? "#FCD34D" : T.textPrimary, fontSize: 11, fontWeight: st.autoRunning ? "600" : "400" }}>
-                  {st.autoRunning ? "停止滚" : "自动滚"}
-                </Text>
-              </Button>
-              <Button
-                onPress={() => stepScrollFrame(false)}
-                hoverStyle={{ backgroundColor: T.ghostHover }}
-                style={{ height: 28, paddingLeft: 7, paddingRight: 7, borderRadius: 6, backgroundColor: T.bgSubtle, justifyContent: "center" }}
-              >
-                <Text style={{ color: T.textSecondary, fontSize: 11 }}>+1帧</Text>
-              </Button>
-              <Button
-                onPress={() => completeAndOutput(true)}
-                hoverStyle={{ backgroundColor: T.ghostHover }}
-                style={{ height: 28, paddingLeft: 8, paddingRight: 8, borderRadius: 6, backgroundColor: T.accentSoftBg, justifyContent: "center" }}
-              >
-                <Text style={{ color: T.textPrimary, fontSize: 11 }}>贴图</Text>
-              </Button>
-              <Button
-                onPress={() => completeAndOutput(false)}
-                hoverStyle={{ backgroundColor: T.accentHover }}
-                style={{ height: 28, paddingLeft: 9, paddingRight: 9, borderRadius: 6, backgroundColor: T.accentSolid, justifyContent: "center" }}
-              >
-                <Text style={{ color: "#FFFFFF", fontSize: 11, fontWeight: "600" }}>完成复制</Text>
-              </Button>
-              <Button
-                onPress={() => {
-                  closeScrollCaptureWindows(true);
-                }}
-                hoverStyle={{ backgroundColor: T.dangerHover }}
-                style={{ height: 28, paddingLeft: 7, paddingRight: 7, borderRadius: 6, justifyContent: "center" }}
-              >
-                <Text style={{ color: T.dangerText, fontSize: 11 }}>取消</Text>
-              </Button>
-            </View>
+            <Button
+              onPress={() => selectDirection("vertical")}
+              tooltip={pixTooltip("纵向长截图（上下滚动）")}
+              accessibilityLabel="纵向长截图"
+              hoverStyle={{ backgroundColor: !isHoriz() ? getTheme().accentSoftBg : getTheme().ghostHover }}
+              style={{
+                height: 22,
+                paddingLeft: 7,
+                paddingRight: 7,
+                borderRadius: 5,
+                backgroundColor: !isHoriz() ? getTheme().accentSoftBg : "transparent",
+                justifyContent: "center",
+              }}
+            >
+              <Text style={{ color: !isHoriz() ? getTheme().violetTint : getTheme().textSecondary, fontSize: 11, fontWeight: !isHoriz() ? "600" : "400" }}>
+                纵向
+              </Text>
+            </Button>
+            <Button
+              onPress={() => selectDirection("horizontal")}
+              tooltip={pixTooltip("横向长截图（左右滚动 / Shift+滚轮）")}
+              accessibilityLabel="横向长截图"
+              hoverStyle={{ backgroundColor: isHoriz() ? getTheme().accentSoftBg : getTheme().ghostHover }}
+              style={{
+                height: 22,
+                paddingLeft: 7,
+                paddingRight: 7,
+                borderRadius: 5,
+                backgroundColor: isHoriz() ? getTheme().accentSoftBg : "transparent",
+                justifyContent: "center",
+              }}
+            >
+              <Text style={{ color: isHoriz() ? getTheme().violetTint : getTheme().textSecondary, fontSize: 11, fontWeight: isHoriz() ? "600" : "400" }}>
+                横向
+              </Text>
+            </Button>
           </View>
-        );
-      })()}
+          <View style={{ flexDirection: "column", flex: 1, minWidth: 0, gap: 1 }}>
+            <Text
+              style={{ color: getTheme().textPrimary, fontSize: 11.5, fontWeight: "600", fontVariant: ["tabular-nums"] }}
+            >
+              {`${scrollState().width}×${scrollState().height} · ${scrollState().framesCount}帧`}
+            </Text>
+            <Text
+              style={{ color: scrollState().autoRunning ? "#FCD34D" : getTheme().textMuted, fontSize: 10 }}
+            >
+              {modeTag()}
+            </Text>
+          </View>
+        </View>
+
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
+          <Button
+            onPress={toggleAutoScroll}
+            hoverStyle={{ backgroundColor: getTheme().ghostHover }}
+            style={{
+              height: 28,
+              paddingLeft: 8,
+              paddingRight: 8,
+              borderRadius: 6,
+              backgroundColor: scrollState().autoRunning ? "rgba(245, 158, 11, 0.28)" : getTheme().bgSubtle,
+              justifyContent: "center",
+            }}
+          >
+            <Text style={{ color: scrollState().autoRunning ? "#FCD34D" : getTheme().textPrimary, fontSize: 11, fontWeight: scrollState().autoRunning ? "600" : "400" }}>
+              {scrollState().autoRunning ? "停止滚" : "自动滚"}
+            </Text>
+          </Button>
+          <Button
+            onPress={() => stepScrollFrame(false)}
+            hoverStyle={{ backgroundColor: getTheme().ghostHover }}
+            style={{ height: 28, paddingLeft: 7, paddingRight: 7, borderRadius: 6, backgroundColor: getTheme().bgSubtle, justifyContent: "center" }}
+          >
+            <Text style={{ color: getTheme().textSecondary, fontSize: 11 }}>+1帧</Text>
+          </Button>
+          <Button
+            onPress={() => completeAndOutput(true)}
+            hoverStyle={{ backgroundColor: getTheme().ghostHover }}
+            style={{ height: 28, paddingLeft: 8, paddingRight: 8, borderRadius: 6, backgroundColor: getTheme().accentSoftBg, justifyContent: "center" }}
+          >
+            <Text style={{ color: getTheme().textPrimary, fontSize: 11 }}>贴图</Text>
+          </Button>
+          <Button
+            onPress={() => completeAndOutput(false)}
+            hoverStyle={{ backgroundColor: getTheme().accentHover }}
+            style={{ height: 28, paddingLeft: 9, paddingRight: 9, borderRadius: 6, backgroundColor: getTheme().accentSolid, justifyContent: "center" }}
+          >
+            <Text style={{ color: "#FFFFFF", fontSize: 11, fontWeight: "600" }}>完成复制</Text>
+          </Button>
+          <Button
+            onPress={() => {
+              closeScrollCaptureWindows(true);
+            }}
+            hoverStyle={{ backgroundColor: getTheme().dangerHover }}
+            style={{ height: 28, paddingLeft: 7, paddingRight: 7, borderRadius: 6, justifyContent: "center" }}
+          >
+            <Text style={{ color: getTheme().dangerText, fontSize: 11 }}>取消</Text>
+          </Button>
+        </View>
+      </View>
     </View>
   );
 }

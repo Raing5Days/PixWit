@@ -274,9 +274,12 @@
 - **根因**（Issue [#55](https://github.com/Raing5Days/PixWit/issues/55)）：
   1. `app/App.tsx` 的 `overlayBounds` 初值是硬编码 `{1920, 1080}`，浮动布局 `computeFloatingBarLayout` 只拿它当视口；首帧、`onLayout` 未回传、或平台把遮罩窗口开得比显示器更大时，视口就大于真实屏幕，工具条被算到屏幕外；
   2. 打开遮罩前没有用 `findMonitorLogicalBounds()` 得到的显示器逻辑 bounds 预置视口，视口与真实屏幕是两套来源；
-  3. 二级样式条宽度是硬编码估算（`subBarW()` 252/340/420），没有像主工具条那样用 `onLayout` 实测，实际更宽时右缘越出屏幕。
+  3. 二级样式条宽度是硬编码估算（`subBarW()` 252/340/420），没有像主工具条那样用 `onLayout` 实测，实际更宽时右缘越出屏幕；
+  4. **二次回归（`d9f8d57`）**：将 `{showToolbar() ? (...) : null}` 整块包进 `(() => { const T = getTheme(); return (...); })()`，块内读取 `barLayout()`/`selRect()`/`toolbarSize()`/`subBarSize()` 导致选区或布局变化时整棵工具栏子树销毁重建，打断 `onLayout` 实测回传；同时二级条缺少 `maxWidth`/`flexWrap`，热藏复用未重置 `subBarSize`，长截图悬浮条误用主屏 `primary.visibleBounds`。
 - **必须遵守**：
-  - 浮层视口统一走 `resolveOverlayViewport(实测根视图尺寸, 显示器逻辑 bounds)`（两者取交集，单侧缺失退回另一侧），工具条/二级条/OCR 卡片/裁剪换算共用同一个视口函数；
+  - 浮层视口统一走 `resolveOverlayViewport(实测根视图尺寸, 显示器逻辑 bounds)`（两者取交集，单侧缺失退回另一侧），工具条/二级条/OCR 卡片/分辨率标签/拾色器/选区拖拽共用同一个视口函数；
+  - **禁止在包含 `onLayout` 或 `barLayout()` 的浮动工具条外层包响应式 IIFE**；样式属性直接读取 `getTheme().xxx` 以兼顾 C-08 主题热切与节点原地更新；
+  - 主条与二级条均须声明 `maxWidth: Math.max(0, vp().width - 16)` 与 `flexWrap: "wrap"`，热藏复用重置 `subBarSize`；长截图悬浮条按目标显示器 `visibleBounds` 经 `computeScrollBarPosition` 钳制；
   - 打开选区遮罩时立即用显示器逻辑 bounds 预置 `overlayBounds`，不让硬编码分辨率常量参与定位；
   - 浮条与二级条的宽高都来自 `onLayout` 实测；切换标注工具时重置上一个工具的实测宽度，避免跨工具复用；
   - NSH Windows 的 `displays()` 与 `onLayout` 都是 points（`crates/nsh-platform-windows/src/window_state/screens.rs`），物理像素只出现在 `freeze_screen` 的 `originX/Y/width/height`，换算必须显式做（见 C-17）；
@@ -294,6 +297,22 @@
   - 新增原生同步导出时同步检查所有无头测试/混沌桩的返回值语义。
 - **回归防护**：`updates.test.tsx` 6 组用例（含 `focusUpdateWindow` 返回 `false` 时发起请求、返回 `true` 时聚焦已有窗口且不发请求）；`chaos.ts` 保持 `focusUpdateWindow` 桩为 `false`。
 - **证据**：2026-12-27 更新签名配置验证时发现；`focusExistingUpdateWindow` 改为 `async` 并 `await core.focusUpdateWindow()`，`nsh test` 188/188、`nsh-chaos run app --seeds 100` 100/100。关联 C-20、C-26。
+
+### KB-19 长截图拼接必须做零位移/反向滚动拒接、双阶段 2D 校验与运动稳定等待
+
+- **典型现象**：手动长截图时画面出现明显重叠或重复拼接（尤其是文字/界面页面、微幅抖动或手滑回滚时）；横向长截图切换入口不直观、自动滚在 Chrome/VS Code 等应用无反应、且横向拼接容易错位。
+- **根因**（`app/ext/pixwit-native/src/scroll_capture.rs`）：
+  1. 匹配阈值 `MATCH_DIFF_THRESHOLD = 22.0` 对白底黑字 UI 页面过松（背景占比 ~85%，两段无关文字平均 RGB 差值仍低于 22），且缺少近邻像素一致率门槛；
+  2. 缺少 `delta = 0`（零位移）比较与反向滚动检测：局部 hover/光标变化绕过静止帧判定后强行在 `delta >= 4` 中寻找匹配，产生幽灵重复拼接；手动回滚/触控板回弹时在正向位移中误匹配并叠图；
+  3. 手动监控线程单次固定 `sleep(140ms)` 立即抓帧拼接，未判断滚动动画是否已稳定，容易抓到惯性滚动半帧；
+  4. 横向拼接仅运行第一阶段 64-bin 亮度签名，未做第二阶段 2D RGB 精校；且自动横向滚只发 `MOUSEEVENTF_HWHEEL`，大量 Windows 应用需要 `Shift + MOUSEEVENTF_WHEEL` 才响应横向滚动。
+- **必须遵守**：
+  - 纵向与横向拼接共用同一套双阶段严格校验：第一阶段 64-bin 纹理加权签名筛选 Top-12 候选，第二阶段 2D RGB 验证（`MATCH_DIFF_THRESHOLD = 10.0`、小重叠 `<18%` 时 `6.5`、近邻像素一致率 `>= 0.80`）；
+  - 拼接前必须同时评估 `delta = 0` 与反向位移：若最佳正向匹配未显著优于 `delta = 0`（`best_diff >= zero_diff * 0.72`）或反向匹配优于正向匹配，则拒接拼接；
+  - 手动监控线程采用 `100ms` 轮询 + 最多 2 次 `90ms` 运动稳定等待，并在连续滚动不落定超过阈值时用首个移动帧做桥接帧，避免丢重叠或拼入半帧；
+  - 横向自动滚动在原生 `MOUSEEVENTF_HWHEEL` 返回静止帧时自动回退至 `Shift + MOUSEEVENTF_WHEEL`。
+- **回归防护**：Rust 单测 `test_vertical_and_horizontal_reject_reverse_scroll_without_overlap`、`test_static_frame_with_local_ui_change_does_not_phantom_stitch`、`test_horizontal_multi_step_stitch_with_disjoint_rejection`。
+- **证据**：2026-12-28 排查手动长截图重叠与横向长截图补齐；改动位于 `app/ext/pixwit-native/src/scroll_capture.rs`、`app/App.tsx`、`app/windowOptions.ts`。
 
 ## 4. 维护规则
 

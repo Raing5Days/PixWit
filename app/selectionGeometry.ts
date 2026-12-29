@@ -207,33 +207,88 @@ export function computeFloatingBarLayout(
 ): { mainLeft: number; mainTop: number; subLeft: number; subTop: number } {
   const margin = 8;
   const gap = 6;
-  const mainLeft = Math.round(clamp(r.x + r.w - mainBarW, margin, Math.max(margin, maxW - mainBarW - margin)));
-  const subLeft = Math.round(clamp(r.x + r.w - subBarW, margin, Math.max(margin, maxW - subBarW - margin)));
+  const safeMaxW = Math.max(margin * 2 + 1, maxW);
+  const safeMaxH = Math.max(margin * 2 + 1, maxH);
+  const effMainW = Math.min(Math.max(1, mainBarW), Math.max(1, safeMaxW - margin * 2));
+  const effMainH = Math.min(Math.max(1, mainBarH), Math.max(1, safeMaxH - margin * 2));
+  const effSubW = Math.min(Math.max(1, subBarW), Math.max(1, safeMaxW - margin * 2));
+  const effSubH = Math.min(Math.max(1, subBarH), Math.max(1, safeMaxH - margin * 2));
+
+  const mainLeft = Math.round(clamp(r.x + r.w - effMainW, margin, Math.max(margin, safeMaxW - effMainW - margin)));
+  const subLeft = Math.round(clamp(r.x + r.w - effSubW, margin, Math.max(margin, safeMaxW - effSubW - margin)));
+
+  const maxMainTop = Math.max(margin, safeMaxH - effMainH - margin);
+  const maxSubTop = Math.max(margin, safeMaxH - effSubH - margin);
 
   let mainTop: number;
   const belowMainTop = r.y + r.h + 8;
-  const aboveMainTop = r.y - mainBarH - 8;
+  const aboveMainTop = r.y - effMainH - 8;
 
-  if (belowMainTop + mainBarH <= maxH - margin) {
+  if (belowMainTop >= margin && belowMainTop + effMainH <= safeMaxH - margin) {
     mainTop = belowMainTop;
-  } else if (aboveMainTop >= margin) {
+  } else if (aboveMainTop >= margin && aboveMainTop + effMainH <= safeMaxH - margin) {
     mainTop = aboveMainTop;
   } else {
-    mainTop = Math.round(clamp(r.y + r.h - mainBarH - 12, margin, Math.max(margin, maxH - mainBarH - 12)));
+    mainTop = clamp(r.y + r.h - effMainH - 12, margin, Math.max(margin, safeMaxH - effMainH - 12));
   }
+  mainTop = Math.round(clamp(mainTop, margin, maxMainTop));
 
-  let subTop = mainTop + mainBarH + gap;
-  const placedAboveOrInside = mainTop < r.y || mainTop + mainBarH <= r.y + r.h;
-  if (placedAboveOrInside || subTop + subBarH > maxH - margin) {
-    subTop = Math.max(margin, mainTop - subBarH - gap);
+  const belowSubTop = mainTop + effMainH + gap;
+  const aboveSubTop = mainTop - effSubH - gap;
+  const placedAboveOrInside = mainTop < r.y || mainTop + effMainH <= r.y + r.h;
+
+  let subTop: number;
+  if (placedAboveOrInside) {
+    if (aboveSubTop >= margin) {
+      subTop = aboveSubTop;
+    } else if (belowSubTop + effSubH <= safeMaxH - margin) {
+      subTop = belowSubTop;
+    } else {
+      subTop = margin;
+    }
+  } else if (belowSubTop + effSubH <= safeMaxH - margin) {
+    subTop = belowSubTop;
+  } else if (aboveSubTop >= margin) {
+    subTop = aboveSubTop;
+  } else {
+    subTop = maxSubTop;
   }
+  subTop = Math.round(clamp(subTop, margin, maxSubTop));
 
   return {
     mainLeft,
-    mainTop: Math.round(mainTop),
+    mainTop,
     subLeft,
-    subTop: Math.round(subTop),
+    subTop,
   };
+}
+
+export function computeScrollBarPosition(
+  logicalBox: Rect,
+  visibleBounds: { origin: { x: number; y: number }; size: { width: number; height: number } },
+  barW: number,
+  barH: number,
+): { x: number; y: number } {
+  const margin = 12;
+  const minX = visibleBounds.origin.x + margin;
+  const maxX = Math.max(minX, visibleBounds.origin.x + visibleBounds.size.width - barW - margin);
+  const minY = visibleBounds.origin.y + margin;
+  const maxY = Math.max(minY, visibleBounds.origin.y + visibleBounds.size.height - barH - margin);
+
+  const barX = Math.round(clamp(logicalBox.x + (logicalBox.w - barW) / 2, minX, maxX));
+  const belowY = Math.round(logicalBox.y + logicalBox.h + 14);
+  const aboveY = Math.round(logicalBox.y - barH - 14);
+
+  let barY: number;
+  if (belowY >= minY && belowY <= maxY) {
+    barY = belowY;
+  } else if (aboveY >= minY && aboveY <= maxY) {
+    barY = aboveY;
+  } else {
+    barY = clamp(aboveY, minY, maxY);
+  }
+
+  return { x: barX, y: Math.round(clamp(barY, minY, maxY)) };
 }
 
 export function findWindowRectAtPoint(
