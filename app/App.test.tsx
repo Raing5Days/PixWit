@@ -1707,9 +1707,9 @@ test("resolveOverlaySafeArea and computeFloatingBarLayout keep menus clear of Wi
   const safe = resolveOverlaySafeArea({ width: 0, height: 0 }, monBounds, visBottomTaskbar);
   expect(safe).toEqual({ x: 0, y: 0, w: 1280, h: 752 });
 
-  // Regression: selection ending right above the taskbar (y=540, h=204 => bottom=744).
-  // Without safeArea, belowMainTop = 752..794 lands directly inside the taskbar / outside a 752pt client window.
-  const nearBottomSel: Rect = { x: 820, y: 540, w: 450, h: 204 };
+  // With the selection ending at 720, the bar below it spans 728..770:
+  // it fits the full screen (bottom limit 792) but overlaps the taskbar starting at 752.
+  const nearBottomSel: Rect = { x: 820, y: 540, w: 450, h: 180 };
   const unsafeLayout = computeFloatingBarLayout(
     nearBottomSel,
     1280,
@@ -1720,7 +1720,9 @@ test("resolveOverlaySafeArea and computeFloatingBarLayout keep menus clear of Wi
     34,
     true,
   );
-  expect(unsafeLayout.mainTop + DEFAULT_OVERLAY_MAIN_BAR_ESTIMATE.height).toBeGreaterThan(752);
+  const unsafeBottom = unsafeLayout.mainTop + DEFAULT_OVERLAY_MAIN_BAR_ESTIMATE.height;
+  expect(unsafeBottom).toBeGreaterThan(752);
+  expect(unsafeBottom).toBeLessThanOrEqual(800 - 8);
 
   const safeLayout = computeFloatingBarLayout(
     nearBottomSel,

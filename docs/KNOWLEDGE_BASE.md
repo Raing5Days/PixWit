@@ -288,6 +288,7 @@
   - NSH Windows 的 `displays()` 与 `onLayout` 都是 points（`crates/nsh-platform-windows/src/window_state/screens.rs`），物理像素只出现在 `freeze_screen` 的 `originX/Y/width/height`，换算必须显式做（见 C-17）；
   - 诊断日志（`overlay_bar_layout`）必须打印**实际参与定位的有效尺寸**（`effectiveSubBarWidth/Height`：实测优先、未实测退回估算），并在二级条 `onLayout` 实测完成后补打一次点；直接打原始 `subBarSize()` 会输出 0 宽度，落点不受视口约束，日志看起来像"仍在越界"，无法作为验收证据。
 - **回归防护**：`resolveOverlayViewport caps the stale 1920x1080 placeholder by real monitor bounds`、`floating bars stay on screen for a 200% scaled single display (1280x800 points)`（后者含“修复前会越界”的对照断言，避免只测 happy path）。
+  - 任务栏对照用例须让下方工具条能放进整屏但侵入任务栏。例如选区底边为 720，工具条占 728～770，跨过任务栏上沿 752，但未超过整屏下限 792。若选区底边为 744，工具条底边 794 超出下限，不传安全区也会翻到上方，无法验证安全区的作用。
 - **证据**：Issue [#55](https://github.com/Raing5Days/PixWit/issues/55)；本机环境实测 2560×1600 @200%（`HKCU:\Control Panel\Desktop\WindowMetrics\AppliedDPI = 192`，显示器逻辑 bounds 1280×800，`freeze_screen 2560x1600`）；`nsh check` 通过、`nsh test` 180/180；实机落点可用 `%LOCALAPPDATA%\PixWit\viewer_launch.log` 的 `overlay_bar_layout` 行核对（含显示器 bounds、视口、选区、主条与二级条落点）。实机验收：`nsh run` 开发宿主下 `overlay_bar_layout` 共 19 条，全部为 `mon=0,0,1280x800 view=1280x800`；主条右缘最大 `x+w=1272`、下缘最大 `y+h=785`；二级条实测后（`subMeasured=1`）折线 `sub=923,691,349x34`、文字 `sub=882,691,390x34`，右缘均恰好收到 `1272=view-8`，下缘 `725≤792`（可见估算 340 比实测 349 偏窄 9px，实测回传后的二次定位是必要的）；用户目视确认工具条与二级条都不再超出屏幕。
 
 ### KB-18 `nsh test` 原生模块函数桩返回 Promise，同步导出也必须 `await`
