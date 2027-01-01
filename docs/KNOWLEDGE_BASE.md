@@ -35,8 +35,10 @@
 | KB-13 | 只做无头自验或只改代码不更新记录 | 所有桌面可见功能 | 假完成、回归无人知晓、Issue 状态失真 |
 | KB-15 | 混沌测试用放宽探针/oracle 或触发真实副作用来换取"全绿" | `nsh-chaos.toml`、`chaos.ts`、`pixwit-native` 调用 | 无头假通过、真实抓屏/热键被触发、不变量形同虚设 |
 | KB-16 | 平铺类渲染用固定像素步长/固定数量上限，不量测实际绘制尺寸 | 水印平铺、图章、网格标注、GDI 文字 | 大图只铺一角、文字互相重叠、密度随分辨率突变 |
-| KB-17 | 浮层视口用硬编码分辨率常量/估算尺寸，不与显示器和实测尺寸对齐 | 选区工具条、二级样式条、OCR 卡片、裁剪换算 | 工具条跑到屏幕外、右缘被裁、裁剪偏移 |
+| KB-17 | 浮层视口用硬编码分辨率常量/估算尺寸，或热复用覆盖实测尺寸、忽略任务栏 `visibleBounds` | 选区工具条、二级样式条、OCR 卡片、裁剪换算 | 工具条跑到屏幕外、落入任务栏、右缘被裁 |
 | KB-18 | 把 `nsh test` 原生模块函数桩当同步返回值使用 | `updates.ts` 等调用 `PixWitCore` 同步导出的前端代码 | 桩函数返回 Promise（恒真），走错分支且无头测试超时 |
+| KB-19 | 长截图拼接缺少零位移/反向检测与双阶段 2D 校验 | `scroll_capture.rs` 纵/横向长截图 | 静态局部变化幽灵叠图、回滚重复拼接、横向错位 |
+| KB-20 | Win32 `OpenClipboard` 单次零重试 + 选区提交与复制背靠背双写剪贴板 | `lib.rs` 剪贴板写入、`App.tsx` `handleOverlayCopy` | 首次按复制弹 `OpenClipboard failed` 或无反应，需按 2 次 |
 
 ---
 
@@ -276,12 +278,13 @@
   2. 打开遮罩前没有用 `findMonitorLogicalBounds()` 得到的显示器逻辑 bounds 预置视口，视口与真实屏幕是两套来源；
   3. 二级样式条宽度是硬编码估算（`subBarW()` 252/340/420），没有像主工具条那样用 `onLayout` 实测，实际更宽时右缘越出屏幕；
   4. **二次回归（`d9f8d57`）**：将 `{showToolbar() ? (...) : null}` 整块包进 `(() => { const T = getTheme(); return (...); })()`，块内读取 `barLayout()`/`selRect()`/`toolbarSize()`/`subBarSize()` 导致选区或布局变化时整棵工具栏子树销毁重建，打断 `onLayout` 实测回传；同时二级条缺少 `maxWidth`/`flexWrap`，热藏复用未重置 `subBarSize`，长截图悬浮条误用主屏 `primary.visibleBounds`。
+  5. **热复用与工作区残余缺口**：60 秒内热复用（`canReuseWarmed`）用整屏 `mb.size` 覆盖了首次 `onLayout` 实测的客户区尺寸，而 `warmedWin.show()` 不再触发根 `onLayout`；浮条定位未扣除显示器 `visibleBounds`（任务栏区域）；「更多标注」预估宽度 `296` 小于 5 个中文按钮实宽 `~405pt` 且点选子工具未收起更多列表；多屏匹配用左上角 `+12px` 容差会误命中左/上邻屏，OCR 面板按 `340` 钳制小于其 `maxHeight: 440`。
 - **必须遵守**：
-  - 浮层视口统一走 `resolveOverlayViewport(实测根视图尺寸, 显示器逻辑 bounds)`（两者取交集，单侧缺失退回另一侧），工具条/二级条/OCR 卡片/分辨率标签/拾色器/选区拖拽共用同一个视口函数；
+  - 1:1 冻结裁剪视口走 `resolveOverlayViewport(overlayMeasuredBounds, monitorBounds)`，而所有浮动菜单（主工具条、二级条、OCR 面板、拾色放大镜）统一走 `resolveOverlaySafeArea(overlayMeasuredBounds, monitorBounds, monitorVisibleBounds)`（与扣除任务栏后的 `visibleBounds` 取交集）；热复用窗口必须保留 `overlayMeasuredBounds`，仅在新建/销毁窗口时清零；
   - **禁止在包含 `onLayout` 或 `barLayout()` 的浮动工具条外层包响应式 IIFE**；样式属性直接读取 `getTheme().xxx` 以兼顾 C-08 主题热切与节点原地更新；
-  - 主条与二级条均须声明 `maxWidth: Math.max(0, vp().width - 16)` 与 `flexWrap: "wrap"`，热藏复用重置 `subBarSize`；长截图悬浮条按目标显示器 `visibleBounds` 经 `computeScrollBarPosition` 钳制；
-  - 打开选区遮罩时立即用显示器逻辑 bounds 预置 `overlayBounds`，不让硬编码分辨率常量参与定位；
-  - 浮条与二级条的宽高都来自 `onLayout` 实测；切换标注工具时重置上一个工具的实测宽度，避免跨工具复用；
+  - 主条与二级条均须声明 `maxWidth: Math.max(0, safeVp().w - 16)` 与 `flexWrap: "wrap"`，未实测前的预估尺寸必须严格“宁宽勿窄”（`DEFAULT_OVERLAY_MAIN_BAR_ESTIMATE`、`estimateOverlaySubBarWidth`），点选「更多标注」子项后自动收起更多列表；OCR 面板按真实 `maxHeight: 440` 经 `computeOverlayOcrPanelRect` 钳制；
+  - 多屏物理显示器归属通过中心点严格包含匹配（`matchFrozenMonitorDisplay`，禁止左上角 `+12px` 跨屏出血），并向 `createRegionOverlayWindowOptions` 传入目标 `display` ID；
+  - 浮条与二级条的宽高都来自 `onLayout` 实测（主工具条实测尺寸跨热复用保留）；切换标注工具时重置上一个工具的二级条实测宽度，避免跨工具复用；
   - NSH Windows 的 `displays()` 与 `onLayout` 都是 points（`crates/nsh-platform-windows/src/window_state/screens.rs`），物理像素只出现在 `freeze_screen` 的 `originX/Y/width/height`，换算必须显式做（见 C-17）；
   - 诊断日志（`overlay_bar_layout`）必须打印**实际参与定位的有效尺寸**（`effectiveSubBarWidth/Height`：实测优先、未实测退回估算），并在二级条 `onLayout` 实测完成后补打一次点；直接打原始 `subBarSize()` 会输出 0 宽度，落点不受视口约束，日志看起来像"仍在越界"，无法作为验收证据。
 - **回归防护**：`resolveOverlayViewport caps the stale 1920x1080 placeholder by real monitor bounds`、`floating bars stay on screen for a 200% scaled single display (1280x800 points)`（后者含“修复前会越界”的对照断言，避免只测 happy path）。
@@ -313,6 +316,20 @@
   - 横向自动滚动在原生 `MOUSEEVENTF_HWHEEL` 返回静止帧时自动回退至 `Shift + MOUSEEVENTF_WHEEL`。
 - **回归防护**：Rust 单测 `test_vertical_and_horizontal_reject_reverse_scroll_without_overlap`、`test_static_frame_with_local_ui_change_does_not_phantom_stitch`、`test_horizontal_multi_step_stitch_with_disjoint_rejection`。
 - **证据**：2026-12-28 排查手动长截图重叠与横向长截图补齐；改动位于 `app/ext/pixwit-native/src/scroll_capture.rs`、`app/App.tsx`、`app/windowOptions.ts`。
+
+### KB-20 Win32 剪贴板退避重试与选区单次复制事务
+
+- **典型现象**：框选截图后点击「复制」（或按 `Enter` / `Ctrl+C`）偶发需要按 2 次；第一次要么底部闪出 `OpenClipboard failed` 气泡且遮罩不关闭，要么完全无反应、第二次按才关闭并多存一张重复历史截图。
+- **根因**：
+  1. `PreparedClipboardDib::commit_format` 与 `read_clipboard_image_or_text` 单次裸调 `OpenClipboard(null_mut())` 零重试；Windows 11 `ClipboardSvc`/`cbdhsvc`、`TextInputHost` 或手机剪贴板同步工具收到 `WM_CLIPBOARDUPDATE` 时会短暂持锁数毫秒；
+  2. 未标注新选区点「复制」时，`handleOverlayCopy` 先调 `ensureRegionCommitted -> captureRegion`（`auto_copy_on_capture=true` 时先写一次 `CF_DIB` 并唤醒系统剪贴板监听），微秒级后又紧接着调 `copyLastCapture`；一旦监听进程合成格式递增了 `GetClipboardSequenceNumber()` 或持锁未放，第二次 `OpenClipboard` 即撞锁报 `OpenClipboard failed`；
+  3. `commit_capture_to_state_ex` 在自动复制撞锁时将 `CaptureResult.ok` 误置为 `false` 且 `modified=false`，导致 `ensureRegionCommitted` 静默返回 `false`（无 Toast）并迫使用户二次点击；此外热复用遮罩隐藏时卸载了此前被聚焦的工具栏 `<Button>`，下次唤醒未重新 `.focus()` 根节点。
+- **必须遵守**：
+  - Win32 剪贴板读写统一走带有限退避重试的 `open_clipboard_with_retry`（空闲态首次即成功零延迟；争用时短暂退避重试，耗尽后返回中文可读提示）；
+  - `capture_region` 的像素裁剪成功即返回 `ok: true`，通过 `clipboardCopied` 独立汇报自动复制结果；自动复制失败时必须保持 `modified = true` 以便后续显式复制补写；
+  - 前端 `handleOverlayCopy` 通过 `resolveOverlayCopyAction` 判定：未提交新选区若在本次 `captureRegion` 中已成功写入剪贴板，直接完成并关闭遮罩，禁止背靠背二次调用 `copyLastCapture`；
+  - `RegionSelectorOverlay` 根 `<View focusable>` 绑定 `ViewRef`，在冷开、热复用唤醒、框选释放与子模式退回时主动恢复根焦点。
+- **回归防护**：Rust 单测 `test_retry_clipboard_open_recovers_from_transient_lock_with_zero_overhead_when_free`、`test_resolve_auto_copy_outcome_preserves_region_commit_and_marks_dirty_on_contention`；前端单测 `resolveOverlayCopyAction avoids redundant back-to-back OpenClipboard when captureRegion already copied`。
 
 ## 4. 维护规则
 

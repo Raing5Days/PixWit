@@ -1,5 +1,5 @@
 import { clearTimer, createWindowOwner } from "./lifecycle";
-import { Canvas, Image, mount, Notifications, PanResponder, Scroll, signal, Text, View, type ViewRef } from "nsh";
+import { Canvas, Image, mount, Notifications, PanResponder, Scroll, signal, Storage, Text, View, type ViewRef } from "nsh";
 import { Button, Input } from "nsh/base";
 import { pixTooltip } from "./PixTooltip";
 import {
@@ -7,11 +7,27 @@ import {
   displays,
   GlobalShortcut,
   isAvailable,
+  Menu,
   Tray,
   Window,
+  type MenuItem,
   type WindowOptions,
   type WindowRef,
 } from "nsh/desktop";
+import {
+  createDelayedCaptureState,
+  delayedCaptureActionLabel,
+  IDLE_DELAYED_CAPTURE_STATE,
+  tickDelayedCaptureState,
+  type DelayedCaptureAction,
+  type DelayedCaptureSeconds,
+} from "./delayedCaptureLogic";
+import {
+  clearNotificationTargets,
+  registerNotificationTarget,
+  resolveNotificationTarget,
+  type NotificationTargetAction,
+} from "./notificationLogic";
 import { PixWitCore } from "pixwit-native";
 
 import areaIcon from "./assets/icons/area_screenshot.svg";
@@ -45,8 +61,11 @@ import {
   computeArrowWings,
   computeCroppedStickySize,
   computeFloatingBarLayout,
+  computeOverlayOcrPanelRect,
   computeScrollBarPosition,
   computeStickyDragOrigin,
+  DEFAULT_OVERLAY_MAIN_BAR_ESTIMATE,
+  estimateOverlaySubBarWidth,
   extractImagePathFromArgs,
   findDetectedWindowAtPoint,
   findWindowRectAtPoint,
@@ -54,7 +73,10 @@ import {
   getSelectionHandles,
   hitTestSelection,
   mapStickyCropToPixels,
+  matchFrozenMonitorDisplay,
   pickControlHoverRect,
+  resolveOverlayCopyAction,
+  resolveOverlaySafeArea,
   resolveOverlayViewport,
   sameControlHover,
   shouldRefreshControlProbe,
@@ -76,6 +98,7 @@ import {
 } from "./captureShortcut";
 import { activeLocale, normalizeLocale, t, tr } from "./i18n";
 import {
+  createDelayedCaptureCountdownWindowOptions,
   createMainCapsuleWindowOptions,
   createRecordingAnnotationWindowOptions,
   createRecordingBarWindowOptions,
@@ -164,6 +187,7 @@ interface CaptureResult {
   previewUrl: string;
   captureMs: number;
   clipboardMs: number;
+  clipboardCopied?: boolean;
   error?: string | null;
 }
 
@@ -329,6 +353,159 @@ const activeTool = signal<ToolId>("none");
 const moreToolsOpen = signal<boolean>(false);
 const activeColor = signal<string>("#EF4444");
 const activeThickness = signal<number>(5);
+const ANNOT_STYLE_STORAGE_KEY = "pixwit.annotStyle.v1";
+
+function persistAnnotationStyle(color: string, thickness: number) {
+  try {
+    void Storage.setItem(ANNOT_STYLE_STORAGE_KEY, JSON.stringify({ color, thickness })).catch(() => {});
+  } catch {
+    // Storage persistence is best-effort.
+  }
+}
+
+function setAnnotationColor(hex: string) {
+  activeColor.set(hex);
+  persistAnnotationStyle(hex, activeThickness());
+}
+
+function setAnnotationThickness(value: number) {
+  activeThickness.set(value);
+  persistAnnotationStyle(activeColor(), value);
+}
+
+function restoreAnnotationStyle() {
+  try {
+    void Storage.getItem(ANNOT_STYLE_STORAGE_KEY)
+      .then((raw) => {
+        if (!raw) return;
+        const parsed = JSON.parse(raw) as { color?: unknown; thickness?: unknown };
+        if (typeof parsed.color === "string" && /^#[0-9a-fA-F]{6}$/.test(parsed.color)) {
+          activeColor.set(parsed.color);
+        }
+        if (typeof parsed.thickness === "number" && Number.isFinite(parsed.thickness) && parsed.thickness >= 1 && parsed.thickness <= 24) {
+          activeThickness.set(parsed.thickness);
+        }
+      })
+      .catch(() => {});
+  } catch {
+    // Ignore storage read failures in headless mode.
+  }
+}
+
+const delayedCaptureState = signal(IDLE_DELAYED_CAPTURE_STATE);
+let delayedCaptureTimer: number | undefined;
+let delayedCaptureFireTimer: number | undefined;
+let notificationPressUnsubscribe: (() => void) | null = null;
+
+function cancelDelayedCapture() {
+  if (delayedCaptureTimer !== undefined) {
+    clearInterval(delayedCaptureTimer);
+    delayedCaptureTimer = undefined;
+  }
+  if (delayedCaptureFireTimer !== undefined) {
+    clearTimeout(delayedCaptureFireTimer);
+    delayedCaptureFireTimer = undefined;
+  }
+  delayedCaptureState.set(IDLE_DELAYED_CAPTURE_STATE);
+  if (isAvailable) {
+    Window.get("delay-countdown")?.close();
+  }
+}
+
+function DelayedCaptureCountdownView() {
+  return (
+    <View
+      focusable
+      onKeyDown={(e) => {
+        if (e.key === "Escape") {
+          cancelDelayedCapture();
+        }
+      }}
+      style={{ flex: 1, alignItems: "center", justifyContent: "center", padding: 8 }}
+    >
+      {(() => {
+        const T = getTheme();
+        const st = delayedCaptureState();
+        const zh = activeLocale() === "zh-CN";
+        return (
+          <View
+            style={{
+              width: 210,
+              paddingHorizontal: 18,
+              paddingVertical: 14,
+              borderRadius: 16,
+              borderCurve: "continuous",
+              backgroundColor: T.glassSurface,
+              borderWidth: 1,
+              borderColor: T.borderViolet,
+              alignItems: "center",
+              gap: 6,
+            }}
+          >
+            <Text style={{ color: T.textSecondary, fontSize: 12 }}>
+              {delayedCaptureActionLabel(st.action, zh)}
+            </Text>
+            <Text style={{ color: T.violetTint, fontSize: 38, fontWeight: "700" }}>
+              {st.remainingSec}
+            </Text>
+            <Button
+              onPress={cancelDelayedCapture}
+              hoverStyle={{ backgroundColor: T.ghostHover }}
+              style={{
+                paddingHorizontal: 12,
+                paddingVertical: 4,
+                borderRadius: 999,
+                backgroundColor: T.bgSubtle,
+                borderWidth: 1,
+                borderColor: T.borderHairline,
+              }}
+            >
+              <Text style={{ color: T.textPrimary, fontSize: 11 }}>
+                {tr("取消 (Esc)", "Cancel (Esc)")}
+              </Text>
+            </Button>
+          </View>
+        );
+      })()}
+    </View>
+  );
+}
+
+function startDelayedCapture(delaySec: DelayedCaptureSeconds, action: DelayedCaptureAction) {
+  if (!isAvailable) return;
+  cancelDelayedCapture();
+  delayedCaptureState.set(createDelayedCaptureState(delaySec, action));
+  const win = openWindowSafely(
+    DelayedCaptureCountdownView,
+    createDelayedCaptureCountdownWindowOptions(),
+    "延时倒计时窗口打开失败",
+  );
+  if (!win) {
+    delayedCaptureState.set(IDLE_DELAYED_CAPTURE_STATE);
+    return;
+  }
+  delayedCaptureTimer = setInterval(() => {
+    const { next, fireAction } = tickDelayedCaptureState(delayedCaptureState());
+    delayedCaptureState.set(next);
+    if (fireAction) {
+      if (delayedCaptureTimer !== undefined) {
+        clearInterval(delayedCaptureTimer);
+        delayedCaptureTimer = undefined;
+      }
+      Window.get("delay-countdown")?.close();
+      delayedCaptureFireTimer = setTimeout(() => {
+        delayedCaptureFireTimer = undefined;
+        if (fireAction === "fullscreen") {
+          startCaptureFlow(true);
+        } else if (fireAction === "record_cursor") {
+          startFullscreenRecording("cursor");
+        } else {
+          startCaptureFlow(false);
+        }
+      }, 80);
+    }
+  }, 1000);
+}
 const annotationText = signal<string>("PixWit 标注");
 const textFontSize = signal<number>(26);
 
@@ -343,19 +520,30 @@ const detectedWindows = signal<DetectedWindow[]>([]);
 const hoverWindowRect = signal<Rect | null>(null);
 const hoverControlHover = signal<UiControlHover | null>(null);
 const selRect = signal<Rect>({ x: 0, y: 0, w: 0, h: 0 });
-const overlayBounds = signal<{ width: number; height: number }>({ width: 1920, height: 1080 });
-/** 冻结画面来源显示器的逻辑 bounds（points）。作为浮动工具条收敛的硬上界，
- * 避免只信 `overlayBounds`（初值 1920×1080、布局未回传或窗口超出显示器时都会偏大）。 */
+/** 选区遮罩根视图经 `onLayout` 实测的逻辑尺寸（未实测时为 0×0，热复用期间保留不重置）。 */
+const overlayMeasuredBounds = signal<{ width: number; height: number }>({ width: 0, height: 0 });
+/** 冻结画面来源显示器的逻辑 bounds（points）。 */
 const overlayMonitorBounds = signal<{ x: number; y: number; width: number; height: number }>({
   x: 0,
   y: 0,
   width: 0,
   height: 0,
 });
+/** 冻结画面来源显示器扣除任务栏/停靠栏后的逻辑 visibleBounds（points），用于浮动菜单安全区收敛。 */
+const overlayMonitorVisibleBounds = signal<{ x: number; y: number; width: number; height: number }>({
+  x: 0,
+  y: 0,
+  width: 0,
+  height: 0,
+});
 const overlayScreenOrigin = signal<{ x: number; y: number }>({ x: 0, y: 0 });
+/** 主工具条经 `onLayout` 实测的尺寸（跨热复用会话保留，语言切换时按新实测覆盖）。 */
+const toolbarMeasuredSize = signal<{ width: number; height: number }>({ width: 0, height: 0 });
 /** 二级样式条的实测尺寸（`onLayout`），供浮动布局收敛使用。 */
 const subBarSize = signal<{ width: number; height: number }>({ width: 0, height: 34 });
 const regionCommitted = signal<boolean>(false);
+let lastRegionAutoCopied = false;
+let overlayCopyInFlight = false;
 
 const dragMode = signal<DragMode>("none");
 const dragOrigin = signal<{ x: number; y: number }>({ x: 0, y: 0 });
@@ -440,10 +628,21 @@ let recFrameBlinkTimer: number | undefined;
 let scrollStatusPollTimer: number | undefined;
 let toastTimer: number | undefined;
 const overlayWindow = createWindowOwner<WindowRef>();
+let overlayRootRef: ViewRef | null = null;
 let overlayVisible = false;
+let warmedOverlayDisplayId = "";
 let warmedOverlayBounds: { x: number; y: number; width: number; height: number } | null = null;
 let overlayIdleDestroyTimer: number | undefined;
 const OVERLAY_IDLE_DESTROY_MS = 60_000;
+
+function focusOverlayRoot() {
+  overlayRootRef?.focus();
+  setTimeout(() => {
+    if (isOverlayActive() && activeTool() !== "text" && activeTool() !== "watermark") {
+      overlayRootRef?.focus();
+    }
+  }, 16);
+}
 function isOverlayActive(): boolean {
   return overlayVisible && overlayWindow.current() !== null;
 }
@@ -690,7 +889,7 @@ function pollControlProbe() {
     }
     const winRect = hoverWindowRect();
     if (!winRect) return;
-    const curOb = overlayBounds();
+    const curOb = overlayViewport();
     const probe = res.result;
     const picked = probe.ok
       ? pickControlHoverRect(
@@ -746,40 +945,36 @@ function showCapsule(force = false) {
   }
 }
 
-function findMonitorLogicalBounds(physX: number, physY: number, physW: number, physH: number) {
+function findFrozenOverlayMonitor(physX: number, physY: number, physW: number, physH: number) {
   const list = isAvailable ? displays() : [];
-  if (list.length === 0) {
-    return { origin: { x: physX, y: physY }, size: { width: physW, height: physH } };
-  }
-  const cx = physX + physW * 0.5;
-  const cy = physY + physH * 0.5;
-  let best = list.find((d) => d.primary) ?? list[0];
-  let bestDist = Number.POSITIVE_INFINITY;
-
-  for (const d of list) {
-    const sf = d.scaleFactor || 1;
-    const bx = d.bounds.origin.x * sf;
-    const by = d.bounds.origin.y * sf;
-    const bw = d.bounds.size.width * sf;
-    const bh = d.bounds.size.height * sf;
-    const inside = physX >= bx - 12 && physX < bx + bw + 12 && physY >= by - 12 && physY < by + bh + 12;
-    const dcx = bx + bw * 0.5;
-    const dcy = by + bh * 0.5;
-    const dist = Math.hypot(cx - dcx, cy - dcy) - (inside ? 1_000_000 : 0);
-    if (dist < bestDist) {
-      bestDist = dist;
-      best = d;
-    }
-  }
-  return best.bounds;
+  return matchFrozenMonitorDisplay(list, physX, physY, physW, physH);
 }
 
-/** 选区遮罩内所有浮层（标注工具条、二级样式条、OCR 卡片、裁剪换算）共用的视口。 */
+/** 选区遮罩 1:1 冻结画布与像素裁剪换算视口（实测根视图尺寸 ∩ 显示器完整逻辑 bounds）。 */
 function overlayViewport(): { width: number; height: number } {
-  return resolveOverlayViewport(overlayBounds(), {
+  return resolveOverlayViewport(overlayMeasuredBounds(), {
     width: overlayMonitorBounds().width,
     height: overlayMonitorBounds().height,
   });
+}
+
+/** 选区遮罩内所有浮动菜单（主工具条、二级样式条、OCR 面板、拾色放大镜）的安全可用区（扣除任务栏/停靠栏）。 */
+function overlaySafeArea(): Rect {
+  const mon = overlayMonitorBounds();
+  const vis = overlayMonitorVisibleBounds();
+  return resolveOverlaySafeArea(
+    overlayMeasuredBounds(),
+    { origin: { x: mon.x, y: mon.y }, size: { width: mon.width, height: mon.height } },
+    { origin: { x: vis.x, y: vis.y }, size: { width: vis.width, height: vis.height } },
+  );
+}
+
+function effectiveMainBarSize(): { width: number; height: number } {
+  const measured = toolbarMeasuredSize();
+  return {
+    width: measured.width > 0 ? measured.width : DEFAULT_OVERLAY_MAIN_BAR_ESTIMATE.width,
+    height: measured.height > 0 ? measured.height : DEFAULT_OVERLAY_MAIN_BAR_ESTIMATE.height,
+  };
 }
 
 function resetSubBarMeasure() {
@@ -789,21 +984,10 @@ function resetSubBarMeasure() {
   }
 }
 
-/**
- * 二级样式条在 `onLayout` 实测完成之前的宽度估算（宁可略宽，不可偏窄）。
- * 渲染与诊断日志共用同一份估算，保证日志反映的是真正用于定位的尺寸。
- */
-function estimateSubBarWidth(tool: ToolId, showMore: boolean) {
-  if (showMore && tool === "none") return 296;
-  if (tool === "text" || tool === "watermark") return 420;
-  if (tool === "polyline") return 340;
-  return 252;
-}
-
-/** 定位用的二级条宽度：优先实测，未实测时退回估算。 */
+/** 定位用的二级条宽度：优先实测，未实测时退回保守上界估算（宁宽勿窄）。 */
 function effectiveSubBarWidth() {
   const measured = subBarSize().width;
-  return measured > 0 ? measured : estimateSubBarWidth(activeTool(), moreToolsOpen());
+  return measured > 0 ? measured : estimateOverlaySubBarWidth(activeTool(), moreToolsOpen());
 }
 
 /** 定位用的二级条高度：优先实测，未实测时退回 34。 */
@@ -820,6 +1004,7 @@ function effectiveSubBarHeight() {
 function logOverlayBarLayout(barSize: { width: number; height: number }) {
   try {
     const view = overlayViewport();
+    const safe = overlaySafeArea();
     const mon = overlayMonitorBounds();
     const sel = selRect();
     const subW = effectiveSubBarWidth();
@@ -832,10 +1017,11 @@ function logOverlayBarLayout(barSize: { width: number; height: number }) {
       barSize.height,
       subW,
       subH,
-      activeTool() !== "none",
+      activeTool() !== "none" || moreToolsOpen(),
+      safe,
     );
     PixWitCore.logViewerEvent(
-      `overlay_bar_layout mon=${Math.round(mon.x)},${Math.round(mon.y)},${Math.round(mon.width)}x${Math.round(mon.height)} view=${Math.round(view.width)}x${Math.round(view.height)} sel=${Math.round(sel.x)},${Math.round(sel.y)},${Math.round(sel.w)}x${Math.round(sel.h)} bar=${layout.mainLeft},${layout.mainTop},${Math.round(barSize.width)}x${Math.round(barSize.height)} sub=${layout.subLeft},${layout.subTop},${Math.round(subW)}x${Math.round(subH)} subMeasured=${subBarSize().width > 0 ? 1 : 0}`,
+      `overlay_bar_layout mon=${Math.round(mon.x)},${Math.round(mon.y)},${Math.round(mon.width)}x${Math.round(mon.height)} view=${Math.round(view.width)}x${Math.round(view.height)} safe=${Math.round(safe.x)},${Math.round(safe.y)},${Math.round(safe.w)}x${Math.round(safe.h)} sel=${Math.round(sel.x)},${Math.round(sel.y)},${Math.round(sel.w)}x${Math.round(sel.h)} bar=${layout.mainLeft},${layout.mainTop},${Math.round(barSize.width)}x${Math.round(barSize.height)} sub=${layout.subLeft},${layout.subTop},${Math.round(subW)}x${Math.round(subH)} subMeasured=${subBarSize().width > 0 ? 1 : 0}`,
     );
   } catch {
     // 日志失败不得影响遮罩交互
@@ -919,6 +1105,7 @@ function clearOverlayFrontendState() {
   dragMode.set("none");
   isAnnotDragging.set(false);
   regionCommitted.set(false);
+  lastRegionAutoCopied = false;
   activeTool.set("none");
   moreToolsOpen.set(false);
   undoDepth.set(0);
@@ -965,7 +1152,10 @@ function closeOverlaySilently(restoreCapsule: boolean, keepLastCapture = false, 
   else PixWitCore.clearCaptureBuffers();
   const existingWin = overlayWindow.current();
   if (destroyWindow || !isAvailable || !existingWin) {
+    overlayRootRef = null;
+    warmedOverlayDisplayId = "";
     warmedOverlayBounds = null;
+    overlayMeasuredBounds.set({ width: 0, height: 0 });
     overlayWindow.close();
   } else {
     // Warm-hide for fast re-trigger; auto-destroy after 60s idle to avoid retaining native surfaces.
@@ -973,7 +1163,10 @@ function closeOverlaySilently(restoreCapsule: boolean, keepLastCapture = false, 
     overlayIdleDestroyTimer = setTimeout(() => {
       overlayIdleDestroyTimer = undefined;
       if (!overlayVisible) {
+        overlayRootRef = null;
+        warmedOverlayDisplayId = "";
         warmedOverlayBounds = null;
+        overlayMeasuredBounds.set({ width: 0, height: 0 });
         overlayWindow.close();
       }
     }, OVERLAY_IDLE_DESTROY_MS);
@@ -1030,6 +1223,7 @@ function executeFreezeAndOpenOverlay(preselectFullScreen = false) {
   moreToolsOpen.set(false);
   resetSubBarMeasure();
   regionCommitted.set(false);
+  lastRegionAutoCopied = false;
   annotatedUrl.set("");
   clearOverlayOcrState();
   undoDepth.set(0);
@@ -1040,23 +1234,25 @@ function executeFreezeAndOpenOverlay(preselectFullScreen = false) {
   dragMode.set("none");
   isAnnotDragging.set(false);
 
-  const mb = findMonitorLogicalBounds(res.originX, res.originY, res.width, res.height);
+  const matchedMon = findFrozenOverlayMonitor(res.originX, res.originY, res.width, res.height);
+  const mb = matchedMon.bounds;
+  const vb = matchedMon.visibleBounds;
 
-  // 视口先按显示器逻辑 bounds 预置：首帧/布局未回传时工具条不再用 1920×1080 兜底常量定位。
   overlayMonitorBounds.set({
     x: mb.origin.x,
     y: mb.origin.y,
     width: mb.size.width,
     height: mb.size.height,
   });
-  overlayBounds.set({ width: mb.size.width, height: mb.size.height });
+  overlayMonitorVisibleBounds.set({
+    x: vb.origin.x,
+    y: vb.origin.y,
+    width: vb.size.width,
+    height: vb.size.height,
+  });
 
-  if (preselectFullScreen) {
-    selRect.set({ x: 0, y: 0, w: mb.size.width, h: mb.size.height });
-    overlayStage.set("selected");
-  } else {
-    selRect.set({ x: 0, y: 0, w: 0, h: 0 });
-    overlayStage.set("idle");
+  if (!isAvailable) {
+    overlayMeasuredBounds.set({ width: mb.size.width, height: mb.size.height });
   }
 
   if (isAvailable) {
@@ -1070,15 +1266,33 @@ function executeFreezeAndOpenOverlay(preselectFullScreen = false) {
     const canReuseWarmed =
       warmedWin !== null &&
       warmedOverlayBounds !== null &&
+      warmedOverlayDisplayId === matchedMon.id &&
       warmedOverlayBounds.x === targetBounds.x &&
       warmedOverlayBounds.y === targetBounds.y &&
       warmedOverlayBounds.width === targetBounds.width &&
       warmedOverlayBounds.height === targetBounds.height;
     if (canReuseWarmed && warmedWin) {
+      // 保留热复用窗口已实测的 overlayMeasuredBounds，禁止用整屏 mb.size 覆盖（否则 show() 不重跑 onLayout 会丢失真实客户区尺寸）。
+      if (overlayMeasuredBounds().width <= 0 || overlayMeasuredBounds().height <= 0) {
+        const liveSize = warmedWin.state()?.bounds.size;
+        if (liveSize && liveSize.width > 0 && liveSize.height > 0) {
+          overlayMeasuredBounds.set({ width: liveSize.width, height: liveSize.height });
+        }
+      }
+      const curVp = overlayViewport();
+      if (preselectFullScreen) {
+        selRect.set({ x: 0, y: 0, w: curVp.width, h: curVp.height });
+        overlayStage.set("selected");
+      } else {
+        selRect.set({ x: 0, y: 0, w: 0, h: 0 });
+        overlayStage.set("idle");
+      }
       overlayVisible = true;
-      overlayScreenOrigin.set({ x: mb.origin.x, y: mb.origin.y });
+      const liveOrigin = warmedWin.state()?.bounds.origin;
+      overlayScreenOrigin.set(liveOrigin ?? { x: mb.origin.x, y: mb.origin.y });
       warmedWin.show();
       warmedWin.focus();
+      focusOverlayRoot();
       altWOpenEndTs = Date.now();
       altWLayoutLogged = true;
       PixWitCore.logViewerEvent(
@@ -1086,14 +1300,26 @@ function executeFreezeAndOpenOverlay(preselectFullScreen = false) {
       );
     } else {
       if (warmedWin) {
+        overlayRootRef = null;
+        warmedOverlayDisplayId = "";
         warmedOverlayBounds = null;
         overlayWindow.close();
+      }
+      // 新开窗口前清零旧实测值，首帧由 resolveOverlayViewport 回退到显示器逻辑尺寸，onLayout 回传后收敛为交集。
+      overlayMeasuredBounds.set({ width: 0, height: 0 });
+      if (preselectFullScreen) {
+        selRect.set({ x: 0, y: 0, w: mb.size.width, h: mb.size.height });
+        overlayStage.set("selected");
+      } else {
+        selRect.set({ x: 0, y: 0, w: 0, h: 0 });
+        overlayStage.set("idle");
       }
       const overlayOpts = createRegionOverlayWindowOptions(
         mb.origin.x,
         mb.origin.y,
         mb.size.width,
         mb.size.height,
+        matchedMon.id,
       );
       const overlayWin = openWindowSafely(
         RegionSelectorOverlay,
@@ -1103,20 +1329,30 @@ function executeFreezeAndOpenOverlay(preselectFullScreen = false) {
       if (overlayWin) {
         altWOpenEndTs = Date.now();
         overlayVisible = true;
+        warmedOverlayDisplayId = matchedMon.id;
         warmedOverlayBounds = targetBounds;
         overlayScreenOrigin.set({ x: mb.origin.x, y: mb.origin.y });
         overlayWindow.bind(overlayWin, () => {
           overlayVisible = false;
+          overlayRootRef = null;
+          warmedOverlayDisplayId = "";
           warmedOverlayBounds = null;
           overlayIdleDestroyTimer = clearTimer(overlayIdleDestroyTimer, clearTimeout);
           statusHint.set("已取消");
           closeOverlaySilently(true, false, true);
         });
         overlayWin.focus();
+        focusOverlayRoot();
       } else {
         closeOverlaySilently(true, false, true);
       }
     }
+  } else if (preselectFullScreen) {
+    selRect.set({ x: 0, y: 0, w: mb.size.width, h: mb.size.height });
+    overlayStage.set("selected");
+  } else {
+    selRect.set({ x: 0, y: 0, w: 0, h: 0 });
+    overlayStage.set("idle");
   }
 }
 
@@ -1162,6 +1398,7 @@ function ensureRegionCommitted(): boolean {
     previewUrl: "",
     captureMs: 0,
     clipboardMs: 0,
+    clipboardCopied: false,
     error: "区域裁剪失败",
   });
   if (!res.ok) {
@@ -1173,6 +1410,7 @@ function ensureRegionCommitted(): boolean {
   imgHeight.set(res.height);
   annotatedUrl.set(res.previewUrl);
   regionCommitted.set(true);
+  lastRegionAutoCopied = Boolean(res.clipboardCopied);
   undoDepth.set(0);
   return true;
 }
@@ -1186,14 +1424,15 @@ function handleToggleTool(tool: ToolId) {
   resetSubBarMeasure();
   if (activeTool() === tool) {
     activeTool.set("none");
+    focusOverlayRoot();
     return;
   }
   if (!ensureRegionCommitted()) {
+    showToast(statusHint() || "区域裁剪失败");
     return;
   }
-  if (!isMoreTool(tool)) {
-    moreToolsOpen.set(false);
-  }
+  // 选中任意工具（包括“更多标注”子项）后自动收起更多列表以控制二级条宽度；⋯ 按钮仍通过 isMoreTool 保持高亮。
+  moreToolsOpen.set(false);
   activeTool.set(tool);
 }
 
@@ -1223,6 +1462,7 @@ function commitPolyline() {
     { ok: false, previewUrl: "", undoDepth: 0, elapsedMs: 0, message: "折线标注失败" },
   );
   if (res.ok) {
+    lastRegionAutoCopied = false;
     annotatedUrl.set(res.previewUrl);
     undoDepth.set(res.undoDepth);
     statusHint.set(res.message);
@@ -1238,6 +1478,7 @@ function applyWatermarkNow() {
     { ok: false, previewUrl: "", undoDepth: 0, elapsedMs: 0, message: "水印失败" },
   );
   if (res.ok) {
+    lastRegionAutoCopied = false;
     annotatedUrl.set(res.previewUrl);
     undoDepth.set(res.undoDepth);
     statusHint.set(res.message);
@@ -1255,6 +1496,7 @@ function handleUndo() {
     message: "撤销失败",
   });
   if (res.ok) {
+    lastRegionAutoCopied = false;
     annotatedUrl.set(res.previewUrl);
     undoDepth.set(res.undoDepth);
     statusHint.set("已撤销");
@@ -1264,21 +1506,37 @@ function handleUndo() {
 }
 
 function handleOverlayCopy() {
-  if (!ensureRegionCommitted()) {
-    return;
+  if (overlayCopyInFlight) return;
+  overlayCopyInFlight = true;
+  try {
+    const wasCommitted = regionCommitted();
+    const commitOk = ensureRegionCommitted();
+    const copyAction = resolveOverlayCopyAction(wasCommitted, commitOk, lastRegionAutoCopied);
+    if (copyAction === "abort_with_toast") {
+      showToast(statusHint() || "区域裁剪失败");
+      return;
+    }
+    // 未标注新选区在 captureRegion 阶段已成功写入剪贴板时直接完成，避免微秒级二次 OpenClipboard 与系统 ClipboardSvc 撞锁。
+    if (copyAction === "complete_from_region_commit") {
+      showToast("已复制到剪贴板");
+      closeOverlaySilently(true);
+      return;
+    }
+    const res = parseJson<CopyResult>(PixWitCore.copyLastCapture(), {
+      ok: false,
+      deduplicated: false,
+      elapsedMs: 0,
+      message: "复制失败",
+    });
+    if (!res.ok) {
+      showToast(res.message || "复制失败");
+      return;
+    }
+    showToast("已复制到剪贴板");
+    closeOverlaySilently(true);
+  } finally {
+    overlayCopyInFlight = false;
   }
-  const res = parseJson<CopyResult>(PixWitCore.copyLastCapture(), {
-    ok: false,
-    deduplicated: false,
-    elapsedMs: 0,
-    message: "复制失败",
-  });
-  if (!res.ok) {
-    showToast(res.message);
-    return;
-  }
-  showToast("已复制到剪贴板");
-  closeOverlaySilently(true);
 }
 
 function handleOverlaySave() {
@@ -1488,7 +1746,7 @@ function startRecordFinalizePoll(fallbackPath: string, requestAt: number, respon
         recFinalizeStage.set("录屏已保存");
         recFinalizeMessage.set(msg);
         ensureFinalizeBarVisible();
-        notifyRecordingDone("PixWit 录屏已保存", msg);
+        notifyRecordingDone("PixWit 录屏已保存", msg, "pixwit-recording-saved", { path, action: "reveal" });
         closeFinalizeBarLater(900);
         setTimeout(() => {
           PixWitCore.revealImageFile(path);
@@ -1554,15 +1812,24 @@ function pollRecordingCleanupWarnings() {
       tr("PixWit 视频已保存，暂存清理失败", "PixWit video saved, temporary cleanup failed"),
       warning.message,
       "pixwit-recording-cleanup",
+      warning.filePath ? { path: warning.filePath, action: "reveal" } : undefined,
     );
   });
 }
 
-function notifyRecordingDone(title: string, body: string, id = "pixwit-recording-finalize") {
+function notifyRecordingDone(
+  title: string,
+  body: string,
+  id = "pixwit-recording-finalize",
+  target?: { path: string; action?: NotificationTargetAction },
+) {
   if (!isAvailable) return;
+  const resolvedId = target?.path
+    ? registerNotificationTarget(id, target.path, target.action ?? "reveal")
+    : id;
   try {
     void Notifications.show({
-      id,
+      id: resolvedId,
       title,
       body,
       silent: false,
@@ -2173,6 +2440,19 @@ function syncTrayMenu() {
     menu: [
       { label: tr(`区域截图 (${shortcutLabel})`, `Region capture (${shortcutLabel})`), onSelect: () => startCaptureFlow(false) },
       { label: tr("全屏截图", "Fullscreen capture"), onSelect: () => startCaptureFlow(true) },
+      {
+        label: tr("延时截图 / 录屏", "Delayed capture / record"),
+        submenu: [
+          { label: tr("3 秒后区域截图", "Region capture in 3s"), onSelect: () => startDelayedCapture(3, "region") },
+          { label: tr("5 秒后区域截图", "Region capture in 5s"), onSelect: () => startDelayedCapture(5, "region") },
+          { type: "separator" },
+          { label: tr("3 秒后全屏截图", "Fullscreen capture in 3s"), onSelect: () => startDelayedCapture(3, "fullscreen") },
+          { label: tr("5 秒后全屏截图", "Fullscreen capture in 5s"), onSelect: () => startDelayedCapture(5, "fullscreen") },
+          { type: "separator" },
+          { label: tr("3 秒后录屏（当前屏）", "Record current display in 3s"), onSelect: () => startDelayedCapture(3, "record_cursor") },
+          { label: tr("5 秒后录屏（当前屏）", "Record current display in 5s"), onSelect: () => startDelayedCapture(5, "record_cursor") },
+        ],
+      },
       { label: tr("剪贴板直贴为贴图", "Pin clipboard as sticky"), onSelect: pinClipboardToSticky },
       { label: tr("录屏：当前显示器", "Record: current display"), onSelect: () => startFullscreenRecording("cursor") },
       { label: tr("录屏：全跨屏虚拟桌面", "Record: all displays (virtual desktop)"), onSelect: () => startFullscreenRecording("virtual") },
@@ -2200,6 +2480,21 @@ function initDesktopIntegrations() {
   setPinImageHandler(pinImageFileToSticky);
   registerThemeChangedHandler(() => syncTrayMenu());
   loadPreferences();
+  restoreAnnotationStyle();
+  try {
+    notificationPressUnsubscribe?.();
+    notificationPressUnsubscribe = Notifications.on("press", ({ id }) => {
+      const target = resolveNotificationTarget(id);
+      if (!target) return;
+      if (target.action === "open") {
+        openImageFileInViewer(target.path);
+      } else {
+        PixWitCore.revealImageFile(target.path);
+      }
+    });
+  } catch (err) {
+    PixWitCore.logViewerEvent(`Notifications.on(press) error: ${String(err)}`);
+  }
   try {
     const cleaned = PixWitCore.cleanupStaleRecordingTemps();
     if (cleaned > 0) {
@@ -2306,6 +2601,10 @@ function initDesktopIntegrations() {
   }, 180);
 
   Application.on("quit", () => {
+    cancelDelayedCapture();
+    notificationPressUnsubscribe?.();
+    notificationPressUnsubscribe = null;
+    clearNotificationTargets();
     cleanupEditorSession(true);
     stopRecordFinalizePoll();
     if (recPollTimer !== undefined) {
@@ -2505,6 +2804,7 @@ function RegionSelectorOverlay() {
 
       if (regionCommitted()) {
         regionCommitted.set(false);
+        lastRegionAutoCopied = false;
         annotatedUrl.set("");
         undoDepth.set(0);
         clearOverlayOcrState();
@@ -2618,6 +2918,7 @@ function RegionSelectorOverlay() {
           message: "标注失败",
         });
         if (res.ok) {
+          lastRegionAutoCopied = false;
           annotatedUrl.set(res.previewUrl);
           undoDepth.set(res.undoDepth);
           statusHint.set(res.message);
@@ -2665,6 +2966,7 @@ function RegionSelectorOverlay() {
         selRect.set(snapped ?? { x: 0, y: 0, w: view.width, h: view.height });
         hoverControlHover.set(null);
         overlayStage.set("selected");
+        focusOverlayRoot();
         return;
       }
       pendingControlSnap = null;
@@ -2672,10 +2974,10 @@ function RegionSelectorOverlay() {
       const finalRect = clampRectToBounds(latestRect, view.width, view.height, 16);
       selRect.set(finalRect);
       overlayStage.set("selected");
+      focusOverlayRoot();
     },
   });
 
-  const toolbarSize = signal({ width: 660, height: 40 });
   const stage = () => overlayStage();
   const activeSelection = () => {
     if (stage() === "idle") {
@@ -2690,23 +2992,29 @@ function RegionSelectorOverlay() {
     return r.w > 0 && r.h > 0;
   };
   const r = () => selRect();
-  /** 浮动工具条/二级条/OCR 卡片的可用视口：实测根视图尺寸与显示器逻辑 bounds 取交集。 */
+  /** 1:1 冻结画布与像素裁剪视口（整屏）。 */
   const vp = () => overlayViewport();
+  /** 浮动菜单可用安全区（实测根视图 ∩ 显示器 visibleBounds 工作区，避开任务栏与窗口边缘）。 */
+  const safeVp = () => overlaySafeArea();
   const showToolbar = () => stage() === "selected" && r().w >= 12 && r().h >= 12;
   const showSubBar = () => activeTool() !== "none" || moreToolsOpen();
+  const mainBarSize = () => effectiveMainBarSize();
   const subBarW = () => effectiveSubBarWidth();
   const subBarH = () => effectiveSubBarHeight();
   const barLayout = () => {
     const view = vp();
+    const safe = safeVp();
+    const mb = mainBarSize();
     return computeFloatingBarLayout(
       r(),
       view.width,
       view.height,
-      toolbarSize().width,
-      toolbarSize().height,
+      mb.width,
+      mb.height,
       subBarW(),
       subBarH(),
       showSubBar(),
+      safe,
     );
   };
 
@@ -2721,29 +3029,37 @@ function RegionSelectorOverlay() {
 
   return (
     <View
+      ref={(node) => {
+        overlayRootRef = node;
+      }}
       focusable
       onKeyDown={(e) => {
         const mod = e.modifiers.control || e.modifiers.platform;
         if (e.key === "Escape") {
           if (overlayOcrBusy() || overlayOcrText() !== null) {
             clearOverlayOcrState();
+            focusOverlayRoot();
           } else if (activeTool() !== "none") {
             polylinePoints.set([]);
             activeTool.set("none");
             moreToolsOpen.set(false);
             resetSubBarMeasure();
+            focusOverlayRoot();
           } else if (moreToolsOpen()) {
             moreToolsOpen.set(false);
             resetSubBarMeasure();
+            focusOverlayRoot();
           } else if (stage() === "selected") {
             selRect.set({ x: 0, y: 0, w: 0, h: 0 });
             regionCommitted.set(false);
+            lastRegionAutoCopied = false;
             annotatedUrl.set("");
             undoDepth.set(0);
             polylinePoints.set([]);
             moreToolsOpen.set(false);
             resetSubBarMeasure();
             overlayStage.set("idle");
+            focusOverlayRoot();
           } else {
             handleCancelRegion();
           }
@@ -2788,9 +3104,11 @@ function RegionSelectorOverlay() {
         }
         const nextW = e.bounds.size.width;
         const nextH = e.bounds.size.height;
-        const prevBounds = overlayBounds();
-        if (prevBounds.width !== nextW || prevBounds.height !== nextH) {
-          overlayBounds.set({ width: nextW, height: nextH });
+        if (nextW > 0 && nextH > 0) {
+          const prevBounds = overlayMeasuredBounds();
+          if (prevBounds.width !== nextW || prevBounds.height !== nextH) {
+            overlayMeasuredBounds.set({ width: nextW, height: nextH });
+          }
         }
         const origin = Window.get("region-selector")?.state()?.bounds.origin;
         if (origin) {
@@ -2943,17 +3261,21 @@ function RegionSelectorOverlay() {
           }
           if (overlayOcrBusy() || overlayOcrText() !== null) {
             clearOverlayOcrState();
+            focusOverlayRoot();
           } else if (activeTool() !== "none") {
             polylinePoints.set([]);
             activeTool.set("none");
             moreToolsOpen.set(false);
             resetSubBarMeasure();
+            focusOverlayRoot();
           } else if (moreToolsOpen()) {
             moreToolsOpen.set(false);
             resetSubBarMeasure();
+            focusOverlayRoot();
           } else if (stage() === "selected") {
             selRect.set({ x: 0, y: 0, w: 0, h: 0 });
             regionCommitted.set(false);
+            lastRegionAutoCopied = false;
             annotatedUrl.set("");
             undoDepth.set(0);
             polylinePoints.set([]);
@@ -2961,6 +3283,7 @@ function RegionSelectorOverlay() {
             resetSubBarMeasure();
             clearOverlayOcrState();
             overlayStage.set("idle");
+            focusOverlayRoot();
           } else {
             handleCancelRegion();
           }
@@ -3392,11 +3715,11 @@ function RegionSelectorOverlay() {
           const T = getTheme();
           const cs = colorSample()!;
           const ptr = colorPointerPos();
-          const curOb = vp();
+          const safe = safeVp();
           const hudW = 148;
           const hudH = 146;
-          const left = ptr.x + 22 + hudW <= curOb.width ? ptr.x + 22 : Math.max(8, ptr.x - hudW - 18);
-          const top = ptr.y + 22 + hudH <= curOb.height ? ptr.y + 22 : Math.max(56, ptr.y - hudH - 18);
+          const left = ptr.x + 22 + hudW <= safe.x + safe.w ? ptr.x + 22 : Math.max(safe.x + 8, ptr.x - hudW - 18);
+          const top = ptr.y + 22 + hudH <= safe.y + safe.h ? ptr.y + 22 : Math.max(safe.y + 56, ptr.y - hudH - 18);
           return (
             <View
               style={{
@@ -3463,9 +3786,10 @@ function RegionSelectorOverlay() {
           <View
             onLayout={(e) => {
               const next = e.bounds.size;
-              const prev = toolbarSize();
+              if (next.width <= 0 || next.height <= 0) return;
+              const prev = toolbarMeasuredSize();
               if (next.width !== prev.width || next.height !== prev.height) {
-                toolbarSize.set({ width: next.width, height: next.height });
+                toolbarMeasuredSize.set({ width: next.width, height: next.height });
                 logOverlayBarLayout({ width: next.width, height: next.height });
               }
             }}
@@ -3474,7 +3798,7 @@ function RegionSelectorOverlay() {
               left: barLayout().mainLeft,
               top: barLayout().mainTop,
               minHeight: 40,
-              maxWidth: Math.max(0, vp().width - 16),
+              maxWidth: Math.max(0, safeVp().w - 16),
               backgroundColor: getTheme().glassToolbar,
               borderRadius: 10,
               borderCurve: "continuous",
@@ -3792,14 +4116,19 @@ function RegionSelectorOverlay() {
               onCopyAndFinish={() => handleCopyOverlayOcr(true)}
               onRerun={handleOverlayOcr}
               onClose={() => clearOverlayOcrState()}
-              style={{
-                position: "absolute",
-                left: Math.max(8, Math.min(Math.max(8, vp().width - 384), r().x)),
-                top: Math.max(8, Math.min(Math.max(8, vp().height - 340), r().y + 8)),
-                backgroundColor: getTheme().glassToolbar,
-                borderColor: getTheme().borderActiveViolet,
-              }}
-              scrollMaxHeight={200}
+              style={(() => {
+                const ocrBox = computeOverlayOcrPanelRect(r(), safeVp());
+                return {
+                  position: "absolute",
+                  left: ocrBox.left,
+                  top: ocrBox.top,
+                  width: ocrBox.width,
+                  maxHeight: ocrBox.maxHeight,
+                  backgroundColor: getTheme().glassToolbar,
+                  borderColor: getTheme().borderActiveViolet,
+                };
+              })()}
+              scrollMaxHeight={Math.max(110, Math.min(200, safeVp().h - 240))}
             />
           ) : null}
 
@@ -3808,11 +4137,12 @@ function RegionSelectorOverlay() {
             <View
               onLayout={(e) => {
                 const next = e.bounds.size;
+                if (next.width <= 0 || next.height <= 0) return;
                 const prev = subBarSize();
                 if (next.width !== prev.width || next.height !== prev.height) {
                   subBarSize.set({ width: next.width, height: next.height });
                   // 实测值会改变二级条落点：补一次打点，日志才是真正渲染出来的布局。
-                  logOverlayBarLayout(toolbarSize());
+                  logOverlayBarLayout(effectiveMainBarSize());
                 }
               }}
               style={{
@@ -3820,7 +4150,7 @@ function RegionSelectorOverlay() {
                 left: barLayout().subLeft,
                 top: barLayout().subTop,
                 minHeight: 34,
-                maxWidth: Math.max(0, vp().width - 16),
+                maxWidth: Math.max(0, safeVp().w - 16),
                 backgroundColor: getTheme().glassSubBar,
                 borderRadius: 8,
                 borderCurve: "continuous",
@@ -3887,7 +4217,7 @@ function RegionSelectorOverlay() {
                         const isSelected = () => activeThickness() === opt.value;
                         return (
                           <Button
-                            onPress={() => activeThickness.set(opt.value)}
+                            onPress={() => setAnnotationThickness(opt.value)}
                             tooltip={pixTooltip(`粗细: ${opt.label}`)}
                             hoverStyle={{ backgroundColor: getTheme().ghostHover }}
                             style={{
@@ -3922,7 +4252,7 @@ function RegionSelectorOverlay() {
                     const isSelected = () => activeColor() === hex;
                     return (
                       <Button
-                        onPress={() => activeColor.set(hex)}
+                        onPress={() => setAnnotationColor(hex)}
                         hoverStyle={{ transform: [{ scale: 1.12 }] }}
                         style={{
                           width: 15,
@@ -4209,6 +4539,8 @@ function applyStickyCropNow(rect: Rect | null) {
   });
   if (win) {
     win.setBounds({ size: { width: nextSize.width, height: nextSize.height } });
+    const nextRatio = res.width > 0 && res.height > 0 ? Number((res.width / res.height).toFixed(4)) : null;
+    win.set({ aspectRatio: nextRatio });
   }
   exitStickyCropMode();
   showToast(res.message || "已裁剪");
@@ -4364,6 +4696,19 @@ function StickyNoteView() {
     >
       <View
         {...stickyPan.panHandlers}
+        onContextMenu={(e) => {
+          if (!isAvailable || stickyCropMode()) return;
+          const items: Array<MenuItem | false> = [
+            { label: tr("复制图片", "Copy image"), onSelect: handleStickyCopy },
+            { label: tr("保存图片", "Save image"), onSelect: handleStickySave },
+            { label: tr("局部裁剪 (Ctrl+X)", "Crop sticky (Ctrl+X)"), onSelect: enterStickyCropMode },
+            { label: tr("切换透明度", "Cycle opacity"), onSelect: cycleOpacity },
+            { label: tr("重置缩放 100%", "Reset zoom 100%"), onSelect: () => applyStickyZoom(1.0) },
+            { type: "separator" },
+            { label: tr("关闭贴图 (Esc)", "Close sticky (Esc)"), onSelect: () => Window.get("sticky-note")?.close() },
+          ];
+          void Menu.popup(items, e.pagePosition);
+        }}
         onLayout={(e) => {
           const w = e.bounds.size.width;
           const h = e.bounds.size.height;

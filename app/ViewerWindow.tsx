@@ -1,8 +1,9 @@
 import { Image, List, PanResponder, Scroll, signal, Text, Video, View, type ViewRef } from "nsh";
-import { Button, Input } from "nsh/base";
+import { Button, Command, Input, type CommandItem } from "nsh/base";
 import { pixTooltip } from "./PixTooltip";
-import { isAvailable, Window } from "nsh/desktop";
+import { isAvailable, Menu, Window, type MenuItem } from "nsh/desktop";
 import { PixWitCore } from "pixwit-native";
+import { clearWindowTaskbarProgress, setWindowTaskbarProgress } from "./taskbarProgress";
 
 import closeIcon from "./assets/icons/close.svg";
 import copyIcon from "./assets/icons/copy.svg";
@@ -493,10 +494,13 @@ function cancelViewerImageLoadWork() {
   PixWitCore.cancelViewerImageLoad();
 }
 
+const commandPaletteOpen = signal<boolean>(false);
+
 function cancelViewerExportWork() {
   viewerExportRequestId += 1;
   viewerExportPollTimer = clearViewerPollTimer(viewerExportPollTimer);
   viewerExportBusy.set(false);
+  clearWindowTaskbarProgress("gallery-viewer");
 }
 
 function resetViewerToolsState() {
@@ -1983,6 +1987,7 @@ function handleExportFormat(format: "jpg" | "webp" | "ico" | "pdf") {
   const reqId = token.requestId;
   viewerExportRequestId = reqId;
   viewerExportBusy.set(true);
+  setWindowTaskbarProgress("gallery-viewer", null, "indeterminate");
   galleryStatus.set(tr(`正在后台导出 ${format.toUpperCase()}...`, `Exporting ${format.toUpperCase()} in background...`));
   const poll = () => {
     viewerExportPollTimer = undefined;
@@ -1996,6 +2001,7 @@ function handleExportFormat(format: "jpg" | "webp" | "ico" | "pdf") {
     if (viewerWindowClosed || viewerExportRequestId !== reqId) return;
     if (polled.ready && !polled.inFlight && polled.requestId === reqId && polled.result) {
       viewerExportBusy.set(false);
+      clearWindowTaskbarProgress("gallery-viewer", { requestAttention: polled.result.ok });
       galleryStatus.set(polled.result.message);
       if (polled.result.ok) {
         refreshGallery(currentFolder(), searchQuery(), favoritesOnly());
@@ -2004,6 +2010,7 @@ function handleExportFormat(format: "jpg" | "webp" | "ico" | "pdf") {
     }
     if (!polled.inFlight && polled.requestId >= reqId && !polled.result) {
       viewerExportBusy.set(false);
+      clearWindowTaskbarProgress("gallery-viewer");
       galleryStatus.set(tr("导出失败", "Export failed"));
       return;
     }
@@ -2273,6 +2280,7 @@ function cleanupViewerWindowState() {
   galleryItems.set([]);
   galleryTotal.set(0);
   viewerWindowClosed = true;
+  commandPaletteOpen.set(false);
   pendingDeletePath.set(null);
   selectedIndex.set(0);
   viewerBoundWindow = null;
@@ -2424,6 +2432,18 @@ export function ViewerWindow() {
         }
         if (gifEditorOpen()) {
           if (k === "Escape") closeGifEditor();
+          return;
+        }
+        if (mod && (k === "k" || k === "K") && (viewMode() === "grid" || viewMode() === "viewer")) {
+          commandPaletteOpen.set(!commandPaletteOpen());
+          if (!commandPaletteOpen()) focusViewerRoot(2);
+          return;
+        }
+        if (commandPaletteOpen()) {
+          if (k === "Escape") {
+            commandPaletteOpen.set(false);
+            focusViewerRoot(2);
+          }
           return;
         }
         if (searchInputFocused() && k !== "Escape") {
@@ -2887,6 +2907,34 @@ export function ViewerWindow() {
                     return (
                       <Button
                         onPress={() => openImageInViewer(cell.index)}
+                        onContextMenu={(e) => {
+                          if (!isAvailable) return;
+                          const itemKind = itemMediaKind(cell.item);
+                          const items: Array<MenuItem | false> = [
+                            { label: tr("打开查看", "Open in viewer"), onSelect: () => openImageInViewer(cell.index) },
+                            itemKind === "image" && {
+                              label: tr("钉在桌面（贴图）", "Pin as sticky note"),
+                              onSelect: () => pinImageHandler?.(cell.item.path),
+                            },
+                            itemKind === "image" && {
+                              label: cell.item.favorite ? tr("取消收藏", "Remove favorite") : tr("收藏", "Favorite"),
+                              onSelect: () => {
+                                selectedIndex.set(cell.index);
+                                handleToggleFavorite();
+                              },
+                            },
+                            { label: tr("在资源管理器中定位", "Reveal in Explorer"), onSelect: () => PixWitCore.revealImageFile(cell.item.path) },
+                            { type: "separator" },
+                            {
+                              label: tr("删除文件", "Delete file"),
+                              onSelect: () => {
+                                selectedIndex.set(cell.index);
+                                handleViewerDelete();
+                              },
+                            },
+                          ];
+                          void Menu.popup(items, e.pagePosition);
+                        }}
                         accessibilityLabel={tr(`查看 ${cell.item.filename}`, `View ${cell.item.filename}`)}
                         hoverStyle={{ backgroundColor: V.bgCardHover, borderColor: V.borderViolet }}
                         activeStyle={{ transform: [{ scale: 0.98 }] }}
@@ -3254,6 +3302,39 @@ export function ViewerWindow() {
               }
             }}
             {...viewerPan.panHandlers}
+            onContextMenu={(e) => {
+              if (!isAvailable) return;
+              const cur = currentItem();
+              if (!cur) return;
+              const isImg = itemMediaKind(cur) === "image";
+              const items: Array<MenuItem | false> = [
+                isImg && { label: tr("复制图片 (Ctrl+C)", "Copy image (Ctrl+C)"), onSelect: handleViewerCopy },
+                isImg && { label: tr("钉在桌面贴图 (P)", "Pin as sticky (P)"), onSelect: handleViewerPin },
+                isImg && { label: tr("打开图片编辑 (E)", "Edit image (E)"), onSelect: handleEnterImageEditor },
+                isImg && { label: tr("旋转 90° (R)", "Rotate 90° (R)"), onSelect: rotateViewerImage },
+                isImg && { label: tr("本地 OCR 识别", "Local OCR"), onSelect: () => handleViewerOcr(false) },
+                isImg && {
+                  label: cur.favorite ? tr("取消收藏", "Remove favorite") : tr("收藏", "Favorite"),
+                  onSelect: handleToggleFavorite,
+                },
+                isImg && {
+                  label: tr("导出格式", "Export format"),
+                  submenu: [
+                    { label: "JPG", onSelect: () => handleExportFormat("jpg") },
+                    { label: "WebP", onSelect: () => handleExportFormat("webp") },
+                    { label: "ICO", onSelect: () => handleExportFormat("ico") },
+                    { label: "PDF", onSelect: () => handleExportFormat("pdf") },
+                  ],
+                },
+                { type: "separator" },
+                { label: tr("命令面板 (Ctrl+K)", "Command palette (Ctrl+K)"), onSelect: () => commandPaletteOpen.set(true) },
+                { label: tr("文件信息 (I)", "File info (I)"), onSelect: () => showInfoHud.set(!showInfoHud()) },
+                { label: tr("在资源管理器中定位", "Reveal in Explorer"), onSelect: handleViewerReveal },
+                { type: "separator" },
+                { label: tr("删除文件 (Del)", "Delete file (Del)"), onSelect: handleViewerDelete },
+              ];
+              void Menu.popup(items, e.pagePosition);
+            }}
             onWheel={(e) => {
               const curZoom = viewerZoom();
               const factor = e.delta.y < 0 ? 1.12 : 0.89;
@@ -4151,6 +4232,169 @@ export function ViewerWindow() {
       </View>
         );
       })()}
+      {commandPaletteOpen() ? (() => {
+        const V = getTheme();
+        const cur = currentItem();
+        const inViewer = viewMode() === "viewer" && Boolean(cur);
+        const isImg = Boolean(cur && itemMediaKind(cur) === "image");
+        const isVid = Boolean(cur && itemMediaKind(cur) === "video");
+        const items: CommandItem[] = [
+          { id: "refresh", label: tr("刷新当前目录", "Refresh folder"), keywords: ["reload", "refresh", "gallery"], group: tr("导航", "Navigation") },
+          { id: "toggle-fav-filter", label: favoritesOnly() ? tr("显示全部文件", "Show all files") : tr("仅看收藏", "Favorites only"), keywords: ["favorite", "star", "filter"], group: tr("导航", "Navigation") },
+          inViewer
+            ? { id: "back-grid", label: tr("返回画廊网格", "Back to gallery grid"), keywords: ["grid", "list"], group: tr("导航", "Navigation") }
+            : { id: "open-selected", label: tr("打开选中项", "Open selected item"), keywords: ["view", "open"], group: tr("导航", "Navigation"), disabled: galleryItems().length === 0 },
+          { id: "fullscreen", label: tr("切换全屏", "Toggle fullscreen"), shortcut: "f11", keywords: ["fullscreen"], group: tr("导航", "Navigation") },
+          ...(inViewer && isImg ? [
+            { id: "copy", label: tr("复制图片到剪贴板", "Copy image to clipboard"), shortcut: "mod+c", keywords: ["copy", "clipboard"], group: tr("当前图片", "Image") },
+            { id: "pin", label: tr("钉在桌面为贴图", "Pin as sticky note"), shortcut: "p", keywords: ["pin", "sticky"], group: tr("当前图片", "Image") },
+            { id: "edit-img", label: tr("打开图片编辑器", "Open image editor"), shortcut: "e", keywords: ["edit", "annotate", "crop"], group: tr("当前图片", "Image") },
+            { id: "rotate", label: tr("顺时针旋转 90°", "Rotate 90° clockwise"), shortcut: "r", keywords: ["rotate"], group: tr("当前图片", "Image") },
+            { id: "ocr", label: tr("本地 OCR 文字识别", "Run local OCR"), keywords: ["ocr", "text", "recognize"], group: tr("当前图片", "Image") },
+            { id: "fav", label: cur?.favorite ? tr("取消收藏当前图片", "Unfavorite image") : tr("收藏当前图片", "Favorite image"), keywords: ["favorite", "star"], group: tr("当前图片", "Image") },
+            { id: "export-jpg", label: tr("导出为 JPG", "Export as JPG"), keywords: ["export", "jpg", "jpeg"], group: tr("导出", "Export") },
+            { id: "export-webp", label: tr("导出为 WebP", "Export as WebP"), keywords: ["export", "webp"], group: tr("导出", "Export") },
+            { id: "export-ico", label: tr("导出为 ICO 图标", "Export as ICO"), keywords: ["export", "ico", "icon"], group: tr("导出", "Export") },
+            { id: "export-pdf", label: tr("导出为 PDF", "Export as PDF"), keywords: ["export", "pdf"], group: tr("导出", "Export") },
+          ] : []),
+          ...(inViewer && isVid ? [
+            { id: "play-pause", label: tr("播放 / 暂停视频", "Play / pause video"), shortcut: "space", keywords: ["play", "pause", "video"], group: tr("当前视频", "Video") },
+            { id: "edit-vid", label: tr("打开视频剪辑 / 导 GIF", "Open video / GIF editor"), shortcut: "e", keywords: ["edit", "trim", "gif", "mp4"], group: tr("当前视频", "Video") },
+          ] : []),
+          ...(cur ? [
+            { id: "info", label: tr("切换文件信息浮层", "Toggle file info HUD"), shortcut: "i", keywords: ["info", "exif", "meta"], group: tr("文件", "File") },
+            { id: "reveal", label: tr("在资源管理器中定位文件", "Reveal in Explorer"), keywords: ["explorer", "folder", "reveal", "path"], group: tr("文件", "File") },
+            { id: "delete", label: tr("删除当前文件", "Delete current file"), shortcut: "delete", keywords: ["delete", "remove", "trash"], group: tr("文件", "File") },
+          ] : []),
+        ];
+        const runCommand = (id: string) => {
+          commandPaletteOpen.set(false);
+          focusViewerRoot(2);
+          switch (id) {
+            case "refresh": refreshGallery(currentFolder(), searchQuery(), favoritesOnly()); break;
+            case "toggle-fav-filter": {
+              const next = !favoritesOnly();
+              favoritesOnly.set(next);
+              refreshGallery(currentFolder(), searchQuery(), next);
+              break;
+            }
+            case "back-grid": handleLeaveViewerToList(); break;
+            case "open-selected":
+              if (galleryItems().length > 0) openImageInViewer(Math.min(selectedIndex(), galleryItems().length - 1));
+              break;
+            case "fullscreen": toggleViewerFullscreen(); break;
+            case "copy": handleViewerCopy(); break;
+            case "pin": handleViewerPin(); break;
+            case "edit-img": handleEnterImageEditor(); break;
+            case "rotate": rotateViewerImage(); break;
+            case "ocr": handleViewerOcr(false); break;
+            case "fav": handleToggleFavorite(); break;
+            case "export-jpg": handleExportFormat("jpg"); break;
+            case "export-webp": handleExportFormat("webp"); break;
+            case "export-ico": handleExportFormat("ico"); break;
+            case "export-pdf": handleExportFormat("pdf"); break;
+            case "play-pause": toggleViewerPlayback(); break;
+            case "edit-vid": handleEnterViewerEditor(); break;
+            case "info": showInfoHud.set(!showInfoHud()); break;
+            case "reveal": handleViewerReveal(); break;
+            case "delete": handleViewerDelete(); break;
+          }
+        };
+        return (
+          <View
+            style={{
+              position: "absolute",
+              top: 0,
+              left: 0,
+              right: 0,
+              bottom: 0,
+              alignItems: "center",
+              justifyContent: "flex-start",
+              paddingTop: 72,
+            }}
+          >
+            <Button
+              onPress={() => {
+                commandPaletteOpen.set(false);
+                focusViewerRoot(2);
+              }}
+              accessibilityLabel={tr("关闭命令面板", "Close command palette")}
+              style={{
+                position: "absolute",
+                top: 0,
+                left: 0,
+                right: 0,
+                bottom: 0,
+                backgroundColor: "rgba(6, 8, 15, 0.56)",
+              }}
+            />
+            <View
+              style={{
+                width: 480,
+                maxWidth: 520,
+                borderRadius: 12,
+                borderCurve: "continuous",
+                backgroundColor: V.bgBar,
+                borderWidth: 1,
+                borderColor: V.borderViolet,
+                overflow: "hidden",
+              }}
+            >
+              <Command
+                items={items}
+                autoFocus
+                placeholder={tr("输入命令名称或快捷键搜索... (Esc 关闭)", "Type a command to search... (Esc to close)")}
+                onSelect={({ id }) => runCommand(id)}
+                onCancel={() => {
+                  commandPaletteOpen.set(false);
+                  focusViewerRoot(2);
+                }}
+                searchBarStyle={{
+                  paddingHorizontal: 12,
+                  paddingVertical: 10,
+                  borderBottomWidth: 1,
+                  borderBottomColor: V.borderHairline,
+                  backgroundColor: V.bgCard,
+                }}
+                searchStyle={{
+                  color: V.textPrimary,
+                  fontSize: 13,
+                  placeholderColor: V.textMuted,
+                }}
+                listStyle={{
+                  maxHeight: 340,
+                  paddingVertical: 6,
+                  paddingHorizontal: 6,
+                }}
+                groupStyle={{
+                  color: V.textMuted,
+                  fontSize: 11,
+                  paddingHorizontal: 10,
+                  paddingTop: 6,
+                  paddingBottom: 2,
+                }}
+                itemStyle={{
+                  color: V.textPrimary,
+                  fontSize: 12,
+                  paddingHorizontal: 10,
+                  paddingVertical: 7,
+                  borderRadius: 7,
+                }}
+                separatorStyle={{
+                  height: 1,
+                  backgroundColor: V.borderHairline,
+                  marginVertical: 4,
+                }}
+                empty={
+                  <View style={{ paddingVertical: 20, alignItems: "center" }}>
+                    <Text style={{ color: V.textMuted, fontSize: 12 }}>{tr("没有匹配的命令", "No matching commands")}</Text>
+                  </View>
+                }
+              />
+            </View>
+          </View>
+        );
+      })() : null}
     </View>
   );
 }

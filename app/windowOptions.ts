@@ -16,13 +16,16 @@ export function createRegionOverlayWindowOptions(
   originY: number,
   width: number,
   height: number,
+  displayId?: string,
 ): WindowOptions {
+  const trimmedDisplay = displayId?.trim();
   return {
     id: "region-selector",
     kind: "overlay",
     frame: "none",
     level: "screenSaver",
     defaultMode: "fullScreen",
+    ...(trimmedDisplay ? { display: trimmedDisplay } : {}),
     transparent: true,
     backdrop: "none",
     shadow: false,
@@ -55,6 +58,7 @@ export function createMainCapsuleWindowOptions(pos: { x: number; y: number }): W
     transparent: true,
     backdrop: "none",
     shadow: false,
+    capture: false,
     resizable: false,
     movable: true,
     defaultSize: { width: 48, height: 92 },
@@ -68,6 +72,7 @@ export function createStickyWindowOptions(
   width: number,
   height: number,
 ): WindowOptions {
+  const ratio = width > 0 && height > 0 ? Number((width / height).toFixed(4)) : null;
   return {
     id: "sticky-note",
     title: t("window.sticker"),
@@ -77,6 +82,7 @@ export function createStickyWindowOptions(
     transparent: true,
     backdrop: "none",
     shadow: false,
+    aspectRatio: ratio,
     resizable: true,
     movable: true,
     maximizable: false,
@@ -141,6 +147,7 @@ export function createViewerWindowOptions(): WindowOptions {
     focusable: true,
     activate: true,
     closeOnEscape: false,
+    restoreBounds: true,
     defaultSize: { width: 1080, height: 720 },
     minSize: { width: 820, height: 600 },
     defaultPosition: "center",
@@ -157,6 +164,7 @@ export function createRecordingBarWindowOptions(): WindowOptions {
     transparent: true,
     backdrop: "none",
     shadow: false,
+    capture: false,
     resizable: false,
     movable: true,
     focusable: true,
@@ -240,6 +248,7 @@ export function createScrollCaptureBarWindowOptions(pos?: { x: number; y: number
     transparent: true,
     backdrop: "none",
     shadow: false,
+    capture: false,
     resizable: false,
     movable: true,
     focusable: true,
@@ -266,6 +275,7 @@ export function createScrollFrameOverlayWindowOptions(
     transparent: true,
     backdrop: "none",
     shadow: false,
+    capture: false,
     resizable: false,
     movable: false,
     focusable: false,
@@ -296,8 +306,30 @@ export function createSettingsWindowOptions(): WindowOptions {
     activate: true,
     // SettingsWindow consumes Esc in layers (recording cancels first; normal state closes).
     closeOnEscape: false,
+    restoreBounds: true,
     defaultSize: { width: 560, height: 640 },
     minSize: { width: 520, height: 540 },
+    defaultPosition: "center",
+  };
+}
+
+export function createDelayedCaptureCountdownWindowOptions(): WindowOptions {
+  return {
+    id: "delay-countdown",
+    title: t("window.main"),
+    kind: "overlay",
+    frame: "none",
+    level: "screenSaver",
+    transparent: true,
+    backdrop: "none",
+    shadow: false,
+    capture: false,
+    resizable: false,
+    movable: false,
+    focusable: true,
+    activate: true,
+    closeOnEscape: false,
+    defaultSize: { width: 230, height: 152 },
     defaultPosition: "center",
   };
 }

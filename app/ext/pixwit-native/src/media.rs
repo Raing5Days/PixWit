@@ -1859,6 +1859,7 @@ pub fn start_recording(
     let (mode_tx, mode_rx) = std::sync::mpsc::channel::<String>();
     let gate_worker = Arc::clone(&gate);
     let worker = thread::spawn(move || {
+        let _wake_lock = crate::wake_lock::WakeLockGuard::acquire_display();
         let mut stdin = child.stdin.take();
         let mut frame_buf: Vec<u8> = Vec::with_capacity((w as usize) * (h as usize) * 4);
         let mut capture_mode = "gdi".to_owned();
@@ -3978,6 +3979,7 @@ pub fn export_video_to_gif(
     fps: u32,
     max_width: u32,
 ) -> MediaOpResult {
+    let _wake_lock = crate::wake_lock::WakeLockGuard::acquire_system();
     let t0 = Instant::now();
     let Some(ffmpeg) = discover_tool("ffmpeg.exe") else {
         return MediaOpResult {
@@ -4356,6 +4358,7 @@ pub fn start_media_export(req: ExportRequest) -> ExportJobStatus {
     let fmt_clone = format.clone();
 
     thread::spawn(move || {
+        let _wake_lock = crate::wake_lock::WakeLockGuard::acquire_system();
         let t0 = Instant::now();
 
         let status_reader = Arc::clone(&status_arc);

@@ -19,6 +19,7 @@ import {
 import { openFolderPicker } from "./FolderPickerWindow";
 import { t, tr } from "./i18n";
 import { splitFilePath } from "./mediaStudioLogic";
+import { clearWindowTaskbarProgress, setWindowTaskbarProgress } from "./taskbarProgress";
 import { getTheme } from "./theme";
 
 interface AsyncRequestToken {
@@ -102,6 +103,7 @@ export function closeGifEditor() {
   gifSessionToken += 1;
   stopGifFramesPoll();
   stopGifExportPoll();
+  clearWindowTaskbarProgress("gallery-viewer");
   activeGifFramesReqId = 0;
   gifEditorOpen.set(false);
   gifEditorPath.set("");
@@ -206,20 +208,29 @@ function startGifExport() {
     },
   );
   gifExportStatus.set(initial);
-  if (!initial.active) return;
+  if (!initial.active) {
+    clearWindowTaskbarProgress("gallery-viewer");
+    return;
+  }
+  setWindowTaskbarProgress("gallery-viewer", null, "indeterminate");
   const token = gifSessionToken;
   gifExportPollTimer = setInterval(() => {
     if (token !== gifSessionToken) {
       stopGifExportPoll();
+      clearWindowTaskbarProgress("gallery-viewer");
       return;
     }
     const st = parseJsonSafe<GifEditStatus>(PixWitCore.getGifFrameExportStatus(), initial);
     if (token !== gifSessionToken) {
       stopGifExportPoll();
+      clearWindowTaskbarProgress("gallery-viewer");
       return;
     }
     gifExportStatus.set(st);
-    if (!st.active) stopGifExportPoll();
+    if (!st.active) {
+      stopGifExportPoll();
+      clearWindowTaskbarProgress("gallery-viewer", { requestAttention: st.ok });
+    }
   }, 120);
 }
 

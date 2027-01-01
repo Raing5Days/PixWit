@@ -5,15 +5,21 @@ import {
   computeArrowWings,
   computeCroppedStickySize,
   computeFloatingBarLayout,
+  computeOverlayOcrPanelRect,
   computeScrollBarPosition,
   computeStickyDragOrigin,
+  DEFAULT_OVERLAY_MAIN_BAR_ESTIMATE,
+  estimateOverlaySubBarWidth,
   extractImagePathFromArgs,
   findDetectedWindowAtPoint,
   findWindowRectAtPoint,
   formatControlLabel,
   hitTestSelection,
   mapStickyCropToPixels,
+  matchFrozenMonitorDisplay,
   pickControlHoverRect,
+  resolveOverlayCopyAction,
+  resolveOverlaySafeArea,
   resolveOverlayViewport,
   sameControlHover,
   shouldRefreshControlProbe,
@@ -1691,4 +1697,118 @@ test("computeScrollBarPosition keeps scroll capture bar inside target display bo
   expect(p2.x + 604).toBeLessThanOrEqual(0 - 12);
   expect(p2.y).toBeGreaterThanOrEqual(12);
   expect(p2.y + 58).toBeLessThanOrEqual(1040 - 12);
+});
+
+test("resolveOverlaySafeArea and computeFloatingBarLayout keep menus clear of Windows taskbar and warm-reuse bounds", () => {
+  const monBounds = { origin: { x: 0, y: 0 }, size: { width: 1280, height: 800 } };
+  const visBottomTaskbar = { origin: { x: 0, y: 0 }, size: { width: 1280, height: 752 } };
+
+  // Even when overlayMeasuredBounds is unmeasured (0x0) or full 1280x800, safeArea caps Y to 752 above the 48pt taskbar.
+  const safe = resolveOverlaySafeArea({ width: 0, height: 0 }, monBounds, visBottomTaskbar);
+  expect(safe).toEqual({ x: 0, y: 0, w: 1280, h: 752 });
+
+  // Regression: selection ending right above the taskbar (y=540, h=204 => bottom=744).
+  // Without safeArea, belowMainTop = 752..794 lands directly inside the taskbar / outside a 752pt client window.
+  const nearBottomSel: Rect = { x: 820, y: 540, w: 450, h: 204 };
+  const unsafeLayout = computeFloatingBarLayout(
+    nearBottomSel,
+    1280,
+    800,
+    DEFAULT_OVERLAY_MAIN_BAR_ESTIMATE.width,
+    DEFAULT_OVERLAY_MAIN_BAR_ESTIMATE.height,
+    estimateOverlaySubBarWidth("none", true),
+    34,
+    true,
+  );
+  expect(unsafeLayout.mainTop + DEFAULT_OVERLAY_MAIN_BAR_ESTIMATE.height).toBeGreaterThan(752);
+
+  const safeLayout = computeFloatingBarLayout(
+    nearBottomSel,
+    1280,
+    800,
+    DEFAULT_OVERLAY_MAIN_BAR_ESTIMATE.width,
+    DEFAULT_OVERLAY_MAIN_BAR_ESTIMATE.height,
+    estimateOverlaySubBarWidth("none", true),
+    34,
+    true,
+    safe,
+  );
+  expect(safeLayout.mainLeft).toBeGreaterThanOrEqual(8);
+  expect(safeLayout.mainLeft + DEFAULT_OVERLAY_MAIN_BAR_ESTIMATE.width).toBeLessThanOrEqual(1280 - 8);
+  expect(safeLayout.mainTop + DEFAULT_OVERLAY_MAIN_BAR_ESTIMATE.height).toBeLessThanOrEqual(752 - 8);
+  expect(safeLayout.subLeft + estimateOverlaySubBarWidth("none", true)).toBeLessThanOrEqual(1280 - 8);
+  expect(safeLayout.subTop + 34).toBeLessThanOrEqual(752 - 8);
+
+  // Left-docked taskbar (origin.x = 56): menus must not land in [0, 56).
+  const visLeftTaskbar = { origin: { x: 56, y: 0 }, size: { width: 1224, height: 800 } };
+  const leftSafe = resolveOverlaySafeArea({ width: 1280, height: 800 }, monBounds, visLeftTaskbar);
+  expect(leftSafe).toEqual({ x: 56, y: 0, w: 1224, h: 800 });
+  const leftEdgeLayout = computeFloatingBarLayout(
+    { x: 0, y: 100, w: 120, h: 120 },
+    1280,
+    800,
+    700,
+    42,
+    300,
+    34,
+    true,
+    leftSafe,
+  );
+  expect(leftEdgeLayout.mainLeft).toBeGreaterThanOrEqual(56 + 8);
+  expect(leftEdgeLayout.subLeft).toBeGreaterThanOrEqual(56 + 8);
+});
+
+test("estimateOverlaySubBarWidth never underestimates more-tools or combined sub-bar, and OCR panel clamps to 440pt height", () => {
+  // 5 Chinese text buttons in MORE_TOOL_ITEMS total ~405pt; estimate must stay >= 420pt (previously 296pt caused right overflow).
+  expect(estimateOverlaySubBarWidth("none", true)).toBeGreaterThanOrEqual(420);
+  expect(estimateOverlaySubBarWidth("watermark", false)).toBeGreaterThanOrEqual(420);
+  expect(estimateOverlaySubBarWidth("watermark", true)).toBeGreaterThan(
+    estimateOverlaySubBarWidth("watermark", false) + 400,
+  );
+
+  const safe: Rect = { x: 0, y: 0, w: 1280, h: 752 };
+  const ocrRect = computeOverlayOcrPanelRect({ x: 1050, y: 560, w: 200, h: 160 }, safe);
+  expect(ocrRect.left + ocrRect.width).toBeLessThanOrEqual(1280 - 8);
+  expect(ocrRect.top + ocrRect.maxHeight).toBeLessThanOrEqual(752 - 8);
+});
+
+test("matchFrozenMonitorDisplay resolves mixed-DPI adjacent monitors without +12px left-monitor bleed and passes display id", () => {
+  const displays = [
+    {
+      id: "disp-primary",
+      primary: true,
+      scaleFactor: 2,
+      bounds: { origin: { x: 0, y: 0 }, size: { width: 1280, height: 800 } },
+      visibleBounds: { origin: { x: 0, y: 0 }, size: { width: 1280, height: 752 } },
+    },
+    {
+      id: "disp-right",
+      primary: false,
+      scaleFactor: 1,
+      // Logical abutting origin right after 1280pt primary, while Win32 physical origin is x=2560.
+      bounds: { origin: { x: 1280, y: 0 }, size: { width: 1280, height: 720 } },
+      visibleBounds: { origin: { x: 1280, y: 0 }, size: { width: 1280, height: 680 } },
+    },
+  ];
+
+  // Physical capture on the secondary right monitor (physX=2560, 1280x720 @ 100%).
+  // Regression: old `physX < bx + bw + 12` gave primary (2560 < 2572) the -1e6 inside bonus and picked the wrong display!
+  const matched = matchFrozenMonitorDisplay(displays, 2560, 0, 1280, 720);
+  expect(matched.id).toBe("disp-right");
+  expect(matched.bounds.size).toEqual({ width: 1280, height: 720 });
+  expect(matched.visibleBounds.size).toEqual({ width: 1280, height: 680 });
+
+  const optsWithDisplay = createRegionOverlayWindowOptions(1280, 0, 1280, 720, matched.id);
+  expect(optsWithDisplay.display).toBe("disp-right");
+  expect(createRegionOverlayWindowOptions(0, 0, 1280, 800).display).toBeUndefined();
+});
+
+test("resolveOverlayCopyAction avoids redundant back-to-back OpenClipboard when captureRegion already copied", () => {
+  expect(resolveOverlayCopyAction(false, false, false)).toBe("abort_with_toast");
+  // Fresh unannotated selection already copied during captureRegion => complete immediately without 2nd OpenClipboard race.
+  expect(resolveOverlayCopyAction(false, true, true)).toBe("complete_from_region_commit");
+  // Auto-copy disabled or transient contention during captureRegion => invoke copyLastCapture with retry.
+  expect(resolveOverlayCopyAction(false, true, false)).toBe("invoke_copy_last_capture");
+  // Already committed region (e.g., user drew annotations after initial commit) => must invoke copyLastCapture.
+  expect(resolveOverlayCopyAction(true, true, true)).toBe("invoke_copy_last_capture");
 });

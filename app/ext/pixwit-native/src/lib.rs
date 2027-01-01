@@ -35,6 +35,7 @@ mod scroll_capture;
 mod theme_icon;
 mod ui_probe;
 mod updater;
+mod wake_lock;
 mod wasapi_audio;
 mod wgc_capture;
 
@@ -103,6 +104,40 @@ struct ClipboardAllocation<H: Copy, F: FnMut(H)> {
 impl<H: Copy, F: FnMut(H)> Drop for ClipboardAllocation<H, F> {
     fn drop(&mut self) {
         if let Some(handle) = self.handle.take() { (self.release)(handle); }
+    }
+}
+
+const CLIPBOARD_OPEN_RETRY_DELAYS_MS: [u64; 11] = [1, 2, 3, 4, 5, 6, 8, 8, 10, 10, 12];
+const CLIPBOARD_BUSY_MESSAGE: &str = "系统剪贴板正被其他程序占用，请重试";
+
+fn retry_clipboard_open(
+    mut try_open: impl FnMut() -> bool,
+    mut sleep_ms: impl FnMut(u64),
+) -> bool {
+    if try_open() {
+        return true;
+    }
+    for &delay_ms in &CLIPBOARD_OPEN_RETRY_DELAYS_MS {
+        sleep_ms(delay_ms);
+        if try_open() {
+            return true;
+        }
+    }
+    false
+}
+
+fn resolve_auto_copy_outcome(
+    auto_copy: bool,
+    require_clipboard: bool,
+    copy_result: Option<Result<u32, String>>,
+) -> (bool, u32, bool, Option<String>, bool) {
+    if !auto_copy {
+        return (true, 0, false, None, true);
+    }
+    match copy_result {
+        Some(Ok(seq)) => (true, seq, true, None, false),
+        Some(Err(err)) => (!require_clipboard, 0, false, Some(err), true),
+        None => (true, 0, false, None, true),
     }
 }
 
@@ -272,6 +307,7 @@ struct CaptureResult {
     preview_url: String,
     capture_ms: f64,
     clipboard_ms: f64,
+    clipboard_copied: bool,
     error: Option<String>,
 }
 
@@ -1917,6 +1953,7 @@ fn commit_capture_to_state_ex(
     bgra: Vec<u8>,
     capture_ms: f64,
     include_preview: bool,
+    require_clipboard: bool,
 ) -> CaptureResult {
     let settings = load_cached_app_settings();
     let file_name = format!("{}.png", Local::now().format("%Y%m%d_%H%M%S_%3f"));
@@ -1938,14 +1975,16 @@ fn commit_capture_to_state_ex(
     };
 
     let t_clip = Instant::now();
-    let (clip_seq, clip_err, modified_flag) = if settings.auto_copy_on_capture {
-        match win32::write_dib_to_clipboard(width, height, &bgra) {
-            Ok(seq) => (seq, None, false),
-            Err(e) => (0, Some(e), false),
-        }
+    let copy_attempt = if settings.auto_copy_on_capture {
+        Some(win32::write_dib_to_clipboard(width, height, &bgra))
     } else {
-        (0, None, true)
+        None
     };
+    let (ok, clip_seq, clipboard_copied, clip_err, modified_flag) = resolve_auto_copy_outcome(
+        settings.auto_copy_on_capture,
+        require_clipboard,
+        copy_attempt,
+    );
     let clipboard_ms = t_clip.elapsed().as_secs_f64() * 1000.0;
 
     if let Ok(mut stack) = undo_stack().lock() {
@@ -1962,13 +2001,14 @@ fn commit_capture_to_state_ex(
     }
 
     CaptureResult {
-        ok: clip_err.is_none(),
+        ok,
         width,
         height,
         file_path: file_path_str,
         preview_url,
         capture_ms,
         clipboard_ms,
+        clipboard_copied,
         error: clip_err,
     }
 }
@@ -1979,7 +2019,7 @@ fn commit_capture_to_state(
     bgra: Vec<u8>,
     capture_ms: f64,
 ) -> CaptureResult {
-    commit_capture_to_state_ex(width, height, bgra, capture_ms, true)
+    commit_capture_to_state_ex(width, height, bgra, capture_ms, true, true)
 }
 
 pub(crate) fn next_history_png_path() -> PathBuf {
@@ -2674,18 +2714,28 @@ mod win32 {
         }
 
         fn commit_format(self, format: u32, name: &str) -> Result<u32, String> {
-            self.0.commit_with(
-                || unsafe { OpenClipboard(null_mut()) != 0 },
-                || unsafe { EmptyClipboard() != 0 },
-                |handle| unsafe {
-                    if SetClipboardData(format, handle).is_null() {
-                        Err(format!("SetClipboardData({name}) failed"))
+            self.0
+                .commit_with(
+                    open_clipboard_with_retry,
+                    || unsafe { EmptyClipboard() != 0 },
+                    |handle| unsafe {
+                        if SetClipboardData(format, handle).is_null() {
+                            Err(format!("SetClipboardData({name}) failed"))
+                        } else {
+                            Ok(GetClipboardSequenceNumber())
+                        }
+                    },
+                    || unsafe {
+                        CloseClipboard();
+                    },
+                )
+                .map_err(|err| {
+                    if err == "OpenClipboard failed" {
+                        super::CLIPBOARD_BUSY_MESSAGE.to_owned()
                     } else {
-                        Ok(GetClipboardSequenceNumber())
+                        err
                     }
-                },
-                || unsafe { CloseClipboard(); },
-            )
+                })
         }
 
         pub(crate) fn commit(self) -> Result<u32, String> {
@@ -2738,14 +2788,21 @@ mod win32 {
         }
     }
 
+    pub(crate) fn open_clipboard_with_retry() -> bool {
+        super::retry_clipboard_open(
+            || unsafe { OpenClipboard(null_mut()) != 0 },
+            |ms| std::thread::sleep(Duration::from_millis(ms)),
+        )
+    }
+
     pub fn clipboard_sequence() -> u32 {
         unsafe { GetClipboardSequenceNumber() }
     }
 
     pub fn read_clipboard_image_or_text() -> Result<(String, i32, i32, Vec<u8>), String> {
         unsafe {
-            if OpenClipboard(null_mut()) == 0 {
-                return Err("无法打开系统剪贴板".to_owned());
+            if !open_clipboard_with_retry() {
+                return Err(super::CLIPBOARD_BUSY_MESSAGE.to_owned());
             }
 
             if IsClipboardFormatAvailable(CF_DIB_FORMAT) != 0 {
@@ -3571,6 +3628,7 @@ impl PixWitCore {
                     preview_url: String::new(),
                     capture_ms: t0.elapsed().as_secs_f64() * 1000.0,
                     clipboard_ms: 0.0,
+                    clipboard_copied: false,
                     error: Some(err),
                 })
                 .unwrap_or_default();
@@ -3621,6 +3679,7 @@ impl PixWitCore {
                     preview_url: String::new(),
                     capture_ms: t0.elapsed().as_secs_f64() * 1000.0,
                     clipboard_ms: 0.0,
+                    clipboard_copied: false,
                     error: Some(err),
                 })
                 .unwrap_or_default();
@@ -3628,7 +3687,7 @@ impl PixWitCore {
         };
 
         let capture_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        serde_json::to_string(&commit_capture_to_state_ex(cw, ch, cropped, capture_ms, false))
+        serde_json::to_string(&commit_capture_to_state_ex(cw, ch, cropped, capture_ms, false, false))
             .unwrap_or_default()
     }
 
@@ -6744,5 +6803,79 @@ mod tests {
         let res = apply_watermark_bgra(&mut buf, w, h, "PixWit 内部资料", "#FFFFFF", 26, 220);
         assert!(res.is_err(), "渲染失败必须返回错误");
         assert_eq!(buf, snapshot, "渲染失败不得改动原图");
+    }
+
+    #[test]
+    fn test_retry_clipboard_open_recovers_from_transient_lock_with_zero_overhead_when_free() {
+        let mut attempts = 0usize;
+        let mut slept = Vec::new();
+        assert!(retry_clipboard_open(
+            || {
+                attempts += 1;
+                true
+            },
+            |ms| slept.push(ms),
+        ));
+        assert_eq!(attempts, 1);
+        assert!(slept.is_empty(), "空闲剪贴板首次即成功，不得引入 sleep");
+
+        // 模拟 ClipboardSvc / 剪贴板同步工具短暂持锁 4 次后释放
+        let mut lock_attempts = 0usize;
+        let mut backoff = Vec::new();
+        assert!(retry_clipboard_open(
+            || {
+                lock_attempts += 1;
+                lock_attempts >= 5
+            },
+            |ms| backoff.push(ms),
+        ));
+        assert_eq!(lock_attempts, 5);
+        assert_eq!(backoff, vec![1, 2, 3, 4]);
+
+        // 持续死锁超出预算时干净放弃，不得无限挂死 UI
+        let mut fail_attempts = 0usize;
+        let mut fail_sleeps = Vec::new();
+        assert!(!retry_clipboard_open(
+            || {
+                fail_attempts += 1;
+                false
+            },
+            |ms| fail_sleeps.push(ms),
+        ));
+        assert_eq!(fail_attempts, CLIPBOARD_OPEN_RETRY_DELAYS_MS.len() + 1);
+        assert_eq!(fail_sleeps.len(), CLIPBOARD_OPEN_RETRY_DELAYS_MS.len());
+    }
+
+    #[test]
+    fn test_resolve_auto_copy_outcome_preserves_region_commit_and_marks_dirty_on_contention() {
+        // 选区提交自动复制成功：裁剪成功、已复制、modified=false（无需背靠背再写剪贴板）
+        let ok_case = resolve_auto_copy_outcome(true, false, Some(Ok(88)));
+        assert_eq!(ok_case, (true, 88, true, None, false));
+
+        // 选区提交时剪贴板仍繁忙（require_clipboard=false）：裁剪本身必须保持 ok=true，
+        // 同时 modified=true 让紧随其后的显式 copy_last_capture 必定补写而不是被去重跳过！
+        let busy_region = resolve_auto_copy_outcome(
+            true,
+            false,
+            Some(Err(CLIPBOARD_BUSY_MESSAGE.to_owned())),
+        );
+        assert_eq!(
+            busy_region,
+            (true, 0, false, Some(CLIPBOARD_BUSY_MESSAGE.to_owned()), true)
+        );
+
+        // 全屏直截（require_clipboard=true）若剪贴板失败，需要如实报告 ok=false
+        let busy_full = resolve_auto_copy_outcome(
+            true,
+            true,
+            Some(Err(CLIPBOARD_BUSY_MESSAGE.to_owned())),
+        );
+        assert!(!busy_full.0);
+        assert!(!busy_full.2);
+        assert!(busy_full.4);
+
+        // 关闭自动复制：ok=true、clipboard_copied=false、modified=true
+        let manual = resolve_auto_copy_outcome(false, false, None);
+        assert_eq!(manual, (true, 0, false, None, true));
     }
 }

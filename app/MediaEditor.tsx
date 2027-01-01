@@ -29,6 +29,7 @@ import {
   trackXFromPointer,
   trackYFromPointer,
 } from "./pointerTrackLogic";
+import { clearWindowTaskbarProgress, setWindowTaskbarProgress } from "./taskbarProgress";
 import { getTheme } from "./theme";
 import { openVideoPicker } from "./VideoPickerWindow";
 
@@ -956,15 +957,21 @@ function handleStartExport() {
 
   if (initial.active) {
     stopExportPolling();
+    setWindowTaskbarProgress("gallery-viewer", initial.progress, "normal");
     exportPollTimer = setInterval(() => {
       const st = parseJson<ExportJobStatus>(PixWitCore.getMediaExportStatus(), initial);
       exportJob.set(st);
       studioStatus.set(st.message);
-      if (!st.active) {
+      if (st.active) {
+        setWindowTaskbarProgress("gallery-viewer", st.progress, "normal");
+      } else {
         stopExportPolling();
         studioError.set(!st.ok);
+        clearWindowTaskbarProgress("gallery-viewer", { requestAttention: st.ok });
       }
     }, 120);
+  } else {
+    clearWindowTaskbarProgress("gallery-viewer");
   }
 }
 
@@ -985,6 +992,7 @@ function handleCancelExport() {
   });
   exportJob.set(st);
   studioStatus.set(st.message);
+  clearWindowTaskbarProgress("gallery-viewer");
 }
 
 function formatFileSize(bytes: number): string {
@@ -1007,6 +1015,7 @@ export function cleanupEditorSession(cancelExportIfBusy = true) {
       // Best effort: the native side owns job teardown.
     }
   }
+  clearWindowTaskbarProgress("gallery-viewer");
   stopAllEditorWorkers();
   editorExitHandler = null;
   videoPath.set("");

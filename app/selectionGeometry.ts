@@ -170,15 +170,116 @@ export interface ViewportSize {
   height: number;
 }
 
+export interface BoundsRect {
+  origin: { x: number; y: number };
+  size: { width: number; height: number };
+}
+
+export interface DisplayMonitorCandidate {
+  id?: string;
+  primary?: boolean;
+  scaleFactor?: number;
+  bounds: BoundsRect;
+  visibleBounds?: BoundsRect;
+}
+
+export interface MatchedOverlayMonitor {
+  id: string;
+  bounds: BoundsRect;
+  visibleBounds: BoundsRect;
+}
+
+export const DEFAULT_OVERLAY_MAIN_BAR_ESTIMATE: ViewportSize = {
+  width: 736,
+  height: 42,
+};
+
 /**
- * The area the overlay's floating bars are allowed to live in: the root view
- * size the layout reported, capped by the logical bounds of the monitor the
- * freeze came from. Neither source alone is safe — before the first layout
- * pass (or when a platform opens the overlay window larger than its monitor)
- * the measured size is a placeholder such as 1920×1080, and trusting it places
- * the toolbar off screen on smaller/scaled displays (e.g. 2560×1600 @200% ⇒
- * 1280×800 points). Missing/zero sides fall back to the other source, and a
- * total miss keeps a 1×1 box so the caller still clamps to its own margins.
+ * Matches a physical Win32 monitor rect (`GetMonitorInfoW` `rcMonitor`) to its
+ * NSH logical display without the `+12px` top-left boundary bleed that could
+ * falsely assign an adjacent right/bottom monitor to its left/top neighbor.
+ */
+export function matchFrozenMonitorDisplay(
+  list: ReadonlyArray<DisplayMonitorCandidate>,
+  physX: number,
+  physY: number,
+  physW: number,
+  physH: number,
+): MatchedOverlayMonitor {
+  const fallbackRect: BoundsRect = {
+    origin: { x: physX, y: physY },
+    size: { width: physW, height: physH },
+  };
+  if (list.length === 0) {
+    return { id: "", bounds: fallbackRect, visibleBounds: fallbackRect };
+  }
+
+  const cx = physX + physW * 0.5;
+  const cy = physY + physH * 0.5;
+  const primary = list.find((d) => d.primary) ?? list[0];
+  const primOriginX = primary.bounds.origin.x;
+  const primOriginY = primary.bounds.origin.y;
+
+  let best = primary;
+  let bestTier = 4;
+  let bestScore = Number.POSITIVE_INFINITY;
+
+  for (const d of list) {
+    const sf = Number.isFinite(d.scaleFactor) && (d.scaleFactor ?? 0) > 0 ? d.scaleFactor! : 1;
+    const bx = d.bounds.origin.x * sf;
+    const by = d.bounds.origin.y * sf;
+    const bw = d.bounds.size.width * sf;
+    const bh = d.bounds.size.height * sf;
+
+    const exactRect =
+      Math.abs(bx - physX) <= 4 &&
+      Math.abs(by - physY) <= 4 &&
+      Math.abs(bw - physW) <= 4 &&
+      Math.abs(bh - physH) <= 4;
+    const centerInside = cx >= bx && cx < bx + bw && cy >= by && cy < by + bh;
+    const sizeDiff = Math.abs(bw - physW) + Math.abs(bh - physH);
+
+    const relLogX = Math.round(d.bounds.origin.x - primOriginX);
+    const relLogY = Math.round(d.bounds.origin.y - primOriginY);
+    const sameQuadrant =
+      Math.sign(relLogX) === Math.sign(Math.round(physX)) &&
+      Math.sign(relLogY) === Math.sign(Math.round(physY));
+
+    const dcx = bx + bw * 0.5;
+    const dcy = by + bh * 0.5;
+    const centerDist = Math.hypot(cx - dcx, cy - dcy);
+
+    let tier = 3;
+    let score = centerDist + sizeDiff;
+    if (exactRect) {
+      tier = 0;
+      score = Math.abs(bx - physX) + Math.abs(by - physY) + sizeDiff;
+    } else if (centerInside) {
+      tier = 1;
+      score = sizeDiff + centerDist * 0.25;
+    } else if (sameQuadrant && sizeDiff <= 8) {
+      tier = 2;
+      score = sizeDiff + centerDist * 0.25;
+    }
+
+    if (tier < bestTier || (tier === bestTier && score < bestScore)) {
+      bestTier = tier;
+      bestScore = score;
+      best = d;
+    }
+  }
+
+  return {
+    id: (best.id ?? "").trim(),
+    bounds: best.bounds,
+    visibleBounds: best.visibleBounds ?? best.bounds,
+  };
+}
+
+/**
+ * The area the overlay's 1:1 frozen canvas and selection coordinates live in:
+ * the root view size the layout reported, capped by the logical bounds of the
+ * monitor the freeze came from.
  */
 export function resolveOverlayViewport(measured: ViewportSize, monitor: ViewportSize): ViewportSize {
   const pick = (a: number, b: number): number => {
@@ -195,6 +296,89 @@ export function resolveOverlayViewport(measured: ViewportSize, monitor: Viewport
   };
 }
 
+/**
+ * The safe work area inside the overlay where floating menus (main toolbar,
+ * secondary bar, OCR result panel, loupe) must stay so they never fall behind
+ * the Windows taskbar (bottom/top/left/right) or exceed the measured window.
+ */
+export function resolveOverlaySafeArea(
+  measured: ViewportSize,
+  monitorBounds: BoundsRect,
+  monitorVisibleBounds?: BoundsRect | null,
+): Rect {
+  const vp = resolveOverlayViewport(measured, monitorBounds.size);
+  if (
+    !monitorVisibleBounds ||
+    !(Number.isFinite(monitorBounds.size.width) && monitorBounds.size.width > 0) ||
+    !(Number.isFinite(monitorBounds.size.height) && monitorBounds.size.height > 0) ||
+    !(Number.isFinite(monitorVisibleBounds.size.width) && monitorVisibleBounds.size.width > 0) ||
+    !(Number.isFinite(monitorVisibleBounds.size.height) && monitorVisibleBounds.size.height > 0)
+  ) {
+    return { x: 0, y: 0, w: vp.width, h: vp.height };
+  }
+
+  const visLeft = monitorVisibleBounds.origin.x - monitorBounds.origin.x;
+  const visTop = monitorVisibleBounds.origin.y - monitorBounds.origin.y;
+  const visRight = visLeft + monitorVisibleBounds.size.width;
+  const visBottom = visTop + monitorVisibleBounds.size.height;
+
+  const left = clamp(Math.round(visLeft), 0, vp.width);
+  const top = clamp(Math.round(visTop), 0, vp.height);
+  const right = clamp(Math.round(visRight), left, vp.width);
+  const bottom = clamp(Math.round(visBottom), top, vp.height);
+
+  if (right - left >= 160 && bottom - top >= 120) {
+    return { x: left, y: top, w: right - left, h: bottom - top };
+  }
+  return { x: 0, y: 0, w: vp.width, h: vp.height };
+}
+
+/**
+ * Conservative pre-`onLayout` width upper bound for the secondary bar.
+ * Always errs slightly wider than actual single-row content so first-frame
+ * right-edge placement never clips off-screen or forces Taffy `left` squeezing.
+ */
+export function estimateOverlaySubBarWidth(tool: string, showMore: boolean): number {
+  const moreW = showMore ? 448 : 0;
+  let toolW = 0;
+  if (tool === "text" || tool === "watermark") {
+    toolW = 440;
+  } else if (tool === "polyline") {
+    toolW = 368;
+  } else if (tool === "step" || tool === "inpaint") {
+    toolW = 184;
+  } else if (tool !== "none") {
+    toolW = 268;
+  }
+  if (showMore && toolW > 0) {
+    return moreW + 16 + toolW;
+  }
+  return Math.max(184, moreW || toolW);
+}
+
+export function computeOverlayOcrPanelRect(
+  sel: Rect,
+  safeArea: Rect,
+  panelWidth = 368,
+  maxPanelHeight = 440,
+): { left: number; top: number; width: number; maxHeight: number } {
+  const margin = 8;
+  const minX = safeArea.x + margin;
+  const minY = safeArea.y + margin;
+  const availW = Math.max(180, safeArea.w - margin * 2);
+  const availH = Math.max(180, safeArea.h - margin * 2);
+  const width = Math.round(Math.min(panelWidth, availW));
+  const maxHeight = Math.round(Math.min(maxPanelHeight, availH));
+  const maxX = Math.max(minX, safeArea.x + safeArea.w - width - margin);
+  const maxY = Math.max(minY, safeArea.y + safeArea.h - maxHeight - margin);
+  return {
+    left: Math.round(clamp(sel.x, minX, maxX)),
+    top: Math.round(clamp(sel.y + 8, minY, maxY)),
+    width,
+    maxHeight,
+  };
+}
+
 export function computeFloatingBarLayout(
   r: Rect,
   maxW: number,
@@ -204,34 +388,55 @@ export function computeFloatingBarLayout(
   subBarW: number,
   subBarH: number,
   showSubBar: boolean,
+  safeArea?: Rect,
 ): { mainLeft: number; mainTop: number; subLeft: number; subTop: number } {
   const margin = 8;
   const gap = 6;
   const safeMaxW = Math.max(margin * 2 + 1, maxW);
   const safeMaxH = Math.max(margin * 2 + 1, maxH);
-  const effMainW = Math.min(Math.max(1, mainBarW), Math.max(1, safeMaxW - margin * 2));
-  const effMainH = Math.min(Math.max(1, mainBarH), Math.max(1, safeMaxH - margin * 2));
-  const effSubW = Math.min(Math.max(1, subBarW), Math.max(1, safeMaxW - margin * 2));
-  const effSubH = Math.min(Math.max(1, subBarH), Math.max(1, safeMaxH - margin * 2));
 
-  const mainLeft = Math.round(clamp(r.x + r.w - effMainW, margin, Math.max(margin, safeMaxW - effMainW - margin)));
-  const subLeft = Math.round(clamp(r.x + r.w - effSubW, margin, Math.max(margin, safeMaxW - effSubW - margin)));
+  const areaX = safeArea ? clamp(safeArea.x, 0, safeMaxW - margin * 2 - 1) : 0;
+  const areaY = safeArea ? clamp(safeArea.y, 0, safeMaxH - margin * 2 - 1) : 0;
+  const areaRight = safeArea ? clamp(safeArea.x + safeArea.w, areaX + margin * 2 + 1, safeMaxW) : safeMaxW;
+  const areaBottom = safeArea ? clamp(safeArea.y + safeArea.h, areaY + margin * 2 + 1, safeMaxH) : safeMaxH;
 
-  const maxMainTop = Math.max(margin, safeMaxH - effMainH - margin);
-  const maxSubTop = Math.max(margin, safeMaxH - effSubH - margin);
+  const minX = areaX + margin;
+  const minY = areaY + margin;
+  const availW = Math.max(1, areaRight - areaX - margin * 2);
+  const availH = Math.max(1, areaBottom - areaY - margin * 2);
+
+  const rawMainW = Math.max(1, mainBarW);
+  const rawSubW = Math.max(1, subBarW);
+  const effMainW = Math.min(rawMainW, availW);
+  const effSubW = Math.min(rawSubW, availW);
+
+  // If a bar is wider than availW and wraps before onLayout reports wrapped height,
+  // reserve wrapped-row height up front so it cannot spill past areaBottom on frame 1.
+  const mainRows = rawMainW > availW && mainBarH <= 52 ? Math.min(3, Math.ceil(rawMainW / availW)) : 1;
+  const subRows = showSubBar && rawSubW > availW && subBarH <= 46 ? Math.min(3, Math.ceil(rawSubW / availW)) : 1;
+  const effMainH = Math.min(Math.max(1, mainBarH * mainRows), availH);
+  const effSubH = Math.min(Math.max(1, subBarH * subRows), availH);
+
+  const maxMainLeft = Math.max(minX, areaRight - effMainW - margin);
+  const maxSubLeft = Math.max(minX, areaRight - effSubW - margin);
+  const mainLeft = Math.round(clamp(r.x + r.w - effMainW, minX, maxMainLeft));
+  const subLeft = Math.round(clamp(r.x + r.w - effSubW, minX, maxSubLeft));
+
+  const maxMainTop = Math.max(minY, areaBottom - effMainH - margin);
+  const maxSubTop = Math.max(minY, areaBottom - effSubH - margin);
 
   let mainTop: number;
   const belowMainTop = r.y + r.h + 8;
   const aboveMainTop = r.y - effMainH - 8;
 
-  if (belowMainTop >= margin && belowMainTop + effMainH <= safeMaxH - margin) {
+  if (belowMainTop >= minY && belowMainTop + effMainH <= areaBottom - margin) {
     mainTop = belowMainTop;
-  } else if (aboveMainTop >= margin && aboveMainTop + effMainH <= safeMaxH - margin) {
+  } else if (aboveMainTop >= minY && aboveMainTop + effMainH <= areaBottom - margin) {
     mainTop = aboveMainTop;
   } else {
-    mainTop = clamp(r.y + r.h - effMainH - 12, margin, Math.max(margin, safeMaxH - effMainH - 12));
+    mainTop = clamp(r.y + r.h - effMainH - 12, minY, Math.max(minY, areaBottom - effMainH - 12));
   }
-  mainTop = Math.round(clamp(mainTop, margin, maxMainTop));
+  mainTop = Math.round(clamp(mainTop, minY, maxMainTop));
 
   const belowSubTop = mainTop + effMainH + gap;
   const aboveSubTop = mainTop - effSubH - gap;
@@ -239,21 +444,21 @@ export function computeFloatingBarLayout(
 
   let subTop: number;
   if (placedAboveOrInside) {
-    if (aboveSubTop >= margin) {
+    if (aboveSubTop >= minY) {
       subTop = aboveSubTop;
-    } else if (belowSubTop + effSubH <= safeMaxH - margin) {
+    } else if (belowSubTop + effSubH <= areaBottom - margin) {
       subTop = belowSubTop;
     } else {
-      subTop = margin;
+      subTop = minY;
     }
-  } else if (belowSubTop + effSubH <= safeMaxH - margin) {
+  } else if (belowSubTop + effSubH <= areaBottom - margin) {
     subTop = belowSubTop;
-  } else if (aboveSubTop >= margin) {
+  } else if (aboveSubTop >= minY) {
     subTop = aboveSubTop;
   } else {
     subTop = maxSubTop;
   }
-  subTop = Math.round(clamp(subTop, margin, maxSubTop));
+  subTop = Math.round(clamp(subTop, minY, maxSubTop));
 
   return {
     mainLeft,
@@ -646,4 +851,27 @@ export function computeStickyDragOrigin(
     x: Math.round(startWin.x + (currentCursor.x - startCursor.x) / sf),
     y: Math.round(startWin.y + (currentCursor.y - startCursor.y) / sf),
   };
+}
+
+export type OverlayCopyAction = "abort_with_toast" | "complete_from_region_commit" | "invoke_copy_last_capture";
+
+/**
+ * Resolves the single-transaction clipboard flow when the user triggers Copy in
+ * `RegionSelectorOverlay`. If `captureRegion` just wrote the unannotated crop to
+ * the clipboard in this very press, skip the microsecond-later `copyLastCapture`
+ * FFI call so PixWit does not collide with `ClipboardSvc` / clipboard sync tools
+ * woken by its own `WM_CLIPBOARDUPDATE`.
+ */
+export function resolveOverlayCopyAction(
+  wasCommittedBeforePress: boolean,
+  commitOk: boolean,
+  autoCopiedDuringCommit: boolean,
+): OverlayCopyAction {
+  if (!commitOk) {
+    return "abort_with_toast";
+  }
+  if (!wasCommittedBeforePress && autoCopiedDuringCommit) {
+    return "complete_from_region_commit";
+  }
+  return "invoke_copy_last_capture";
 }
