@@ -4,15 +4,15 @@ PixWit 是面向 Windows 的截图、录屏与高性能媒体查看器。当前�
 
 - **当前版本**：`v2.4.0-nsh.8`
 - **开发分支**：`perf/optimization`
-- **下载（Windows x64 便携包）**：[PixWit-2.3.1-windows-x64.zip](https://github.com/Raing5Days/PixWit/releases/download/v2.3.1-nsh.7/PixWit-2.3.1-windows-x64.zip)
-- **发布与更新日志**：[GitHub Releases](https://github.com/Raing5Days/PixWit/releases/tag/v2.3.1-nsh.7)
+- **下载（Windows x64 便携包）**：[PixWit-2.4.0-windows-x64.zip](https://github.com/Raing5Days/PixWit/releases/download/v2.4.0-nsh.8/PixWit-2.4.0-windows-x64.zip)
+- **发布与更新日志**：[GitHub Releases](https://github.com/Raing5Days/PixWit/releases/tag/v2.4.0-nsh.8)
 - 缺陷、需求与优化进度统一在 [GitHub Issues](https://github.com/Raing5Days/PixWit/issues) 跟踪
 - **研发知识库 / 约束库**：[docs/KNOWLEDGE_BASE.md](docs/KNOWLEDGE_BASE.md)（缺陷模式与回归防护）、[docs/CONSTRAINTS.md](docs/CONSTRAINTS.md)（硬约束与 PR 检查单）
 - **术语表**：[GLOSSARY.md](GLOSSARY.md)（遮罩、选区、主工具条、贴图、查看器等本项目的领域词汇）；**工程速查**：[docs/WORKFLOW_REFERENCE.md](docs/WORKFLOW_REFERENCE.md)（`KB-xx`/`C-xx` 代号、`nsh` 命令、坐标与日志字段）
 - **完整使用手册**：[docs/USER_GUIDE.md](docs/USER_GUIDE.md)
 - **许可证**：[GPL-3.0](LICENSE)（保留上游 `yun-cun-li/PixWit` 的开源归属）
 
-> 下载包 SHA-256：`75ab6e761472f36240df308e4c637e5ba800f5041c929c3b5a4cff694fbcfa98`
+> 下载包 SHA-256：`6d788c4ace41905f344b1e40d217f3da0b087b1eb002b43f3580b0e067a12b4c`
 
 ## 功能概览
 

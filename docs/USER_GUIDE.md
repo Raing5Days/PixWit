@@ -8,7 +8,7 @@ PixWit 是 Windows 平台的截图、录屏与高性能媒体查看器。本分�
 
 ## 1. 安装与首次运行
 
-1. 从 [GitHub Releases](https://github.com/Raing5Days/PixWit/releases/tag/v2.3.1-nsh.7) 下载 `PixWit-2.3.1-windows-x64.zip` 并解压到普通目录。
+1. 从 [GitHub Releases](https://github.com/Raing5Days/PixWit/releases/tag/v2.4.0-nsh.8) 下载 `PixWit-2.4.0-windows-x64.zip` 并解压到普通目录。
 2. 运行 `PixWit.exe`。程序启动后驻留系统托盘，默认不显示主窗口；是否显示悬浮胶囊由持久化设置 `showFloatingCapsule` 决定。
 3. 按当前截图快捷键（默认 `Alt+W`）截图，或右键托盘图标打开菜单。
 

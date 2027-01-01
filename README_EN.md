@@ -4,14 +4,14 @@ PixWit is a Windows screenshot, screen recording, and high-performance media vie
 
 - **Version**: `v2.4.0-nsh.8`
 - **Development branch**: `perf/optimization`
-- **Download (Windows x64 portable ZIP)**: [PixWit-2.3.1-windows-x64.zip](https://github.com/Raing5Days/PixWit/releases/download/v2.3.1-nsh.7/PixWit-2.3.1-windows-x64.zip)
-- **Release notes**: [GitHub Releases](https://github.com/Raing5Days/PixWit/releases/tag/v2.3.1-nsh.7)
+- **Download (Windows x64 portable ZIP)**: [PixWit-2.4.0-windows-x64.zip](https://github.com/Raing5Days/PixWit/releases/download/v2.4.0-nsh.8/PixWit-2.4.0-windows-x64.zip)
+- **Release notes**: [GitHub Releases](https://github.com/Raing5Days/PixWit/releases/tag/v2.4.0-nsh.8)
 - Track bugs, feature requests and optimization progress in [GitHub Issues](https://github.com/Raing5Days/PixWit/issues)
 - **Engineering knowledge base & constraints**: [docs/KNOWLEDGE_BASE.md](docs/KNOWLEDGE_BASE.md) (recurring defect patterns and regression guards), [docs/CONSTRAINTS.md](docs/CONSTRAINTS.md) (hard constraints and PR checklist; Chinese)
 - **User guide (Chinese)**: [docs/USER_GUIDE.md](docs/USER_GUIDE.md)
 - **License**: [GPL-3.0](LICENSE), retaining upstream attribution to `yun-cun-li/PixWit`
 
-> ZIP SHA-256: `75ab6e761472f36240df308e4c637e5ba800f5041c929c3b5a4cff694fbcfa98`
+> ZIP SHA-256: `6d788c4ace41905f344b1e40d217f3da0b087b1eb002b43f3580b0e067a12b4c`
 
 ## Features
 
