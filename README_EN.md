@@ -2,7 +2,7 @@
 
 PixWit is a Windows screenshot, screen recording, and high-performance media viewer application. This repository is the NSH mixed-architecture fork of the GPL-3.0 upstream project: the UI is written in TSX and the native engine lives in the Rust `pixwit-native` extension. The legacy Qt6/C++ implementation has been removed from this branch.
 
-- **Version**: `v2.3.1-nsh.7`
+- **Version**: `v2.4.0-nsh.8`
 - **Development branch**: `perf/optimization`
 - **Download (Windows x64 portable ZIP)**: [PixWit-2.3.1-windows-x64.zip](https://github.com/Raing5Days/PixWit/releases/download/v2.3.1-nsh.7/PixWit-2.3.1-windows-x64.zip)
 - **Release notes**: [GitHub Releases](https://github.com/Raing5Days/PixWit/releases/tag/v2.3.1-nsh.7)
@@ -15,12 +15,12 @@ PixWit is a Windows screenshot, screen recording, and high-performance media vie
 
 ## Features
 
-- **Fast screenshot**: one global capture shortcut (default `Alt+W`, user-recordable in Preferences with automatic fallback to `Alt+W` if registration fails); 1:1 frozen frame, DWM window snapping plus asynchronous UIA/MSAA child-control snapping, eight resize handles, and an 8x idle color picker (`C` copies HEX, `Shift+C` copies RGB).
-- **In-place annotations**: common tools (rectangle, ellipse, arrow, line, brush, mosaic, text) stay on the main bar while polyline, step markers, blur, smart redaction, and watermark live under "More"; main/sub bars clamp to the measured viewport.
+- **Fast & delayed screenshot**: one global capture shortcut (default `Alt+W`, user-recordable in Preferences with automatic fallback to `Alt+W`) plus 3s/5s delayed region/fullscreen/recording countdowns from the tray; 1:1 frozen frame, helper overlays excluded from capture (`capture: false`), DWM window snapping plus async UIA/MSAA child-control snapping, eight resize handles, 8x idle color picker, and retry-hardened single-press clipboard copy.
+- **In-place annotations**: common tools (rectangle, ellipse, arrow, line, brush, mosaic, text) stay on the main bar while polyline, step markers, blur, smart redaction, and watermark live under "More"; main/sub bars and OCR panels clamp inside the taskbar-aware visible work area, with persistent color/thickness across sessions.
 - **Scrolling capture**: manual wheel or Auto Scroll with in-bar vertical/horizontal switching and Finish to Pin or Copy; two-stage 2D RGB verification rejects zero/reverse-motion mismatches, horizontal auto-scroll falls back to `Shift+Wheel`, and `Esc` stops.
-- **Pinned notes**: 1:1 borderless always-on-top pins; wheel zoom, opacity toggle, background removal/restore, `Ctrl+X` local crop, `Esc` to close.
-- **Screen recording**: current monitor, virtual desktop or screenshot selection to MP4; WGC hardware capture with GDI fallback; encoder detection (AMF/QSV/NVENC/libx264); WASAPI system audio loopback plus microphone mix with a shared QPC A/V clock; pause/resume, non-blocking stop with background finalization, live annotation (`Esc`/right-click to exit), click/key effects, and metadata in the status bar.
-- **Gallery and unified viewer**: SQLite WAL index, zero-reencode original LRU cache, background thumbnails, search, favorites, folder opening and drag-and-drop; simplified image toolbar (zoom/rotate/Edit/OCR/Copy) plus rotation, pinning, info HUD and JPG/WebP/ICO/single-page PDF export.
+- **Pinned notes**: 1:1 borderless always-on-top pins with locked aspect ratio, context menu, wheel zoom, opacity toggle, background removal/restore, `Ctrl+X` local crop, `Esc` to close.
+- **Screen recording**: current monitor, virtual desktop or screenshot selection to MP4; WGC hardware capture with GDI fallback; encoder detection (AMF/QSV/NVENC/libx264); WASAPI system audio loopback plus microphone mix with a shared QPC A/V clock; worker wake lock, pause/resume, non-blocking stop with clickable completion notifications, live annotation (`Esc`/right-click to exit), click/key effects, and status metadata.
+- **Gallery and unified viewer**: SQLite WAL index, zero-reencode original LRU cache, background thumbnails, remembered window bounds, `Ctrl+K` command palette and context menu; simplified image toolbar (zoom/rotate/Edit/OCR/Copy) plus Windows taskbar progress for image/video/GIF exports.
 - **Built-in image editor**: opened on demand from the viewer's Edit button, with pen, highlighter, marker, arrow, rectangle, ellipse, mosaic brush/box, brightness/contrast/saturation/warmth adjustments, rotate/flip and resize; vector strokes stay live on Canvas and are composited in Rust on save/copy, with Save as New and Overwrite Original modes.
 - **Video viewing and on-demand inline editing**: MP4/M4V/MKV/MOV/AVI/WebM playback in the unified viewer. Press `E` or click Edit to open the embedded editor for keep-range / remove-middle-range editing, thumbnail timeline, async MP4/GIF export, progress and cancellation.
 - **Offline OCR**: local PaddleOCR ONNX models with `onnxruntime`; no network or cloud upload.
